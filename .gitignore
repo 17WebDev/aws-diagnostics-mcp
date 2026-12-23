@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+*.egg
+
+# Virtualenvs / tooling
+.venv/
+venv/
+env/
+.python-version
+.uv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets / env
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials
+.aws/
+aws-credentials*
+
+# Generated report artifacts
+reports/
+*.report.json
+*.report.md
+*.report.pdf
+aws-diagnostics-report-*
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

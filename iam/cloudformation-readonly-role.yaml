@@ -1,0 +1,110 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  OneSeven Tech AWS Diagnostics MCP - read-only IAM role for diagnostics scans.
+  Grants only the describe/list/get actions used by the five diagnostic tools.
+  17 Web Dev, LLC, DBA OneSeven Tech.
+
+Parameters:
+  TrustedPrincipalArn:
+    Type: String
+    Description: >-
+      ARN of the IAM principal (user or role) in your account that will run the
+      diagnostics and assume this read-only role.
+    AllowedPattern: "^arn:aws:iam::[0-9]{12}:(user|role)/.+$"
+  ExternalId:
+    Type: String
+    NoEcho: true
+    Description: >-
+      Optional ExternalId required when assuming the role. Leave blank to skip.
+    Default: ""
+  RoleName:
+    Type: String
+    Default: OneSevenAWSDiagnosticsReadOnly
+    Description: Name of the read-only IAM role to create.
+
+Conditions:
+  HasExternalId: !Not [!Equals [!Ref ExternalId, ""]]
+
+Resources:
+  DiagnosticsReadOnlyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: Read-only role for the OneSeven Tech AWS Diagnostics MCP.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref TrustedPrincipalArn
+            Action: sts:AssumeRole
+            Condition: !If
+              - HasExternalId
+              - StringEquals:
+                  sts:ExternalId: !Ref ExternalId
+              - !Ref AWS::NoValue
+      Policies:
+        - PolicyName: OneSevenAWSDiagnosticsReadOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Identity
+                Effect: Allow
+                Action:
+                  - sts:GetCallerIdentity
+                Resource: "*"
+              - Sid: InventoryAndSecurityReads
+                Effect: Allow
+                Action:
+                  - ec2:DescribeRegions
+                  - ec2:DescribeInstances
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeVpcs
+                  - rds:DescribeDBInstances
+                  - lambda:ListFunctions
+                  - ecs:ListClusters
+                  - ecs:DescribeClusters
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketPolicyStatus
+                  - s3:GetBucketAcl
+                  - s3:GetBucketPublicAccessBlock
+                  - s3:GetEncryptionConfiguration
+                  - s3:GetAccountPublicAccessBlock
+                Resource: "*"
+              - Sid: IamReads
+                Effect: Allow
+                Action:
+                  - iam:ListUsers
+                  - iam:ListRoles
+                  - iam:ListMFADevices
+                  - iam:GetLoginProfile
+                  - iam:GetAccountSummary
+                  - iam:ListAttachedUserPolicies
+                  - iam:ListUserPolicies
+                  - iam:GetUserPolicy
+                  - iam:ListAttachedRolePolicies
+                Resource: "*"
+              - Sid: CostAndMetricsReads
+                Effect: Allow
+                Action:
+                  - cloudwatch:GetMetricStatistics
+                  - ce:GetCostAndUsage
+                Resource: "*"
+              - Sid: CloudFormationDriftReads
+                Effect: Allow
+                Action:
+                  - cloudformation:ListStacks
+                  - cloudformation:ListStackResources
+                Resource: "*"
+      Tags:
+        - Key: ManagedBy
+          Value: OneSevenTech
+
+Outputs:
+  RoleArn:
+    Description: Pass this ARN to connect_and_inventory as role_arn.
+    Value: !GetAtt DiagnosticsReadOnlyRole.Arn
+  RoleName:
+    Value: !Ref DiagnosticsReadOnlyRole

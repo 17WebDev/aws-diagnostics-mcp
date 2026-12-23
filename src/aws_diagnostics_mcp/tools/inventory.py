@@ -1,0 +1,154 @@
+"""Tool 1: connect_and_inventory."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .. import state
+from ..aws_client import connect, enabled_regions, paginate, safe_call
+from ..models import ToolResult
+
+
+def connect_and_inventory(
+    profile: str | None = None,
+    role_arn: str | None = None,
+    external_id: str | None = None,
+    regions: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate read-only AWS access and inventory the account.
+
+    Inventories active regions, EC2 instances, RDS instances, S3 buckets,
+    Lambda functions, ECS clusters, IAM users and roles, and VPCs.
+    """
+    result = ToolResult(tool="connect_and_inventory")
+    try:
+        conn = connect(profile=profile, role_arn=role_arn, external_id=external_id)
+    except Exception as exc:
+        return {
+            "connected": False,
+            "error": f"Could not validate AWS credentials ({type(exc).__name__}). "
+            "Check that the read-only profile or role is configured locally.",
+        }
+
+    errs = result.errors
+    try:
+        active = enabled_regions(conn)
+    except Exception as exc:
+        active = [conn.session.region_name or "us-east-1"]
+        errs.append(f"ec2:DescribeRegions: {type(exc).__name__}")
+    scan_regions = [r for r in (regions or active) if r in active] or active
+    conn.regions = scan_regions
+
+    inv: dict[str, Any] = {
+        "account_hash": conn.account_hash,
+        "principal_type": conn.principal_type,
+        "regions_enabled": active,
+        "regions_scanned": scan_regions,
+        "ec2_instances": [],
+        "ebs_volumes": [],
+        "security_groups": [],
+        "vpcs": [],
+        "rds_instances": [],
+        "lambda_functions": [],
+        "ecs_clusters": [],
+        "s3_buckets": [],
+        "iam_users": [],
+        "iam_roles": [],
+    }
+
+    for region in scan_regions:
+        ec2 = conn.client("ec2", region)
+        reservations = safe_call(errs, f"{region} ec2:DescribeInstances", paginate, ec2, "describe_instances", "Reservations")
+        for res in reservations or []:
+            for i in res.get("Instances", []):
+                inv["ec2_instances"].append({
+                    "region": region,
+                    "id": i["InstanceId"],
+                    "state": i.get("State", {}).get("Name"),
+                    "type": i.get("InstanceType"),
+                    "launch_time": str(i.get("LaunchTime")),
+                    "tags": {t["Key"]: t["Value"] for t in i.get("Tags", [])},
+                })
+        for v in safe_call(errs, f"{region} ec2:DescribeVolumes", paginate, ec2, "describe_volumes", "Volumes") or []:
+            inv["ebs_volumes"].append({
+                "region": region,
+                "id": v["VolumeId"],
+                "state": v.get("State"),
+                "size_gb": v.get("Size"),
+                "type": v.get("VolumeType"),
+                "encrypted": v.get("Encrypted"),
+                "tags": {t["Key"]: t["Value"] for t in v.get("Tags", [])},
+            })
+        for sg in safe_call(errs, f"{region} ec2:DescribeSecurityGroups", paginate, ec2, "describe_security_groups", "SecurityGroups") or []:
+            inv["security_groups"].append({
+                "region": region,
+                "id": sg["GroupId"],
+                "name": sg.get("GroupName"),
+                "ingress": sg.get("IpPermissions", []),
+            })
+        vpcs = safe_call(errs, f"{region} ec2:DescribeVpcs", ec2.describe_vpcs)
+        for vpc in (vpcs or {}).get("Vpcs", []):
+            inv["vpcs"].append({"region": region, "id": vpc["VpcId"], "default": vpc.get("IsDefault"), "cidr": vpc.get("CidrBlock")})
+
+        rds = conn.client("rds", region)
+        for db in safe_call(errs, f"{region} rds:DescribeDBInstances", paginate, rds, "describe_db_instances", "DBInstances") or []:
+            inv["rds_instances"].append({
+                "region": region,
+                "id": db["DBInstanceIdentifier"],
+                "engine": db.get("Engine"),
+                "engine_version": db.get("EngineVersion"),
+                "class": db.get("DBInstanceClass"),
+                "status": db.get("DBInstanceStatus"),
+                "encrypted": db.get("StorageEncrypted"),
+                "public": db.get("PubliclyAccessible"),
+                "multi_az": db.get("MultiAZ"),
+                "tags": {t["Key"]: t["Value"] for t in db.get("TagList", [])},
+            })
+
+        lam = conn.client("lambda", region)
+        for fn in safe_call(errs, f"{region} lambda:ListFunctions", paginate, lam, "list_functions", "Functions") or []:
+            inv["lambda_functions"].append({
+                "region": region,
+                "name": fn["FunctionName"],
+                "runtime": fn.get("Runtime"),
+                "memory_mb": fn.get("MemorySize"),
+                "last_modified": fn.get("LastModified"),
+            })
+
+        ecs = conn.client("ecs", region)
+        clusters = safe_call(errs, f"{region} ecs:ListClusters", paginate, ecs, "list_clusters", "clusterArns") or []
+        if clusters:
+            desc = safe_call(errs, f"{region} ecs:DescribeClusters", ecs.describe_clusters, clusters=clusters)
+            for c in (desc or {}).get("clusters", []):
+                inv["ecs_clusters"].append({
+                    "region": region,
+                    "name": c.get("clusterName"),
+                    "status": c.get("status"),
+                    "services": c.get("activeServicesCount"),
+                    "running_tasks": c.get("runningTasksCount"),
+                })
+
+    s3 = conn.client("s3")
+    buckets = safe_call(errs, "s3:ListAllMyBuckets", s3.list_buckets)
+    for b in (buckets or {}).get("Buckets", []):
+        inv["s3_buckets"].append({"name": b["Name"], "created": str(b.get("CreationDate"))})
+
+    iam = conn.client("iam")
+    for u in safe_call(errs, "iam:ListUsers", paginate, iam, "list_users", "Users") or []:
+        inv["iam_users"].append({"name": u["UserName"], "created": str(u.get("CreateDate")), "password_last_used": str(u.get("PasswordLastUsed", ""))})
+    for r in safe_call(errs, "iam:ListRoles", paginate, iam, "list_roles", "Roles") or []:
+        inv["iam_roles"].append({"name": r["RoleName"], "created": str(r.get("CreateDate"))})
+
+    state.INVENTORY.clear()
+    state.INVENTORY.update(inv)
+    counts = {k: len(v) for k, v in inv.items() if isinstance(v, list) and k not in ("regions_enabled", "regions_scanned")}
+    result.summary = {
+        "connected": True,
+        "account_hash": conn.account_hash,
+        "principal_type": conn.principal_type,
+        "regions_enabled": len(active),
+        "regions_scanned": scan_regions,
+        "counts": counts,
+    }
+    state.save_result(result)
+    return {**result.summary, "errors": errs, "next_step": "Run cost_analyzer."}
