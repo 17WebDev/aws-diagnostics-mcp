@@ -37,6 +37,17 @@ def config_drift_checker() -> dict[str, Any]:
     """Check for manual console drift, untagged resources, outdated runtimes, and baseline gaps."""
     if not state.INVENTORY:
         return {"error": "Run connect_and_inventory first."}
+    if state.is_demo_mode():
+        from ..demo import demo_drift_result
+
+        result = demo_drift_result()
+        state.save_result(result)
+        return {
+            **result.summary,
+            "findings": [f.model_dump(mode="json") for f in result.findings],
+            "errors": result.errors,
+            "next_step": "Run report_generator.",
+        }
     conn = get_connection()
     inv = state.INVENTORY
     result = ToolResult(tool="config_drift_checker")

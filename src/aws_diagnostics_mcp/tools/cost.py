@@ -49,6 +49,17 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
     """
     if not state.INVENTORY:
         return {"error": "Run connect_and_inventory first."}
+    if state.is_demo_mode():
+        from ..demo import demo_cost_result
+
+        result = demo_cost_result()
+        state.save_result(result)
+        return {
+            **result.summary,
+            "findings": [f.model_dump(mode="json") for f in result.findings],
+            "errors": result.errors,
+            "next_step": "Run security_scanner.",
+        }
     conn = get_connection()
     inv = state.INVENTORY
     result = ToolResult(tool="cost_analyzer")

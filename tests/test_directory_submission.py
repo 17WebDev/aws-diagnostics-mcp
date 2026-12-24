@@ -95,6 +95,8 @@ def test_openai_apps_challenge_http_route(monkeypatch: pytest.MonkeyPatch) -> No
     mcp.settings.transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=False,
     )
+    # Session manager can only .run() once per instance; reset between TestClients.
+    mcp._session_manager = None
     app = mcp.streamable_http_app()
 
     with TestClient(app) as client:

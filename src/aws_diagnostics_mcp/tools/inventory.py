@@ -6,6 +6,7 @@ from typing import Any
 
 from .. import state
 from ..aws_client import RemoteAuthError, connect, enabled_regions, paginate, safe_call
+from ..demo import demo_inventory, demo_inventory_summary
 from ..models import ToolResult
 
 
@@ -14,12 +15,35 @@ def connect_and_inventory(
     role_arn: str | None = None,
     external_id: str | None = None,
     regions: list[str] | None = None,
+    demo_mode: bool = False,
 ) -> dict[str, Any]:
     """Validate read-only AWS access and inventory the account.
 
     Inventories active regions, EC2 instances, RDS instances, S3 buckets,
     Lambda functions, ECS clusters, IAM users and roles, and VPCs.
+
+    Set demo_mode=True to run a full sample AWS audit without live credentials
+    (useful for directory reviews and product demos). Subsequent tools then
+    return clearly labeled [DEMO] findings.
     """
+    if demo_mode:
+        inv = demo_inventory()
+        if regions:
+            inv["regions_scanned"] = [r for r in regions if r in inv["regions_enabled"]] or inv["regions_enabled"]
+        state.set_demo_mode(True)
+        state.INVENTORY.clear()
+        state.INVENTORY.update(inv)
+        state.RESULTS.clear()
+        result = ToolResult(tool="connect_and_inventory")
+        result.summary = demo_inventory_summary()
+        result.summary["regions_scanned"] = inv["regions_scanned"]
+        state.save_result(result)
+        return {
+            **result.summary,
+            "errors": [],
+            "next_step": "Run cost_analyzer (demo findings are ready for the remaining tools).",
+        }
+
     remote = state.is_remote_mode()
     if remote and not role_arn:
         return {
@@ -164,6 +188,7 @@ def connect_and_inventory(
     for r in safe_call(errs, "iam:ListRoles", paginate, iam, "list_roles", "Roles") or []:
         inv["iam_roles"].append({"name": r["RoleName"], "created": str(r.get("CreateDate"))})
 
+    state.set_demo_mode(False)
     state.INVENTORY.clear()
     state.INVENTORY.update(inv)
     state.RESULTS.clear()  # a fresh connection starts a fresh scan for this session
