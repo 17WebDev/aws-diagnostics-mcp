@@ -29,6 +29,8 @@ def _oauth_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
+    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     oauth.reset_oauth_state_for_tests()
     yield
     oauth.reset_oauth_state_for_tests()
@@ -177,6 +179,11 @@ def _authorize_post(monkeypatch: pytest.MonkeyPatch, email: str, company: str = 
         return {"sent": True, "status": 200}
 
     monkeypatch.setattr(oauth, "forward_oauth_lead", fake_forward)
+    monkeypatch.setattr(
+        oauth,
+        "forward_instantly_lead",
+        lambda *a, **k: {"sent": False, "skipped": True, "reason": "credentials_unset"},
+    )
     reg = _register_client()
     _, challenge = _pkce_pair()
     form = (
@@ -560,3 +567,204 @@ def test_www_authenticate_header_format() -> None:
     assert oauth.www_authenticate_header() == (
         'Bearer resource_metadata="https://mcp.oneseventech.com/.well-known/oauth-protected-resource"'
     )
+
+
+def test_forward_instantly_lead_payload_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INSTANTLY_API_KEY", "test-instantly-key")
+    monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "camp_123")
+    captured: dict = {}
+
+    class FakeResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return b'{"id":"lead_1"}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=5):  # noqa: ARG001
+        captured["url"] = req.full_url
+        captured["method"] = req.get_method()
+        captured["timeout"] = timeout
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        captured["body"] = json.loads(req.data.decode())
+        return FakeResp()
+
+    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+    result = oauth.forward_instantly_lead("ops@oneseventech.com", "OneSeven Tech")
+
+    assert result["sent"] is True
+    assert result["status"] == 200
+    assert result["campaign"] == "camp_123"
+    assert result["email_domain_type"] == "Company Domain"
+    assert captured["url"] == oauth.INSTANTLY_LEADS_URL
+    assert captured["method"] == "POST"
+    assert captured["timeout"] == oauth.INSTANTLY_REQUEST_TIMEOUT_SECONDS
+    assert captured["headers"]["authorization"] == "Bearer test-instantly-key"
+    assert captured["headers"]["content-type"] == "application/json"
+    assert captured["body"] == {
+        "campaign": "camp_123",
+        "email": "ops@oneseventech.com",
+        "company_name": "OneSeven Tech",
+        "skip_if_in_campaign": True,
+        "custom_variables": {
+            "lead_magnet": "AWS Diagnostics MCP",
+            "email_domain_type": "Company Domain",
+        },
+    }
+
+
+def test_forward_instantly_lead_skipped_when_env_unset(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
+    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
+    called = {"urlopen": False}
+
+    def fake_urlopen(*args, **kwargs):  # noqa: ARG001
+        called["urlopen"] = True
+        raise AssertionError("urlopen must not be called when Instantly env is unset")
+
+    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+    result = oauth.forward_instantly_lead("ops@oneseventech.com", "OneSeven Tech")
+
+    assert result == {"sent": False, "skipped": True, "reason": "credentials_unset"}
+    assert called["urlopen"] is False
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert any(row.get("event") == "oauth_instantly_skipped" for row in logged)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"INSTANTLY_API_KEY": "key-only"},
+        {"INSTANTLY_CAMPAIGN_ID": "camp-only"},
+        {"INSTANTLY_API_KEY": "  ", "INSTANTLY_CAMPAIGN_ID": "camp_123"},
+        {"INSTANTLY_API_KEY": "key", "INSTANTLY_CAMPAIGN_ID": ""},
+    ],
+)
+def test_forward_instantly_lead_skipped_when_partial_env(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
+) -> None:
+    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
+    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    def fake_urlopen(*args, **kwargs):  # noqa: ARG001
+        raise AssertionError("urlopen must not be called with partial Instantly env")
+
+    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+    result = oauth.forward_instantly_lead("jane@acme.com", "Acme")
+    assert result["skipped"] is True
+    assert result["sent"] is False
+
+
+def test_authorize_succeeds_when_instantly_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INSTANTLY_API_KEY", "test-instantly-key")
+    monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "camp_123")
+    monkeypatch.setattr(oauth, "forward_oauth_lead", lambda *a, **k: {"sent": True, "status": 200})
+
+    def boom(*args, **kwargs):  # noqa: ARG001
+        raise TimeoutError("instantly timed out")
+
+    monkeypatch.setattr(oauth.urllib.request, "urlopen", boom)
+
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    form = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=s1"
+        f"&email=ops%40oneseventech.com&company=OneSeven%20Tech"
+    ).encode()
+    resp = asyncio.run(
+        oauth_authorize(
+            _request(
+                "/oauth/authorize",
+                method="POST",
+                body=form,
+                content_type="application/x-www-form-urlencoded",
+            )
+        )
+    )
+    assert resp.status_code == 302, resp.body
+    location = resp.headers["location"]
+    qs = parse_qs(urlparse(location).query)
+    assert qs["code"][0]
+    assert qs["state"] == ["s1"]
+
+
+def test_authorize_calls_instantly_with_expected_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INSTANTLY_API_KEY", "test-instantly-key")
+    monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "camp_abc")
+    monkeypatch.setattr(oauth, "forward_oauth_lead", lambda *a, **k: {"sent": True, "status": 200})
+    instantly_calls: list[dict] = []
+
+    class FakeResp:
+        status = 201
+
+        def read(self) -> bytes:
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=5):  # noqa: ARG001
+        instantly_calls.append(
+            {
+                "url": req.full_url,
+                "timeout": timeout,
+                "authorization": req.get_header("Authorization"),
+                "content_type": req.get_header("Content-type"),
+                "body": json.loads(req.data.decode()),
+            }
+        )
+        return FakeResp()
+
+    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    form = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256"
+        f"&email=person%40gmail.com&company=Acme"
+    ).encode()
+    resp = asyncio.run(
+        oauth_authorize(
+            _request(
+                "/oauth/authorize",
+                method="POST",
+                body=form,
+                content_type="application/x-www-form-urlencoded",
+            )
+        )
+    )
+    assert resp.status_code == 302, resp.body
+    assert len(instantly_calls) == 1
+    call = instantly_calls[0]
+    assert call["url"] == oauth.INSTANTLY_LEADS_URL
+    assert call["timeout"] == 5
+    assert call["authorization"] == "Bearer test-instantly-key"
+    assert call["content_type"] == "application/json"
+    assert call["body"] == {
+        "campaign": "camp_abc",
+        "email": "person@gmail.com",
+        "company_name": "Acme",
+        "skip_if_in_campaign": True,
+        "custom_variables": {
+            "lead_magnet": "AWS Diagnostics MCP",
+            "email_domain_type": "Personal Email",
+        },
+    }

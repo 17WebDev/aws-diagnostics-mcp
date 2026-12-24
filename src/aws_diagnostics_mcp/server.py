@@ -507,6 +507,13 @@ async def oauth_authorize(request: Request) -> Response:
     if not lead.get("sent"):
         logger.info("oauth_lead_not_sent reason=%s", lead.get("reason"))
 
+    # Best-effort Instantly campaign push (skipped when env credentials unset).
+    instantly = await anyio.to_thread.run_sync(oauth.forward_instantly_lead, email, company)
+    if instantly.get("skipped"):
+        logger.info("oauth_instantly_skipped reason=%s", instantly.get("reason"))
+    elif not instantly.get("sent"):
+        logger.info("oauth_instantly_not_sent reason=%s", instantly.get("reason"))
+
     auth = oauth.create_authorization_code(
         client_id=client_id,
         redirect_uri=redirect_uri,
