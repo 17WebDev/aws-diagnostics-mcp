@@ -434,7 +434,7 @@ def _make_flowables():
                     "tighten IAM, and right-size spend. Read-only review first, fixed-scope plan after.")
             for j, ln in enumerate(_wrap(text, F["r"], 8.8, w - 220)[:3]):
                 c.drawString(22, h - 70 - j * 11.5, ln)
-            label = "Book a Fix call   →"
+            label = "Review Your Findings   →"
             c.setFont(F["sb"], 9.5)
             bw = c.stringWidth(label, F["sb"], 9.5) + 32
             bh = 30

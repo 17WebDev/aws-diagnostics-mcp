@@ -16,7 +16,7 @@ from .. import state
 from ..models import SEVERITY_ORDER, Finding
 
 BOOK_URL = "https://oneseventech.com/call"
-CTA_TEXT = "Need help fixing these gaps? Book a Fix with OneSeven Tech"
+CTA_TEXT = "Need help fixing these gaps? Review Your Findings with OneSeven Tech"
 
 
 def _monthly_savings(findings: list[Finding]) -> float:
