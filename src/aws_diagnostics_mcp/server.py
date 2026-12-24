@@ -3,10 +3,15 @@
 Transports:
 - ``stdio`` (default): local use from Claude Desktop, Cursor, etc. Unchanged.
 - ``streamable-http``: hosted remote use (e.g. Render / App Runner). Serves MCP at
-  ``/mcp``, a health check at ``GET /health``, OpenAI domain verification at
+  ``/mcp``, a health check at ``GET /health``, email-for-key lead capture at
+  ``POST /api/keys``, OpenAI domain verification at
   ``GET /.well-known/openai-apps-challenge``, and short-lived report downloads
   at ``GET /reports/<token>.pdf``. Remote mode requires each user to supply a
-  cross-account read-only ``role_arn``.
+  cross-account read-only ``role_arn`` (unless ``demo_mode=True``).
+
+``/mcp`` remains usable without an API key so directory reviews keep working.
+Optional ``?key=ost_…`` / ``Authorization: Bearer ost_…`` only enables usage
+logging tied to the lead form signup.
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ from __future__ import annotations
 import argparse
 import functools
 import inspect
+import json
 import os
 from collections.abc import Callable
 from typing import Any
@@ -25,7 +31,7 @@ from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
-from . import state
+from . import keys, state
 from .present import present_tool_result
 from .tools import (
     config_drift_checker,
@@ -98,23 +104,43 @@ def transport_security_settings() -> TransportSecuritySettings | None:
     return None
 
 
-def _session_key(ctx: Context | None) -> str:
-    """Key scan state by the Streamable HTTP session id (or the stdio session)."""
+def _http_session_id(ctx: Context | None) -> str | None:
     if ctx is None:
-        return state.DEFAULT_SESSION_KEY
+        return None
     try:
         request = ctx.request_context.request
     except Exception:  # pragma: no cover - no active request context
-        request = None
+        return None
     headers = getattr(request, "headers", None)
-    if headers is not None:
-        sid = headers.get("mcp-session-id")
-        if sid:
-            return f"http:{sid}"
+    if headers is None:
+        return None
+    return headers.get("mcp-session-id")
+
+
+def _session_key(ctx: Context | None) -> str:
+    """Key scan state by the Streamable HTTP session id (or the stdio session)."""
+    sid = _http_session_id(ctx)
+    if sid:
+        return f"http:{sid}"
+    if ctx is None:
+        return state.DEFAULT_SESSION_KEY
     try:
         return f"session:{id(ctx.session)}"
     except Exception:  # pragma: no cover
         return state.DEFAULT_SESSION_KEY
+
+
+def _bind_api_key(ctx: Context | None) -> None:
+    """Attach optional lead-form API key from query/Bearer (never required)."""
+    if ctx is None:
+        keys.set_current_key(None)
+        return
+    try:
+        request = ctx.request_context.request
+    except Exception:  # pragma: no cover
+        keys.set_current_key(None)
+        return
+    keys.bind_request_key(request, session_id=_http_session_id(ctx))
 
 
 def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -124,17 +150,21 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
     schema) and runs the blocking AWS/PDF work in a worker thread with that
     session bound, so concurrent sessions never share state or block each other.
     Results are presented as Markdown + structuredContent for MCP Apps hosts.
+    Optional API-key usage is logged without tool arguments.
     """
     kind = TOOL_KINDS[fn.__name__]
+    tool_name = fn.__name__
     sig = inspect.signature(fn)
     params = [p for p in sig.parameters.values() if p.kind is not p.VAR_KEYWORD]
 
     @functools.wraps(fn)
     async def wrapper(*args: Any, ctx: Context = None, **kwargs: Any) -> Any:  # type: ignore[assignment]
-        key = _session_key(ctx)
+        session_key = _session_key(ctx)
+        _bind_api_key(ctx)
+        keys.log_tool_usage(tool_name)
 
         def run() -> Any:
-            state.set_current_session(key)
+            state.set_current_session(session_key)
             return fn(*args, **kwargs)
 
         raw = await anyio.to_thread.run_sync(run)
@@ -190,6 +220,75 @@ for _fn in (connect_and_inventory, cost_analyzer, security_scanner, config_drift
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request: Request) -> Response:
     return JSONResponse({"status": "ok"})
+
+
+@mcp.custom_route("/api/keys", methods=["OPTIONS"])
+async def api_keys_options(request: Request) -> Response:
+    origin = request.headers.get("origin")
+    headers = keys.cors_headers(origin)
+    if not headers:
+        return Response(status_code=403)
+    return Response(status_code=204, headers=headers)
+
+
+@mcp.custom_route("/api/keys", methods=["POST"])
+async def api_keys_create(request: Request) -> Response:
+    """Email-for-key lead capture used by the product page signup form."""
+    origin = request.headers.get("origin")
+    cors = keys.cors_headers(origin)
+
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > keys.MAX_KEYS_BODY_BYTES:
+                return JSONResponse(
+                    {"ok": False, "error": "Request body too large."},
+                    status_code=413,
+                    headers=cors,
+                )
+        except ValueError:
+            pass
+
+    try:
+        body = await request.body()
+    except Exception:
+        return JSONResponse(
+            {"ok": False, "error": "Could not read request body."},
+            status_code=400,
+            headers=cors,
+        )
+    if len(body) > keys.MAX_KEYS_BODY_BYTES:
+        return JSONResponse(
+            {"ok": False, "error": "Request body too large."},
+            status_code=413,
+            headers=cors,
+        )
+
+    try:
+        payload = json.loads(body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return JSONResponse(
+            {"ok": False, "error": "Invalid JSON body."},
+            status_code=400,
+            headers=cors,
+        )
+    if not isinstance(payload, dict):
+        return JSONResponse(
+            {"ok": False, "error": "JSON object required."},
+            status_code=400,
+            headers=cors,
+        )
+
+    result = keys.issue_key(
+        email=str(payload.get("email") or ""),
+        company=str(payload.get("company") or ""),
+        page=str(payload.get("page") or ""),
+        hp=str(payload.get("hp") or ""),
+    )
+    status = int(result.pop("status", 200))
+    # Do not expose internal qa flag in the public response shape.
+    result.pop("qa", None)
+    return JSONResponse(result, status_code=status, headers=cors)
 
 
 @mcp.custom_route("/.well-known/openai-apps-challenge", methods=["GET"])

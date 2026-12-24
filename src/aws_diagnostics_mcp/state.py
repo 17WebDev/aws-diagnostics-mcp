@@ -56,6 +56,7 @@ class SessionState:
     results: dict[str, ToolResult] = field(default_factory=dict)
     inventory: dict[str, Any] = field(default_factory=dict)
     connection: Any = None
+    demo_mode: bool = False
     last_access: float = field(default_factory=time.monotonic)
 
 
@@ -151,6 +152,17 @@ INVENTORY: MutableMapping[str, Any] = _SessionDictProxy("inventory")
 
 def save_result(result: ToolResult) -> None:
     RESULTS[result.tool] = result
+
+
+def set_demo_mode(enabled: bool = True) -> None:
+    get_session().demo_mode = bool(enabled)
+
+
+def is_demo_mode() -> bool:
+    sess = get_session()
+    if sess.demo_mode:
+        return True
+    return bool(sess.inventory.get("demo_mode"))
 
 
 def all_findings() -> list[Finding]:
