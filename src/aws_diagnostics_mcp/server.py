@@ -445,7 +445,7 @@ def _authorize_params_from_mapping(data: Any) -> dict[str, str]:
 
 @mcp.custom_route("/oauth/authorize", methods=["GET", "POST"])
 async def oauth_authorize(request: Request) -> Response:
-    """Branded Work Email + Company sign-in; issues a short-lived auth code."""
+    """Branded Email + Company sign-in; issues a short-lived auth code."""
     if request.method == "GET":
         params = _authorize_params_from_mapping(request.query_params)
     else:
@@ -463,7 +463,7 @@ async def oauth_authorize(request: Request) -> Response:
     email = params.get("email") or ""
     company = params.get("company") or ""
 
-    def page(errors: list[str] | None = None) -> HTMLResponse:
+    def page(errors: list[str] | None = None, *, status_code: int = 200) -> HTMLResponse:
         return HTMLResponse(
             oauth.render_authorize_page(
                 client_id=client_id,
@@ -477,7 +477,8 @@ async def oauth_authorize(request: Request) -> Response:
                 email=email,
                 company=company,
                 errors=errors,
-            )
+            ),
+            status_code=status_code,
         )
 
     if not client_id or not redirect_uri or not code_challenge:
@@ -498,7 +499,8 @@ async def oauth_authorize(request: Request) -> Response:
 
     errors = oauth.validate_lead_fields(email, company)
     if errors:
-        return page(errors)
+        status = 400 if oauth.has_invalid_email_syntax(email) else 200
+        return page(errors, status_code=status)
 
     # Best-effort lead forward — never block the OAuth redirect on CRM outages.
     lead = await anyio.to_thread.run_sync(oauth.forward_oauth_lead, email, company)

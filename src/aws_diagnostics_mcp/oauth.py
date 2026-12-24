@@ -6,7 +6,7 @@ ChatGPT, and other MCP clients expect:
 - ``GET /.well-known/oauth-protected-resource`` (RFC 9728)
 - ``GET /.well-known/oauth-authorization-server`` (RFC 8414)
 - ``POST /oauth/register`` (RFC 7591 Dynamic Client Registration)
-- ``GET|POST /oauth/authorize`` (branded Work Email + Company sign-in)
+- ``GET|POST /oauth/authorize`` (branded Email + Company sign-in)
 - ``POST /oauth/token`` (authorization_code + PKCE S256)
 
 Access tokens are HMAC-signed with ``MCP_KEY_SECRET`` so they survive Render
@@ -24,12 +24,13 @@ import logging
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 from xml.sax.saxutils import escape
 
 logger = logging.getLogger(__name__)
@@ -37,12 +38,17 @@ logger = logging.getLogger(__name__)
 DEFAULT_PUBLIC_BASE_URL = "https://mcp.oneseventech.com"
 DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
 OAUTH_LEAD_SOURCE = "AWS Diagnostics MCP (OAuth)"
+LEAD_TAG_PRODUCT = "AWS Diagnostics MCP"
+EMAIL_DOMAIN_COMPANY = "Company Domain"
+EMAIL_DOMAIN_PERSONAL = "Personal Email"
+EmailDomainType = Literal["Company Domain", "Personal Email"]
 
 AUTH_CODE_TTL_SECONDS = 300
 ACCESS_TOKEN_TTL_SECONDS = 86400 * 7  # 7 days
 CLIENT_ID_BYTES = 16
 AUTH_CODE_BYTES = 32
 
+# Used for qualification tagging only — personal domains are allowed on authorize.
 PERSONAL_EMAIL_DOMAINS = frozenset(
     {
         "gmail.com",
@@ -168,31 +174,53 @@ def normalize_email(email: str) -> str:
     return (email or "").strip().lower()
 
 
-def is_work_email(email: str) -> bool:
+def is_valid_email_syntax(email: str) -> bool:
     email = normalize_email(email)
     if not _EMAIL_RE.match(email):
         return False
     domain = email.rsplit("@", 1)[-1]
-    if "." not in domain:
+    return "." in domain
+
+
+def email_domain_type(email: str) -> EmailDomainType:
+    """Classify a syntactically valid email as company vs personal domain."""
+    domain = normalize_email(email).rsplit("@", 1)[-1]
+    if is_personal_email_domain(domain):
+        return EMAIL_DOMAIN_PERSONAL
+    return EMAIL_DOMAIN_COMPANY
+
+
+def lead_tags_for_email(email: str) -> list[str]:
+    return [LEAD_TAG_PRODUCT, email_domain_type(email)]
+
+
+def is_work_email(email: str) -> bool:
+    """True when the email is syntactically valid and not a known personal domain."""
+    if not is_valid_email_syntax(email):
         return False
-    return not is_personal_email_domain(domain)
+    return email_domain_type(email) == EMAIL_DOMAIN_COMPANY
 
 
 def validate_lead_fields(email: str, company: str) -> list[str]:
+    """Validate OAuth lead fields. Any syntactically valid email is accepted."""
     errors: list[str] = []
     email = normalize_email(email)
     company = (company or "").strip()
     if not email:
-        errors.append("Work email is required.")
-    elif not _EMAIL_RE.match(email):
-        errors.append("Enter a valid work email address.")
-    elif is_personal_email_domain(email.rsplit("@", 1)[-1]):
-        errors.append("Please use your work email (personal domains like Gmail, Yahoo, Hotmail, Outlook, and iCloud are not accepted).")
+        errors.append("Email is required.")
+    elif not is_valid_email_syntax(email):
+        errors.append("Enter a valid email address.")
     if not company:
         errors.append("Company name is required.")
     elif len(company) < 2:
         errors.append("Company name looks too short.")
     return errors
+
+
+def has_invalid_email_syntax(email: str) -> bool:
+    """True when email is missing or not syntactically valid (caller may return HTTP 400)."""
+    email = normalize_email(email)
+    return not email or not is_valid_email_syntax(email)
 
 
 def pkce_challenge_s256(code_verifier: str) -> str:
@@ -433,19 +461,43 @@ def claims_from_authorization_header(authorization: str | None) -> AccessTokenCl
     return verify_access_token(token)
 
 
+def oauth_lead_payload(email: str, company: str) -> dict[str, Any]:
+    """JSON body POSTed to ONESEVEN_LEAD_WEBHOOK_URL for OAuth sign-in leads."""
+    email = normalize_email(email)
+    company = company.strip()
+    domain_type = email_domain_type(email)
+    tags = lead_tags_for_email(email)
+    return {
+        "email": email,
+        "company": company,
+        "source": OAUTH_LEAD_SOURCE,
+        "email_domain_type": domain_type,
+        "tags": tags,
+        "notes": f"[{domain_type}] MCP OAuth 2.1 sign-in (Email + Company).",
+    }
+
+
+def log_oauth_event(payload: dict[str, Any]) -> None:
+    """Emit one structured JSON line for Render logs."""
+    line = json.dumps({"ts": time.time(), **payload}, default=str, separators=(",", ":"))
+    print(line, file=sys.stdout, flush=True)
+
+
 def forward_oauth_lead(email: str, company: str, webhook_url: str | None = None) -> dict[str, Any]:
     """POST the OAuth sign-in lead to the OneSeven CRM webhook."""
     url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
     if not url.startswith("https://"):
         return {"sent": False, "reason": "Lead webhook must use HTTPS."}
-    email = normalize_email(email)
-    company = company.strip()
-    payload = {
-        "email": email,
-        "company": company,
-        "source": OAUTH_LEAD_SOURCE,
-        "notes": "MCP OAuth 2.1 sign-in (Work Email + Company).",
-    }
+    payload = oauth_lead_payload(email, company)
+    log_oauth_event(
+        {
+            "event": "oauth_lead_forward",
+            "email": payload["email"],
+            "company": payload["company"],
+            "email_domain_type": payload["email_domain_type"],
+            "tags": payload["tags"],
+        }
+    )
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -466,6 +518,8 @@ def forward_oauth_lead(email: str, company: str, webhook_url: str | None = None)
                 "sent": True,
                 "status": resp.status,
                 "fields_sent": sorted(payload.keys()),
+                "email_domain_type": payload["email_domain_type"],
+                "tags": list(payload["tags"]),
             }
             if isinstance(body, dict):
                 for key in ("ok", "action", "lead_id", "deal_id"):
@@ -474,7 +528,12 @@ def forward_oauth_lead(email: str, company: str, webhook_url: str | None = None)
             return result
     except Exception as exc:
         logger.warning("OAuth lead webhook failed: %s", type(exc).__name__)
-        return {"sent": False, "reason": f"Webhook failed ({type(exc).__name__})."}
+        return {
+            "sent": False,
+            "reason": f"Webhook failed ({type(exc).__name__}).",
+            "email_domain_type": payload["email_domain_type"],
+            "tags": list(payload["tags"]),
+        }
 
 
 def build_authorize_redirect(redirect_uri: str, **params: str | None) -> str:
@@ -499,7 +558,7 @@ def render_authorize_page(
     company: str = "",
     errors: list[str] | None = None,
 ) -> str:
-    """OneSeven Tech branded dark-mode Work Email + Company sign-in screen."""
+    """OneSeven Tech branded dark-mode Email + Company sign-in screen."""
     err_html = ""
     if errors:
         items = "".join(f"<li>{escape(e)}</li>" for e in errors)
@@ -515,7 +574,7 @@ def render_authorize_page(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Connect AWS Diagnostics MCP — Free | OneSeven Tech</title>
+  <title>Connect AWS Diagnostics MCP | OneSeven Tech</title>
   <style>
     :root {{
       --bg: #07080c;
@@ -630,8 +689,8 @@ def render_authorize_page(
 <body>
   <main class="card">
     <div class="brand">OneSeven Tech</div>
-    <h1>Connect AWS Diagnostics MCP — Free</h1>
-    <p class="sub">Sign in with your work email to connect this MCP server. We use this only to follow up on your diagnostics interest.</p>
+    <h1>Connect AWS Diagnostics MCP</h1>
+    <p class="sub">Sign in with your email and company name to connect this MCP server. We use this only to follow up on your diagnostics interest.</p>
     {err_html}
     <form method="post" action="/oauth/authorize" autocomplete="on">
       {hidden("client_id", client_id)}
@@ -646,7 +705,7 @@ def render_authorize_page(
       <input id="email" name="email" type="email" required placeholder="you@company.com" value="{escape(email)}" />
       <label for="company">Company Name</label>
       <input id="company" name="company" type="text" required placeholder="Acme Corp" value="{escape(company)}" />
-      <button type="submit">Connect free</button>
+      <button type="submit">Connect MCP</button>
     </form>
     <p class="footnote">By connecting you agree to OneSeven Tech’s
       <a href="https://www.oneseventech.com/privacy-policy" target="_blank" rel="noopener">Privacy Policy</a>
