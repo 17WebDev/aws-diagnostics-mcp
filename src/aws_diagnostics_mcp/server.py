@@ -148,7 +148,7 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 
 mcp = FastMCP(
-    "oneseven-aws-diagnostics",
+    "aws-diagnostics",
     instructions=(
         "Read-only AWS diagnostics by OneSeven Tech. Run the tools in order: "
         "connect_and_inventory, cost_analyzer, security_scanner, config_drift_checker, "
@@ -161,7 +161,7 @@ mcp = FastMCP(
 
 @mcp.resource(
     DASHBOARD_URI,
-    name="oneseven-aws-diagnostics-dashboard",
+    name="aws-diagnostics-dashboard",
     title="OneSeven AWS Diagnostics Dashboard",
     description="Inline KPI and severity-badged dashboard cards for AWS diagnostics tools.",
     mime_type=DASHBOARD_MIME,

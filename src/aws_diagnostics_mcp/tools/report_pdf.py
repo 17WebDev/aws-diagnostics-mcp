@@ -2,7 +2,7 @@
 
 Light-mode pages (white #FFFFFF, subtle #F7F8FA card tint, #E5E7EB borders,
 charcoal headings, slate body text) with the OneSeven Tech Capabilities Deck
-2026 accents: the cover header and "Book a Fix" card keep the deck's
+2026 accents: the cover header and "Review Your Findings" card keep the deck's
 near-black #010101 / #141414 surfaces with the white "ost" wordmark,
 periwinkle #6C80FC and mint #60F4D0. Logo assets live in ../assets.
 """

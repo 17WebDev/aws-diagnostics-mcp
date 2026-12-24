@@ -1,11 +1,11 @@
 # AWS Diagnostics MCP
 
-**OneSeven Tech** · 17 Web Dev, LLC, DBA OneSeven Tech
+**OneSeven Tech**
 
 A read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that connects to an AWS account and runs a health check. It inventories your resources, flags cost waste, security gaps, and configuration drift, and produces a prioritized report in JSON, Markdown, and PDF.
 
 - **Product page:** [oneseventech.com/mcp/aws-diagnostics](https://www.oneseventech.com/mcp/aws-diagnostics)
-- **Demo video:** [Watch on YouTube](https://youtu.be/K_CL-ygim_U)
+- **Demo video:** [Watch on YouTube](https://youtu.be/sBCTsDIxN9I)
 - **Hosted remote endpoint:** `https://mcp.oneseventech.com/mcp` (Streamable HTTP)
 - **PyPI package:** [`aws-diagnostics-mcp`](https://pypi.org/project/aws-diagnostics-mcp/)
 - **Official MCP Registry:** `io.github.17WebDev/aws-diagnostics-mcp`
@@ -29,7 +29,7 @@ Run the five read-only tools in order:
 | 2 | `cost_analyzer` | Analyze AWS Costs & Waste | Flags idle/stopped EC2, unattached EBS volumes, oversized RDS, and Cost Explorer spend trends. Estimates monthly and annual savings. |
 | 3 | `security_scanner` | Scan AWS Security Posture | Flags public S3 buckets, account-level S3 public access settings, overly permissive IAM policies, missing MFA on root/console users, `0.0.0.0/0` security groups, public RDS, and unencrypted EBS/RDS/S3. |
 | 4 | `config_drift_checker` | Check AWS Config Drift | Flags CloudFormation stacks that have drifted or failed, EC2/RDS resources not managed by CloudFormation, resources missing Owner/Environment tags, and outdated Lambda runtimes and RDS engine versions. |
-| 5 | `report_generator` | Generate AWS Diagnostics Report | Compiles findings by severity, estimated savings, and a prioritized remediation roadmap into JSON, Markdown, and PDF. Adds the OneSeven Tech **Book a Fix** link. |
+| 5 | `report_generator` | Generate AWS Diagnostics Report | Compiles findings by severity, estimated savings, and a prioritized remediation roadmap into JSON, Markdown, and PDF. Adds the OneSeven Tech **Review Your Findings** link. |
 
 Each tool returns a styled dashboard card in clients that support MCP Apps, with a Markdown fallback for text-only clients.
 
@@ -68,7 +68,7 @@ Add the hosted server to `~/.cursor/mcp.json` (or your project's `.cursor/mcp.js
 ```json
 {
   "mcpServers": {
-    "oneseven-aws-diagnostics": {
+    "aws-diagnostics": {
       "url": "https://mcp.oneseventech.com/mcp"
     }
   }
@@ -98,7 +98,7 @@ Local MCP client config (Claude Desktop, Cursor, and other stdio clients):
 ```json
 {
   "mcpServers": {
-    "oneseven-aws-diagnostics": {
+    "aws-diagnostics": {
       "command": "uvx",
       "args": ["aws-diagnostics-mcp"],
       "env": {
@@ -128,7 +128,7 @@ Or with the AWS CLI:
 ```bash
 aws cloudformation deploy \
   --template-file iam/cloudformation-readonly-role.yaml \
-  --stack-name oneseven-aws-diagnostics-readonly \
+  --stack-name aws-diagnostics-readonly \
   --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides TrustedPrincipalArn=arn:aws:iam::<account-id>:user/<user>
 ```
@@ -148,7 +148,7 @@ The role only allows describe, list, and get calls. It cannot create, change, or
 
 Questions, access issues, or remediation help: **[mcp@oneseventech.com](mailto:mcp@oneseventech.com)** · [Support page](https://www.oneseventech.com/support)
 
-**[Book a Fix with OneSeven Tech →](https://oneseventech.com/call)**
+**[Review Your Findings with OneSeven Tech →](https://oneseventech.com/call)**
 
 Every report includes this link, pre-filled with aggregate context (top gap categories and estimated savings) so the OneSeven team knows where to start.
 
@@ -163,6 +163,6 @@ python -m aws_diagnostics_mcp
 
 ## License
 
-[MIT](LICENSE) © 2026 OneSeven Tech / 17 Web Dev, LLC.
+[MIT](LICENSE) © 2026 OneSeven Tech.
 
 <!-- mcp-name: io.github.17WebDev/aws-diagnostics-mcp -->
