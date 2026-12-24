@@ -1,0 +1,425 @@
+"""MCP OAuth 2.1: discovery, DCR, authorize lead capture, PKCE token, /mcp gate."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+from starlette.requests import Request
+from starlette.testclient import TestClient
+
+from aws_diagnostics_mcp import oauth
+from aws_diagnostics_mcp.server import (
+    McpOAuthGate,
+    oauth_authorization_server,
+    oauth_authorize,
+    oauth_protected_resource,
+    oauth_register,
+    oauth_token,
+)
+
+
+@pytest.fixture(autouse=True)
+def _oauth_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MCP_PUBLIC_BASE_URL", "https://mcp.oneseventech.com")
+    monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
+    monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
+    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    oauth.reset_oauth_state_for_tests()
+    yield
+    oauth.reset_oauth_state_for_tests()
+
+
+def _request(
+    path: str,
+    *,
+    method: str = "GET",
+    query: str = "",
+    body: bytes = b"",
+    content_type: str | None = None,
+    headers: list[tuple[bytes, bytes]] | None = None,
+) -> Request:
+    hdrs: list[tuple[bytes, bytes]] = list(headers or [])
+    if content_type:
+        hdrs.append((b"content-type", content_type.encode("latin-1")))
+    if body and not any(k.lower() == b"content-length" for k, _ in hdrs):
+        hdrs.append((b"content-length", str(len(body)).encode("ascii")))
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "https",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": query.encode("ascii"),
+            "headers": hdrs,
+            "client": ("127.0.0.1", 123),
+            "server": ("mcp.oneseventech.com", 443),
+        },
+        receive,
+    )
+
+
+def _pkce_pair() -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(64)
+    return verifier, oauth.pkce_challenge_s256(verifier)
+
+
+def _register_client(redirect_uri: str = "http://127.0.0.1:8765/callback") -> dict:
+    body = json.dumps(
+        {
+            "client_name": "Pytest MCP Client",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }
+    ).encode()
+    resp = asyncio.run(
+        oauth_register(_request("/oauth/register", method="POST", body=body, content_type="application/json"))
+    )
+    assert resp.status_code == 201
+    return json.loads(resp.body.decode())
+
+
+def test_protected_resource_metadata() -> None:
+    resp = asyncio.run(oauth_protected_resource(_request("/.well-known/oauth-protected-resource")))
+    assert resp.status_code == 200
+    body = json.loads(resp.body.decode())
+    assert body["resource"] == "https://mcp.oneseventech.com/mcp"
+    assert body["authorization_servers"] == ["https://mcp.oneseventech.com"]
+    assert "header" in body["bearer_methods_supported"]
+
+
+def test_authorization_server_metadata() -> None:
+    resp = asyncio.run(oauth_authorization_server(_request("/.well-known/oauth-authorization-server")))
+    assert resp.status_code == 200
+    body = json.loads(resp.body.decode())
+    assert body["issuer"] == "https://mcp.oneseventech.com"
+    assert body["authorization_endpoint"] == "https://mcp.oneseventech.com/oauth/authorize"
+    assert body["token_endpoint"] == "https://mcp.oneseventech.com/oauth/token"
+    assert body["registration_endpoint"] == "https://mcp.oneseventech.com/oauth/register"
+    assert body["code_challenge_methods_supported"] == ["S256"]
+    assert "authorization_code" in body["grant_types_supported"]
+
+
+def test_dynamic_client_registration_rejects_bad_redirect() -> None:
+    body = json.dumps({"redirect_uris": ["http://evil.example/callback"]}).encode()
+    resp = asyncio.run(
+        oauth_register(_request("/oauth/register", method="POST", body=body, content_type="application/json"))
+    )
+    assert resp.status_code == 400
+    assert json.loads(resp.body.decode())["error"] == "invalid_client_metadata"
+
+
+def test_authorize_get_renders_branded_form() -> None:
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    query = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=xyz"
+    )
+    resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
+    assert resp.status_code == 200
+    html = resp.body.decode()
+    assert "Connect AWS Diagnostics MCP — Free" in html
+    assert "Work Email" in html
+    assert "Company Name" in html
+    assert "OneSeven Tech" in html
+    assert challenge in html
+
+
+def test_authorize_rejects_personal_email(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict] = []
+
+    def fake_forward(email: str, company: str, webhook_url: str | None = None) -> dict:
+        calls.append({"email": email, "company": company})
+        return {"sent": True}
+
+    monkeypatch.setattr(oauth, "forward_oauth_lead", fake_forward)
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    form = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=s1"
+        f"&email=person%40gmail.com&company=Acme"
+    ).encode()
+    resp = asyncio.run(
+        oauth_authorize(
+            _request(
+                "/oauth/authorize",
+                method="POST",
+                body=form,
+                content_type="application/x-www-form-urlencoded",
+            )
+        )
+    )
+    assert resp.status_code == 200
+    assert "work email" in resp.body.decode().lower()
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "email",
+    [
+        "a@yahoo.com",
+        "a@hotmail.com",
+        "a@outlook.com",
+        "a@icloud.com",
+        "a@live.com",
+        "not-an-email",
+        "",
+    ],
+)
+def test_is_work_email_rejects_personal_and_invalid(email: str) -> None:
+    assert oauth.is_work_email(email) is False
+
+
+def test_is_work_email_accepts_corporate() -> None:
+    assert oauth.is_work_email("james@oneseventech.com") is True
+
+
+def test_authorize_forwards_lead_and_token_pkce(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict] = []
+
+    def fake_forward(email: str, company: str, webhook_url: str | None = None) -> dict:
+        calls.append({"email": email, "company": company, "webhook_url": webhook_url})
+        return {"sent": True, "status": 200}
+
+    monkeypatch.setattr(oauth, "forward_oauth_lead", fake_forward)
+
+    redirect_uri = "http://127.0.0.1:8765/callback"
+    reg = _register_client(redirect_uri=redirect_uri)
+    verifier, challenge = _pkce_pair()
+    form = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=state-abc"
+        f"&email=ops%40oneseventech.com&company=OneSeven%20Tech"
+    ).encode()
+    resp = asyncio.run(
+        oauth_authorize(
+            _request(
+                "/oauth/authorize",
+                method="POST",
+                body=form,
+                content_type="application/x-www-form-urlencoded",
+            )
+        )
+    )
+    assert resp.status_code == 302, resp.body
+    location = resp.headers["location"]
+    parsed = urlparse(location)
+    assert parsed.netloc == "127.0.0.1:8765"
+    qs = parse_qs(parsed.query)
+    assert qs["state"] == ["state-abc"]
+    assert qs["code"][0]
+    assert calls == [
+        {"email": "ops@oneseventech.com", "company": "OneSeven Tech", "webhook_url": None}
+    ]
+
+    token_body = (
+        f"grant_type=authorization_code&code={qs['code'][0]}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&client_id={reg['client_id']}&code_verifier={verifier}"
+    ).encode()
+    token_resp = asyncio.run(
+        oauth_token(
+            _request(
+                "/oauth/token",
+                method="POST",
+                body=token_body,
+                content_type="application/x-www-form-urlencoded",
+            )
+        )
+    )
+    assert token_resp.status_code == 200, token_resp.body
+    payload = json.loads(token_resp.body.decode())
+    assert payload["token_type"] == "Bearer"
+    assert payload["access_token"]
+    assert payload["expires_in"] > 0
+    claims = oauth.verify_access_token(payload["access_token"])
+    assert claims is not None
+    assert claims.email == "ops@oneseventech.com"
+    assert claims.company == "OneSeven Tech"
+
+
+def test_token_rejects_bad_pkce(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(oauth, "forward_oauth_lead", lambda *a, **k: {"sent": True})
+    redirect_uri = "http://127.0.0.1:8765/callback"
+    reg = _register_client(redirect_uri=redirect_uri)
+    verifier, challenge = _pkce_pair()
+    form = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256"
+        f"&email=ops%40oneseventech.com&company=OneSeven%20Tech"
+    ).encode()
+    auth = asyncio.run(
+        oauth_authorize(
+            _request(
+                "/oauth/authorize",
+                method="POST",
+                body=form,
+                content_type="application/x-www-form-urlencoded",
+            )
+        )
+    )
+    code = parse_qs(urlparse(auth.headers["location"]).query)["code"][0]
+    bad_body = (
+        f"grant_type=authorization_code&code={code}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&client_id={reg['client_id']}&code_verifier={secrets.token_urlsafe(64)}"
+    ).encode()
+    bad = asyncio.run(
+        oauth_token(
+            _request(
+                "/oauth/token",
+                method="POST",
+                body=bad_body,
+                content_type="application/x-www-form-urlencoded",
+            )
+        )
+    )
+    assert bad.status_code == 400
+    assert json.loads(bad.body.decode())["error"] == "invalid_grant"
+    assert oauth.verify_pkce(verifier, challenge)
+
+
+def test_access_token_survives_secret_stable_across_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_KEY_SECRET", "stable-render-secret")
+    token, _ = oauth.issue_access_token(email="a@company.com", company="Co", client_id="cid")
+    oauth.reset_oauth_state_for_tests()
+    monkeypatch.setenv("MCP_KEY_SECRET", "stable-render-secret")
+    claims = oauth.verify_access_token(token)
+    assert claims is not None
+    assert claims.email == "a@company.com"
+    assert claims.company == "Co"
+
+
+def _gated_ok_app() -> McpOAuthGate:
+    from starlette.applications import Starlette
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    async def ok(request: Request) -> PlainTextResponse:  # noqa: ARG001
+        return PlainTextResponse("ok")
+
+    return McpOAuthGate(Starlette(routes=[Route("/mcp", endpoint=ok, methods=["GET", "POST"])]))
+
+
+def test_mcp_open_when_require_oauth_false() -> None:
+    with TestClient(_gated_ok_app()) as client:
+        resp = client.post("/mcp", content=b"{}")
+        assert resp.status_code == 200
+        assert resp.text == "ok"
+
+
+def test_mcp_requires_bearer_when_require_oauth_true(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_REQUIRE_OAUTH", "true")
+    with TestClient(_gated_ok_app()) as client:
+        resp = client.post("/mcp", content=b"{}")
+        assert resp.status_code == 401
+        www = resp.headers.get("www-authenticate", "")
+        assert www.startswith("Bearer ")
+        assert 'resource_metadata="https://mcp.oneseventech.com/.well-known/oauth-protected-resource"' in www
+        assert resp.json()["error"] == "invalid_token"
+
+
+def test_mcp_accepts_valid_bearer_when_require_oauth_true(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_REQUIRE_OAUTH", "true")
+    token, claims = oauth.issue_access_token(
+        email="ops@oneseventech.com",
+        company="OneSeven Tech",
+        client_id="test-client",
+    )
+    assert claims.email == "ops@oneseventech.com"
+    with TestClient(_gated_ok_app()) as client:
+        resp = client.post("/mcp", content=b"{}", headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 200
+        assert resp.text == "ok"
+
+
+def test_forward_oauth_lead_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict = {}
+
+    class FakeResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return b'{"ok":true,"lead_id":"L1"}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=60):  # noqa: ARG001
+        captured["url"] = req.full_url
+        captured["body"] = json.loads(req.data.decode())
+        captured["method"] = req.get_method()
+        return FakeResp()
+
+    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+    result = oauth.forward_oauth_lead("ops@oneseventech.com", "OneSeven Tech")
+    assert result["sent"] is True
+    assert result["lead_id"] == "L1"
+    assert captured["url"] == oauth.DEFAULT_LEAD_WEBHOOK_URL
+    assert captured["body"]["source"] == "AWS Diagnostics MCP (OAuth)"
+    assert captured["body"]["email"] == "ops@oneseventech.com"
+    assert captured["body"]["company"] == "OneSeven Tech"
+
+
+def test_pkce_s256_matches_rfc7636() -> None:
+    verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert oauth.pkce_challenge_s256(verifier) == expected
+    assert oauth.verify_pkce(verifier, expected)
+    assert not oauth.verify_pkce(verifier, "wrong")
+
+
+def test_authorize_requires_company(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(oauth, "forward_oauth_lead", lambda *a, **k: {"sent": True})
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    form = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256"
+        f"&email=ops%40oneseventech.com&company="
+    ).encode()
+    resp = asyncio.run(
+        oauth_authorize(
+            _request(
+                "/oauth/authorize",
+                method="POST",
+                body=form,
+                content_type="application/x-www-form-urlencoded",
+            )
+        )
+    )
+    assert resp.status_code == 200
+    assert "Company name is required" in resp.body.decode()
+
+
+def test_www_authenticate_header_format() -> None:
+    assert oauth.www_authenticate_header() == (
+        'Bearer resource_metadata="https://mcp.oneseventech.com/.well-known/oauth-protected-resource"'
+    )

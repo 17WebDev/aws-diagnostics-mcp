@@ -13,7 +13,7 @@ A read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) serv
 
 | | |
 |---|---|
-| **Hosted Remote MCP Endpoint** | `https://mcp.oneseventech.com/mcp` (Streamable HTTP; no OAuth required — pass your read-only `role_arn` per session) |
+| **Hosted Remote MCP Endpoint** | `https://mcp.oneseventech.com/mcp` (Streamable HTTP; MCP OAuth 2.1 available — pass your read-only `role_arn` per session) |
 | **PyPI / Local CLI** | [`aws-diagnostics-mcp`](https://pypi.org/project/aws-diagnostics-mcp/) — `uvx aws-diagnostics-mcp` or `pip install aws-diagnostics-mcp` |
 | **Support** | [mcp@oneseventech.com](mailto:mcp@oneseventech.com) |
 | **Privacy Policy** | [oneseventech.com/privacy-policy](https://www.oneseventech.com/privacy-policy) |
@@ -45,7 +45,13 @@ Point any remote MCP client at the Streamable HTTP endpoint:
 https://mcp.oneseventech.com/mcp
 ```
 
-No OAuth is required. For each session, call `connect_and_inventory` with a cross-account read-only `role_arn` (and `external_id` if you configured one). See [Read-only AWS setup](#read-only-aws-setup).
+MCP clients that support OAuth 2.1 discover metadata at
+`/.well-known/oauth-protected-resource` and complete a short Work Email + Company
+sign-in at `/oauth/authorize` (Dynamic Client Registration + PKCE). Bearer auth on
+`/mcp` is controlled by `MCP_REQUIRE_OAUTH` (default `false` so directory reviews
+keep working). For each session, call `connect_and_inventory` with a cross-account
+read-only `role_arn` (and `external_id` if you configured one). See
+[Read-only AWS setup](#read-only-aws-setup).
 
 ### Claude
 
@@ -140,7 +146,7 @@ The role only allows describe, list, and get calls. It cannot create, change, or
 - **Read-only.** Every AWS call is a describe/list/get action. The source is small and can be audited.
 - **Local mode.** With stdio, the server runs on your machine through your MCP client. Credentials come from your local AWS credential chain.
 - **Hosted mode.** With Streamable HTTP, you assume a read-only role you control (`role_arn`) for the session. Inventory and findings stay in that session; PDF report downloads use short-lived tokens.
-- **Lead capture is opt-in and off by default.** Only if you set `opt_in_lead_capture=true` and provide a company name and email does `report_generator` send a summary to OneSeven Tech. That summary contains only: company name, email, a **hashed** AWS account ID, finding counts by severity, top gap categories, and estimated savings. It never includes resource names, ARNs, IPs, bucket names, configs, or the raw account ID. The webhook URL comes from `ONESEVEN_LEAD_WEBHOOK_URL` and must use HTTPS.
+- **Lead capture.** Hosted OAuth sign-in collects work email + company and posts to `ONESEVEN_LEAD_WEBHOOK_URL` with source `AWS Diagnostics MCP (OAuth)` (personal domains like Gmail/Yahoo/Hotmail/Outlook/iCloud are rejected). Separately, `report_generator` lead capture stays opt-in and off by default (`opt_in_lead_capture=true` with company + email). Report leads include only: company name, email, a **hashed** AWS account ID, finding counts by severity, top gap categories, and estimated savings — never resource names, ARNs, IPs, bucket names, configs, or the raw account ID. The webhook URL must use HTTPS. Access tokens are HMAC-signed with `MCP_KEY_SECRET` so they survive Render restarts.
 - **Privacy policy:** [https://www.oneseventech.com/privacy-policy](https://www.oneseventech.com/privacy-policy)
 - **Terms:** [https://www.oneseventech.com/terms](https://www.oneseventech.com/terms)
 

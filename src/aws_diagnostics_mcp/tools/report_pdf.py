@@ -424,7 +424,7 @@ def _make_flowables():
             c.roundRect(22, h - 26, 24, 3, 1.5, stroke=0, fill=1)
             c.setFillColor(_hex(ACCENT_SOFT))
             c.setFont(F["sb"], 7.2)
-            c.drawString(52, h - 26.5, "ONESEVEN TECH   ·   BOOK A FIX", charSpace=0.8)
+            c.drawString(52, h - 26.5, "ONESEVEN TECH   ·   NEXT STEPS", charSpace=0.8)
             c.setFillColor(_hex(WHITE))
             c.setFont(F["b"], 16)
             c.drawString(22, h - 52, self.headline)

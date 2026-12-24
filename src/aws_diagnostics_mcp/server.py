@@ -5,13 +5,16 @@ Transports:
 - ``streamable-http``: hosted remote use (e.g. Render / App Runner). Serves MCP at
   ``/mcp``, a health check at ``GET /health``, email-for-key lead capture at
   ``POST /api/keys``, OpenAI domain verification at
-  ``GET /.well-known/openai-apps-challenge``, and short-lived report downloads
+  ``GET /.well-known/openai-apps-challenge``, MCP OAuth 2.1 discovery + login at
+  ``/.well-known/oauth-*`` and ``/oauth/*``, and short-lived report downloads
   at ``GET /reports/<token>.pdf``. Remote mode requires each user to supply a
   cross-account read-only ``role_arn`` (unless ``demo_mode=True``).
 
-``/mcp`` remains usable without an API key so directory reviews keep working.
+``/mcp`` remains usable without an API key or OAuth token while
+``MCP_REQUIRE_OAUTH`` is unset/false so directory reviews keep working.
 Optional ``?key=ost_…`` / ``Authorization: Bearer ost_…`` only enables usage
-logging tied to the lead form signup.
+logging tied to the lead form signup. When a valid OAuth Bearer token is
+present, the user's email/company is logged on every tool call.
 """
 
 from __future__ import annotations
@@ -20,18 +23,22 @@ import argparse
 import functools
 import inspect
 import json
+import logging
 import os
+import time
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import parse_qs
 
 import anyio
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import keys, state
+from . import keys, oauth, state
 from .present import present_tool_result
 from .tools import (
     config_drift_checker,
@@ -41,6 +48,8 @@ from .tools import (
     security_scanner,
 )
 from .ui import DASHBOARD_MIME, DASHBOARD_URI, load_dashboard_html
+
+logger = logging.getLogger(__name__)
 
 # Human-readable titles for Claude Connectors / OpenAI Plugin directories (tool.title
 # and annotations.title). Keep readOnlyHint on every tool — all AWS calls are describe/list/get.
@@ -130,6 +139,27 @@ def _session_key(ctx: Context | None) -> str:
         return state.DEFAULT_SESSION_KEY
 
 
+def _log_oauth_identity(ctx: Context | None) -> None:
+    """When a valid OAuth Bearer token is present, log email/company for the tool call."""
+    if ctx is None:
+        return
+    try:
+        request = ctx.request_context.request
+    except Exception:  # pragma: no cover
+        return
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return
+    claims = oauth.claims_from_authorization_header(headers.get("authorization"))
+    if claims is None:
+        return
+    logger.info(
+        "oauth_user tool_call email=%s company=%s",
+        claims.email,
+        claims.company,
+    )
+
+
 def _bind_api_key(ctx: Context | None) -> None:
     """Attach optional lead-form API key from query/Bearer (never required)."""
     if ctx is None:
@@ -161,6 +191,7 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
     async def wrapper(*args: Any, ctx: Context = None, **kwargs: Any) -> Any:  # type: ignore[assignment]
         session_key = _session_key(ctx)
         _bind_api_key(ctx)
+        _log_oauth_identity(ctx)
         keys.log_tool_usage(tool_name)
 
         def run() -> Any:
@@ -300,6 +331,300 @@ async def openai_apps_challenge(request: Request) -> Response:
     return Response(status_code=404)
 
 
+@mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET", "OPTIONS"])
+async def oauth_protected_resource(request: Request) -> Response:
+    """RFC 9728 Protected Resource Metadata for the MCP endpoint."""
+    if request.method == "OPTIONS":
+        return Response(
+            status_code=204,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, OPTIONS",
+                "Access-Control-Allow-Headers": "*",
+            },
+        )
+    return JSONResponse(
+        oauth.protected_resource_metadata(),
+        headers={
+            "Cache-Control": "public, max-age=300",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
+@mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET", "OPTIONS"])
+async def oauth_authorization_server(request: Request) -> Response:
+    """RFC 8414 Authorization Server Metadata."""
+    if request.method == "OPTIONS":
+        return Response(
+            status_code=204,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, OPTIONS",
+                "Access-Control-Allow-Headers": "*",
+            },
+        )
+    return JSONResponse(
+        oauth.authorization_server_metadata(),
+        headers={
+            "Cache-Control": "public, max-age=300",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
+@mcp.custom_route("/oauth/register", methods=["POST", "OPTIONS"])
+async def oauth_register(request: Request) -> Response:
+    """RFC 7591 Dynamic Client Registration (public clients; no client_secret)."""
+    if request.method == "OPTIONS":
+        return Response(
+            status_code=204,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "POST, OPTIONS",
+                "Access-Control-Allow-Headers": "*",
+            },
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(
+            {"error": "invalid_client_metadata", "error_description": "Request body must be JSON"},
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+    if not isinstance(body, dict):
+        return JSONResponse(
+            {"error": "invalid_client_metadata", "error_description": "Request body must be a JSON object"},
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+    redirect_uris = body.get("redirect_uris") or []
+    if isinstance(redirect_uris, str):
+        redirect_uris = [redirect_uris]
+    if not isinstance(redirect_uris, list):
+        return JSONResponse(
+            {"error": "invalid_redirect_uri", "error_description": "redirect_uris must be an array"},
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+    try:
+        client = oauth.register_client(
+            redirect_uris=[str(u) for u in redirect_uris],
+            client_name=str(body.get("client_name") or "") or None,
+            grant_types=[str(g) for g in body["grant_types"]] if isinstance(body.get("grant_types"), list) else None,
+            response_types=[str(r) for r in body["response_types"]] if isinstance(body.get("response_types"), list) else None,
+            token_endpoint_auth_method=str(body.get("token_endpoint_auth_method") or "none"),
+            scope=str(body.get("scope") or "mcp"),
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            {"error": "invalid_client_metadata", "error_description": str(exc)},
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+    return JSONResponse(
+        client,
+        status_code=201,
+        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+    )
+
+
+def _authorize_params_from_mapping(data: Any) -> dict[str, str]:
+    if hasattr(data, "multi_items"):
+        items = list(data.multi_items())
+        out: dict[str, str] = {}
+        for key, value in items:
+            if isinstance(value, str):
+                out[str(key)] = value
+        return out
+    if isinstance(data, dict):
+        return {str(k): str(v) for k, v in data.items() if v is not None}
+    return {}
+
+
+@mcp.custom_route("/oauth/authorize", methods=["GET", "POST"])
+async def oauth_authorize(request: Request) -> Response:
+    """Branded Work Email + Company sign-in; issues a short-lived auth code."""
+    if request.method == "GET":
+        params = _authorize_params_from_mapping(request.query_params)
+    else:
+        form = await request.form()
+        params = _authorize_params_from_mapping(form)
+
+    client_id = (params.get("client_id") or "").strip()
+    redirect_uri = (params.get("redirect_uri") or "").strip()
+    response_type = (params.get("response_type") or "code").strip()
+    code_challenge = (params.get("code_challenge") or "").strip()
+    code_challenge_method = (params.get("code_challenge_method") or "S256").strip()
+    state = params.get("state")
+    scope = params.get("scope")
+    resource = params.get("resource")
+    email = params.get("email") or ""
+    company = params.get("company") or ""
+
+    def page(errors: list[str] | None = None) -> HTMLResponse:
+        return HTMLResponse(
+            oauth.render_authorize_page(
+                client_id=client_id,
+                redirect_uri=redirect_uri,
+                response_type=response_type,
+                code_challenge=code_challenge,
+                code_challenge_method=code_challenge_method,
+                state=state,
+                scope=scope,
+                resource=resource,
+                email=email,
+                company=company,
+                errors=errors,
+            )
+        )
+
+    if not client_id or not redirect_uri or not code_challenge:
+        return page(["Missing required OAuth parameters (client_id, redirect_uri, code_challenge)."])
+    if response_type != "code":
+        return page(["Unsupported response_type. Only 'code' is supported."])
+    if code_challenge_method.upper() != "S256":
+        return page(["code_challenge_method must be S256."])
+
+    client = oauth.get_client(client_id)
+    if client is None:
+        return page([f"Unknown client_id '{client_id}'. Register via /oauth/register first."])
+    if not oauth.client_allows_redirect(client, redirect_uri):
+        return page(["redirect_uri is not registered for this client."])
+
+    if request.method == "GET":
+        return page()
+
+    errors = oauth.validate_lead_fields(email, company)
+    if errors:
+        return page(errors)
+
+    # Best-effort lead forward — never block the OAuth redirect on CRM outages.
+    lead = await anyio.to_thread.run_sync(oauth.forward_oauth_lead, email, company)
+    if not lead.get("sent"):
+        logger.info("oauth_lead_not_sent reason=%s", lead.get("reason"))
+
+    auth = oauth.create_authorization_code(
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        code_challenge=code_challenge,
+        code_challenge_method=code_challenge_method,
+        email=email,
+        company=company,
+        state=state,
+        scope=scope,
+        resource=resource,
+    )
+    location = oauth.build_authorize_redirect(redirect_uri, code=auth.code, state=state)
+    return RedirectResponse(url=location, status_code=302, headers={"Cache-Control": "no-store"})
+
+
+async def _parse_token_request(request: Request) -> dict[str, str]:
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+        except Exception:
+            return {}
+        if isinstance(body, dict):
+            return {str(k): str(v) for k, v in body.items() if v is not None}
+        return {}
+    # Default: application/x-www-form-urlencoded (OAuth 2.1)
+    raw = (await request.body()).decode("utf-8", errors="replace")
+    parsed = parse_qs(raw, keep_blank_values=True)
+    return {k: (v[0] if v else "") for k, v in parsed.items()}
+
+
+@mcp.custom_route("/oauth/token", methods=["POST", "OPTIONS"])
+async def oauth_token(request: Request) -> Response:
+    """Exchange an authorization code for a signed Bearer access token (PKCE)."""
+    if request.method == "OPTIONS":
+        return Response(
+            status_code=204,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "POST, OPTIONS",
+                "Access-Control-Allow-Headers": "*",
+            },
+        )
+
+    params = await _parse_token_request(request)
+    grant_type = (params.get("grant_type") or "").strip()
+    if grant_type != "authorization_code":
+        return JSONResponse(
+            {"error": "unsupported_grant_type", "error_description": "Only authorization_code is supported"},
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+
+    code = (params.get("code") or "").strip()
+    redirect_uri = (params.get("redirect_uri") or "").strip()
+    client_id = (params.get("client_id") or "").strip()
+    code_verifier = (params.get("code_verifier") or "").strip()
+
+    if not code or not redirect_uri or not client_id or not code_verifier:
+        return JSONResponse(
+            {
+                "error": "invalid_request",
+                "error_description": "code, redirect_uri, client_id, and code_verifier are required",
+            },
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+
+    client = oauth.get_client(client_id)
+    if client is None:
+        return JSONResponse(
+            {"error": "invalid_client", "error_description": "Unknown client_id"},
+            status_code=401,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+
+    auth = oauth.consume_authorization_code(code)
+    if auth is None:
+        return JSONResponse(
+            {"error": "invalid_grant", "error_description": "Authorization code is invalid or expired"},
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+    if auth.get("client_id") != client_id or auth.get("redirect_uri") != redirect_uri:
+        return JSONResponse(
+            {"error": "invalid_grant", "error_description": "Authorization code does not match client/redirect_uri"},
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+    if (auth.get("code_challenge_method") or "S256").upper() != "S256":
+        return JSONResponse(
+            {"error": "invalid_grant", "error_description": "Unsupported code_challenge_method"},
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+    if not oauth.verify_pkce(code_verifier, str(auth.get("code_challenge") or "")):
+        return JSONResponse(
+            {"error": "invalid_grant", "error_description": "PKCE verification failed"},
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+
+    token, claims = oauth.issue_access_token(
+        email=str(auth.get("email") or ""),
+        company=str(auth.get("company") or ""),
+        client_id=client_id,
+        scope=str(auth.get("scope") or "mcp"),
+    )
+    expires_in = max(0, int(claims.exp) - int(time.time()))
+    return JSONResponse(
+        {
+            "access_token": token,
+            "token_type": "Bearer",
+            "expires_in": expires_in,
+            "scope": claims.scope,
+        },
+        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+    )
+
+
 @mcp.custom_route("/reports/{name}", methods=["GET"])
 async def download_report(request: Request) -> Response:
     name = request.path_params.get("name", "")
@@ -315,6 +640,65 @@ async def download_report(request: Request) -> Response:
             "Cache-Control": "no-store",
         },
     )
+
+
+class McpOAuthGate:
+    """ASGI wrapper that optionally requires a Bearer token for ``/mcp``.
+
+    - ``MCP_REQUIRE_OAUTH=false`` (default): ``/mcp`` stays open for directory
+      reviews; a valid Bearer token is still decoded so tool calls can log identity.
+    - ``MCP_REQUIRE_OAUTH=true``: missing/invalid Bearer → 401 + WWW-Authenticate.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path") or ""
+        # Streamable HTTP is mounted at /mcp (and may include a trailing slash).
+        if path != "/mcp" and not path.startswith("/mcp/"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+        claims = oauth.claims_from_authorization_header(headers.get("authorization"))
+
+        if oauth.require_oauth() and claims is None:
+            body = json.dumps(
+                {"error": "invalid_token", "error_description": "Authentication required"}
+            ).encode("utf-8")
+            www = oauth.www_authenticate_header()
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"www-authenticate", www.encode("latin-1")),
+                        (b"cache-control", b"no-store"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        if claims is not None:
+            # Stash for downstream introspection / tests; tool wrappers also decode the header.
+            scope.setdefault("state", {})
+            if isinstance(scope["state"], dict):
+                scope["state"]["oauth_claims"] = claims
+
+        await self.app(scope, receive, send)
+
+
+def streamable_http_app():
+    """Starlette app for Streamable HTTP, with optional OAuth gate on ``/mcp``."""
+    return McpOAuthGate(mcp.streamable_http_app())
 
 
 def main() -> None:
@@ -336,7 +720,21 @@ def main() -> None:
         mcp.settings.host = args.host
         mcp.settings.port = args.port
         mcp.settings.streamable_http_path = "/mcp"
-        mcp.run(transport="streamable-http")
+        # Use our gated ASGI app so MCP_REQUIRE_OAUTH can enforce Bearer auth
+        # (FastMCP's built-in auth always requires tokens; we keep the gate optional).
+        import uvicorn
+
+        async def _run() -> None:
+            config = uvicorn.Config(
+                streamable_http_app(),
+                host=mcp.settings.host,
+                port=mcp.settings.port,
+                log_level=mcp.settings.log_level.lower(),
+            )
+            server = uvicorn.Server(config)
+            await server.serve()
+
+        anyio.run(_run)
     else:
         # stdio stays local unless explicitly forced into remote rules.
         if not _env_flag("MCP_REMOTE_MODE"):
