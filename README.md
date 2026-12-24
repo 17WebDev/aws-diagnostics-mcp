@@ -2,19 +2,26 @@
 
 **OneSeven Tech** · 17 Web Dev, LLC, DBA OneSeven Tech
 
-A read-only [Model Context Protocol](https://modelcontextprotocol.io) server that connects to an AWS account and runs a health check. It flags cost waste, security gaps, and configuration drift, then produces a prioritized report.
+A read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that connects to an AWS account and runs a health check. It inventories your resources, flags cost waste, security gaps, and configuration drift, and produces a prioritized report in JSON, Markdown, and PDF.
+
+- **Product page:** [oneseventech.com/mcp/aws-diagnostics](https://www.oneseventech.com/mcp/aws-diagnostics)
+- **Demo video:** [Watch on YouTube](https://youtu.be/K_CL-ygim_U)
+- **Hosted remote endpoint:** `https://mcp.oneseventech.com/mcp` (Streamable HTTP)
+- **PyPI package:** [`aws-diagnostics-mcp`](https://pypi.org/project/aws-diagnostics-mcp/)
+- **Official MCP Registry:** `io.github.17WebDev/aws-diagnostics-mcp`
+- **Support:** [mcp@oneseventech.com](mailto:mcp@oneseventech.com) · [Support page](https://www.oneseventech.com/support)
 
 | | |
 |---|---|
-| **Hosted Remote MCP Endpoint** | `https://aws-diagnostics-mcp.onrender.com/mcp` (Streamable HTTP; no OAuth required — pass your read-only `role_arn` per session) |
+| **Hosted Remote MCP Endpoint** | `https://mcp.oneseventech.com/mcp` (Streamable HTTP; no OAuth required — pass your read-only `role_arn` per session) |
 | **PyPI / Local CLI** | [`aws-diagnostics-mcp`](https://pypi.org/project/aws-diagnostics-mcp/) — `uvx aws-diagnostics-mcp` or `pip install aws-diagnostics-mcp` |
-| **Official MCP Registry** | `io.github.17WebDev/aws-diagnostics-mcp` |
-| **Support** | [hello@oneseventech.com](mailto:hello@oneseventech.com) |
+| **Support** | [mcp@oneseventech.com](mailto:mcp@oneseventech.com) |
 | **Privacy Policy** | [oneseventech.com/privacy-policy](https://www.oneseventech.com/privacy-policy) |
+| **Terms** | [oneseventech.com/terms](https://www.oneseventech.com/terms) |
 
 ## Tools
 
-Run the five tools in order:
+Run the five read-only tools in order:
 
 | # | Tool | Title | What it does |
 |---|------|-------|--------------|
@@ -24,19 +31,51 @@ Run the five tools in order:
 | 4 | `config_drift_checker` | Check AWS Config Drift | Flags CloudFormation stacks that have drifted or failed, EC2/RDS resources not managed by CloudFormation, resources missing Owner/Environment tags, and outdated Lambda runtimes and RDS engine versions. |
 | 5 | `report_generator` | Generate AWS Diagnostics Report | Compiles findings by severity, estimated savings, and a prioritized remediation roadmap into JSON, Markdown, and PDF. Adds the OneSeven Tech **Book a Fix** link. |
 
+Each tool returns a styled dashboard card in clients that support MCP Apps, with a Markdown fallback for text-only clients.
+
 Savings figures are rough estimates based on approximate on-demand list prices. They are directional, not a billing quote.
 
-## Hosted remote MCP
+## Quickstart
 
-Point your MCP client at the Streamable HTTP endpoint:
+### Hosted remote endpoint (recommended)
+
+Point any remote MCP client at the Streamable HTTP endpoint:
 
 ```text
-https://aws-diagnostics-mcp.onrender.com/mcp
+https://mcp.oneseventech.com/mcp
 ```
 
-No OAuth is required. For each session, call `connect_and_inventory` with a cross-account read-only `role_arn` (and `external_id` if you configured one). See [Read-only AWS setup](#read-only-aws-setup) below.
+No OAuth is required. For each session, call `connect_and_inventory` with a cross-account read-only `role_arn` (and `external_id` if you configured one). See [Read-only AWS setup](#read-only-aws-setup).
 
-## Install and configure (local / stdio)
+### Claude
+
+1. In Claude, open **Settings → Connectors → Add custom connector**.
+2. Paste `https://mcp.oneseventech.com/mcp` and save.
+3. Start a chat, enable the connector, and ask: *"Run an AWS diagnostics health check on my account."*
+
+For Claude Desktop with the local stdio server, use the [local configuration](#local--stdio) below.
+
+### ChatGPT
+
+1. In ChatGPT, open **Settings → Apps & Connectors** (developer mode may be required to add a custom connector).
+2. Create a connector with the URL `https://mcp.oneseventech.com/mcp`.
+3. Enable it in a conversation and ask ChatGPT to run the AWS diagnostics tools in order.
+
+### Cursor
+
+Add the hosted server to `~/.cursor/mcp.json` (or your project's `.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "oneseven-aws-diagnostics": {
+      "url": "https://mcp.oneseventech.com/mcp"
+    }
+  }
+}
+```
+
+### PyPI (local / stdio)
 
 ```bash
 uvx aws-diagnostics-mcp
@@ -52,7 +91,9 @@ uvx --from . aws-diagnostics-mcp
 pipx install .
 ```
 
-Claude Desktop / Cursor MCP config (stdio):
+### Local / stdio
+
+Local MCP client config (Claude Desktop, Cursor, and other stdio clients):
 
 ```json
 {
@@ -69,18 +110,6 @@ Claude Desktop / Cursor MCP config (stdio):
 ```
 
 Local checkout version of the same config: `"args": ["--from", "/path/to/aws-diagnostics-mcp", "aws-diagnostics-mcp"]`.
-
-Remote / hosted client config example (Streamable HTTP):
-
-```json
-{
-  "mcpServers": {
-    "oneseven-aws-diagnostics": {
-      "url": "https://aws-diagnostics-mcp.onrender.com/mcp"
-    }
-  }
-}
-```
 
 ## Read-only AWS setup
 
@@ -113,10 +142,11 @@ The role only allows describe, list, and get calls. It cannot create, change, or
 - **Hosted mode.** With Streamable HTTP, you assume a read-only role you control (`role_arn`) for the session. Inventory and findings stay in that session; PDF report downloads use short-lived tokens.
 - **Lead capture is opt-in and off by default.** Only if you set `opt_in_lead_capture=true` and provide a company name and email does `report_generator` send a summary to OneSeven Tech. That summary contains only: company name, email, a **hashed** AWS account ID, finding counts by severity, top gap categories, and estimated savings. It never includes resource names, ARNs, IPs, bucket names, configs, or the raw account ID. The webhook URL comes from `ONESEVEN_LEAD_WEBHOOK_URL` and must use HTTPS.
 - **Privacy policy:** [https://www.oneseventech.com/privacy-policy](https://www.oneseventech.com/privacy-policy)
+- **Terms:** [https://www.oneseventech.com/terms](https://www.oneseventech.com/terms)
 
 ## Support
 
-Questions, access issues, or remediation help: **[hello@oneseventech.com](mailto:hello@oneseventech.com)**
+Questions, access issues, or remediation help: **[mcp@oneseventech.com](mailto:mcp@oneseventech.com)** · [Support page](https://www.oneseventech.com/support)
 
 **[Book a Fix with OneSeven Tech →](https://oneseventech.com/call)**
 
@@ -130,5 +160,9 @@ python -m compileall src
 pytest
 python -m aws_diagnostics_mcp
 ```
+
+## License
+
+[MIT](LICENSE) © 2026 OneSeven Tech / 17 Web Dev, LLC.
 
 <!-- mcp-name: io.github.17WebDev/aws-diagnostics-mcp -->
