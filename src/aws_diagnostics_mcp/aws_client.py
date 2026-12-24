@@ -4,12 +4,19 @@ Credentials are resolved locally through the standard boto3 credential chain
 (environment variables, shared config/profile, or an assumed read-only role).
 Nothing here writes to AWS: every client call used by the tools is a
 describe/list/get action.
+
+In remote (hosted Streamable HTTP) mode the host's own credential chain is used
+ONLY as the caller of ``sts:AssumeRole`` into the user's cross-account read-only
+role. It is never used to scan the host account itself.
+
+The active connection is stored per MCP session (see ``state.py``).
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,8 +40,6 @@ class Connection:
         return self.session.client(service, region_name=region, config=BOTO_CONFIG)
 
 
-_CONNECTION: Connection | None = None
-
 
 def hash_account_id(account_id: str) -> str:
     salt = os.environ.get("AWS_DIAGNOSTICS_HASH_SALT", "oneseven-aws-diagnostics")
@@ -51,9 +56,40 @@ def _principal_type(arn: str) -> str:
     return "other"
 
 
-def connect(profile: str | None = None, role_arn: str | None = None, external_id: str | None = None) -> Connection:
-    """Create a session and validate it with STS GetCallerIdentity."""
-    global _CONNECTION
+ROLE_ARN_RE = re.compile(r"^arn:aws[a-z-]*:iam::\d{12}:role/[\w+=,.@/-]+$")
+
+
+class RemoteAuthError(ValueError):
+    """Raised when a remote session tries to connect without a valid cross-account role."""
+
+
+def connect(
+    profile: str | None = None,
+    role_arn: str | None = None,
+    external_id: str | None = None,
+    *,
+    require_role: bool = False,
+) -> Connection:
+    """Create a session and validate it with STS GetCallerIdentity.
+
+    With ``require_role=True`` (remote mode) a ``role_arn`` is mandatory, ``profile``
+    is rejected, and the resulting identity must be the assumed role. There is no
+    fallback to the host's own credentials.
+    """
+    from . import state
+
+    if require_role:
+        if not role_arn:
+            raise RemoteAuthError(
+                "Remote mode requires role_arn: the ARN of a read-only IAM role in your AWS account "
+                "that trusts OneSeven Tech's scanner role (plus external_id if your role requires one)."
+            )
+        if profile:
+            raise RemoteAuthError("The profile option is not available in remote mode; pass role_arn instead.")
+        if not ROLE_ARN_RE.match(role_arn.strip()):
+            raise RemoteAuthError("role_arn must be an IAM role ARN like arn:aws:iam::123456789012:role/OneSevenDiagnosticsReadOnly.")
+        role_arn = role_arn.strip()
+
     base = boto3.session.Session(profile_name=profile) if profile else boto3.session.Session()
     if role_arn:
         sts = base.client("sts", config=BOTO_CONFIG)
@@ -71,6 +107,13 @@ def connect(profile: str | None = None, role_arn: str | None = None, external_id
         session = base
 
     ident = session.client("sts", config=BOTO_CONFIG).get_caller_identity()
+    if require_role:
+        arn = ident["Arn"]
+        role_name = role_arn.split(":role/", 1)[1].split("/")[-1]
+        role_account = role_arn.split(":")[4]
+        if ":assumed-role/" not in arn or f":assumed-role/{role_name}/" not in arn or ident["Account"] != role_account:
+            raise RemoteAuthError("Could not confirm the assumed cross-account role; refusing to scan.")
+
     conn = Connection(
         session=session,
         account_id=ident["Account"],
@@ -78,15 +121,27 @@ def connect(profile: str | None = None, role_arn: str | None = None, external_id
         arn=ident["Arn"],
         principal_type=_principal_type(ident["Arn"]),
     )
-    _CONNECTION = conn
+    state.get_session().connection = conn
     return conn
 
 
 def get_connection() -> Connection:
-    """Return the active connection, connecting with the default chain if needed."""
-    if _CONNECTION is None:
+    """Return this session's active connection.
+
+    Locally, connects with the default credential chain if needed (unchanged
+    behavior). In remote mode it never falls back to the host credentials and
+    raises RemoteAuthError until connect_and_inventory has assumed the user's role.
+    """
+    from . import state
+
+    conn = state.get_session().connection
+    if conn is None:
+        if state.is_remote_mode():
+            raise RemoteAuthError(
+                "Not connected. Call connect_and_inventory with your read-only role_arn first."
+            )
         return connect()
-    return _CONNECTION
+    return conn
 
 
 def safe_call(errors: list[str], label: str, fn, *args, **kwargs):

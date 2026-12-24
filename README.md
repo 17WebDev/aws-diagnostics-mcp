@@ -98,3 +98,5 @@ uv venv && uv pip install -e .
 python -m compileall src
 python -m aws_diagnostics_mcp
 ```
+
+<!-- mcp-name: io.github.17WebDev/aws-diagnostics-mcp -->

@@ -1,9 +1,29 @@
-"""MCP server entry point for the OneSeven Tech AWS Diagnostics MCP."""
+"""MCP server entry point for the OneSeven Tech AWS Diagnostics MCP.
+
+Transports:
+- ``stdio`` (default): local use from Claude Desktop, Cursor, etc. Unchanged.
+- ``streamable-http``: hosted remote use (e.g. AWS App Runner). Serves MCP at
+  ``/mcp``, a health check at ``GET /health``, and short-lived report downloads
+  at ``GET /reports/<token>.pdf``. Remote mode requires each user to supply a
+  cross-account read-only ``role_arn``.
+"""
 
 from __future__ import annotations
 
-from mcp.server.fastmcp import FastMCP
+import argparse
+import functools
+import inspect
+import os
+from collections.abc import Callable
+from typing import Any
 
+import anyio
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import ToolAnnotations
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from . import state
 from .tools import (
     config_drift_checker,
     connect_and_inventory,
@@ -12,6 +32,55 @@ from .tools import (
     security_scanner,
 )
 
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+
+
+def _session_key(ctx: Context | None) -> str:
+    """Key scan state by the Streamable HTTP session id (or the stdio session)."""
+    if ctx is None:
+        return state.DEFAULT_SESSION_KEY
+    try:
+        request = ctx.request_context.request
+    except Exception:  # pragma: no cover - no active request context
+        request = None
+    headers = getattr(request, "headers", None)
+    if headers is not None:
+        sid = headers.get("mcp-session-id")
+        if sid:
+            return f"http:{sid}"
+    try:
+        return f"session:{id(ctx.session)}"
+    except Exception:  # pragma: no cover
+        return state.DEFAULT_SESSION_KEY
+
+
+def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap a sync tool so it runs against the calling MCP session's state.
+
+    The wrapper adds an injected ``ctx: Context`` parameter (hidden from the tool
+    schema) and runs the blocking AWS/PDF work in a worker thread with that
+    session bound, so concurrent sessions never share state or block each other.
+    """
+    sig = inspect.signature(fn)
+    params = [p for p in sig.parameters.values() if p.kind is not p.VAR_KEYWORD]
+
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, ctx: Context = None, **kwargs: Any) -> Any:  # type: ignore[assignment]
+        key = _session_key(ctx)
+
+        def run() -> Any:
+            state.set_current_session(key)
+            return fn(*args, **kwargs)
+
+        return await anyio.to_thread.run_sync(run)
+
+    wrapper.__signature__ = sig.replace(  # type: ignore[attr-defined]
+        parameters=[*params, inspect.Parameter("ctx", inspect.Parameter.KEYWORD_ONLY, annotation=Context, default=None)]
+    )
+    wrapper.__annotations__ = {**getattr(fn, "__annotations__", {}), "ctx": Context}
+    return wrapper
+
+
 mcp = FastMCP(
     "oneseven-aws-diagnostics",
     instructions=(
@@ -19,17 +88,61 @@ mcp = FastMCP(
         "connect_and_inventory, cost_analyzer, security_scanner, config_drift_checker, "
         "report_generator. Never send lead data unless the user explicitly opts in."
     ),
+    stateless_http=False,
 )
 
-mcp.tool()(connect_and_inventory)
-mcp.tool()(cost_analyzer)
-mcp.tool()(security_scanner)
-mcp.tool()(config_drift_checker)
-mcp.tool()(report_generator)
+for _fn in (connect_and_inventory, cost_analyzer, security_scanner, config_drift_checker, report_generator):
+    mcp.tool(annotations=READ_ONLY)(_bind_session(_fn))
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health(request: Request) -> Response:
+    return JSONResponse({"status": "ok"})
+
+
+@mcp.custom_route("/reports/{name}", methods=["GET"])
+async def download_report(request: Request) -> Response:
+    name = request.path_params.get("name", "")
+    token = name[:-4] if name.endswith(".pdf") else name
+    item = state.get_download(token) if token else None
+    if item is None:
+        return JSONResponse({"error": "Report not found or link expired."}, status_code=404)
+    return Response(
+        item.data,
+        media_type=item.content_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{item.filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def main() -> None:
-    mcp.run()
+    parser = argparse.ArgumentParser(prog="aws-diagnostics-mcp", description="OneSeven Tech AWS Diagnostics MCP server")
+    parser.add_argument(
+        "--transport", choices=["stdio", "streamable-http"],
+        default=os.environ.get("MCP_TRANSPORT", "stdio"),
+        help="stdio (default, local) or streamable-http (hosted remote)",
+    )
+    parser.add_argument("--host", default=os.environ.get("MCP_HOST", "0.0.0.0"), help="Bind host for streamable-http")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")), help="Port for streamable-http")
+    args = parser.parse_args()
+
+    if args.transport == "streamable-http":
+        os.environ["MCP_REMOTE_MODE"] = "1"
+        mcp.settings.host = args.host
+        mcp.settings.port = args.port
+        mcp.settings.streamable_http_path = "/mcp"
+        mcp.run(transport="streamable-http")
+    else:
+        # stdio stays local unless explicitly forced into remote rules.
+        if not _env_flag("MCP_REMOTE_MODE"):
+            os.environ.pop("MCP_REMOTE_MODE", None)
+        mcp.run()
 
 
 if __name__ == "__main__":

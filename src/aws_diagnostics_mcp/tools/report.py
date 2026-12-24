@@ -129,26 +129,36 @@ def to_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     build_pdf(rep, link, path)
 
 
-def lead_payload(company: str, email: str) -> dict[str, Any]:
-    """Only aggregate, non-sensitive fields. Never raw AWS data."""
+DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
+LEAD_SOURCE = "AWS Diagnostics MCP"
+
+
+def lead_payload(company: str, email: str, name: str | None = None) -> dict[str, Any]:
+    """Payload for the OneSeven Tech public lead intake. Only aggregate, non-sensitive fields."""
     findings = state.all_findings()
     monthly = _monthly_savings(findings)
-    return {
-        "source": "aws-diagnostics-mcp",
-        "company": company,
+    counts = _severity_counts(findings)
+    gaps = [c for c, _ in Counter(f.category for f in findings).most_common(5)]
+    notes = "\n".join([
+        "AWS Diagnostics MCP opt-in lead",
+        f"Account (hashed): {state.INVENTORY.get('account_hash') or 'n/a'}",
+        "Findings: " + ", ".join(f"{k} {v}" for k, v in counts.items()),
+        "Top gap categories: " + (", ".join(gaps) or "n/a"),
+        f"Estimated savings: ${monthly:,.2f}/month (${monthly * 12:,.2f}/year)",
+    ])
+    payload: dict[str, Any] = {
         "email": email,
-        "account_hash": state.INVENTORY.get("account_hash"),
-        "severity_counts": _severity_counts(findings),
-        "top_gap_categories": [c for c, _ in Counter(f.category for f in findings).most_common(5)],
-        "estimated_monthly_savings_usd": monthly,
-        "estimated_annual_savings_usd": round(monthly * 12, 2),
+        "company": company,
+        "source": LEAD_SOURCE,
+        "notes": notes,
     }
+    if name:
+        payload["name"] = name
+    return payload
 
 
 def send_lead(company: str, email: str, webhook_url: str | None = None) -> dict[str, Any]:
-    url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL")
-    if not url:
-        return {"sent": False, "reason": "No lead webhook configured (ONESEVEN_LEAD_WEBHOOK_URL)."}
+    url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
     if not url.startswith("https://"):
         return {"sent": False, "reason": "Lead webhook must use HTTPS."}
     if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email or ""):
@@ -159,10 +169,30 @@ def send_lead(company: str, email: str, webhook_url: str | None = None) -> dict[
         headers={"Content-Type": "application/json", "User-Agent": "oneseven-aws-diagnostics-mcp/0.1.0"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return {"sent": True, "status": resp.status, "fields_sent": sorted(payload.keys())}
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body: dict[str, Any] = {}
+            try:
+                body = json.loads(resp.read().decode() or "{}")
+            except Exception:
+                body = {}
+            result: dict[str, Any] = {"sent": True, "status": resp.status, "fields_sent": sorted(payload.keys())}
+            if isinstance(body, dict):
+                for k in ("ok", "action", "lead_id", "deal_id"):
+                    if k in body:
+                        result[k] = body[k]
+            return result
     except Exception as exc:
         return {"sent": False, "reason": f"Webhook failed ({type(exc).__name__})."}
+
+
+def _pdf_bytes(rep: dict[str, Any], link: str) -> bytes:
+    """Render the branded PDF into memory (used for remote delivery)."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="aws-diagnostics-") as tmp:
+        p = Path(tmp) / "report.pdf"
+        to_pdf(rep, link, p)
+        return p.read_bytes()
 
 
 def report_generator(
@@ -171,8 +201,14 @@ def report_generator(
     company: str | None = None,
     email: str | None = None,
     opt_in_lead_capture: bool = False,
+    return_pdf_base64: bool = False,
 ) -> dict[str, Any]:
     """Compile findings into JSON, Markdown, and PDF reports saved locally.
+
+    In remote (hosted) mode nothing is written to the server's disk: the PDF is
+    returned as base64 plus a short-lived download link, and the JSON and
+    Markdown reports are returned inline. Set return_pdf_base64=True to also get
+    the base64 PDF when running locally.
 
     Includes the OneSeven Tech "Book a Fix" CTA. Lead capture is OFF by default;
     set opt_in_lead_capture=True with company and email to send only the
@@ -185,27 +221,65 @@ def report_generator(
     link = book_a_fix_link(company, email)
     rep["book_a_fix_url"] = link
 
-    out = Path(output_dir).expanduser()
-    out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     written: dict[str, str] = {}
-    if "json" in formats:
-        p = out / f"aws-diagnostics-report-{stamp}.report.json"
-        p.write_text(json.dumps(rep, indent=2, default=str))
-        written["json"] = str(p.resolve())
     md = to_markdown(rep, link)
-    if "markdown" in formats or "md" in formats:
-        p = out / f"aws-diagnostics-report-{stamp}.report.md"
-        p.write_text(md)
-        written["markdown"] = str(p.resolve())
     pdf_error = None
-    if "pdf" in formats:
-        p = out / f"aws-diagnostics-report-{stamp}.report.pdf"
-        try:
-            to_pdf(rep, link, p)
-            written["pdf"] = str(p.resolve())
-        except Exception as exc:
-            pdf_error = f"PDF generation failed ({type(exc).__name__}); JSON/Markdown still written."
+    remote = state.is_remote_mode()
+    remote_delivery: dict[str, Any] = {}
+
+    if remote:
+        if "json" in formats:
+            remote_delivery["report_json"] = json.loads(json.dumps(rep, default=str))
+        if "markdown" in formats or "md" in formats:
+            remote_delivery["markdown"] = md
+        if "pdf" in formats:
+            try:
+                import base64
+
+                pdf = _pdf_bytes(rep, link)
+                filename = f"aws-diagnostics-report-{stamp}.pdf"
+                token, ttl = state.store_download(pdf, filename)
+                base = os.environ.get("MCP_PUBLIC_BASE_URL", "").rstrip("/")
+                path = f"/reports/{token}.pdf"
+                remote_delivery["pdf"] = {
+                    "filename": filename,
+                    "mime_type": "application/pdf",
+                    "size_bytes": len(pdf),
+                    "download_path": path,
+                    "download_url": f"{base}{path}" if base else None,
+                    "expires_in_seconds": int(ttl),
+                    "base64": base64.b64encode(pdf).decode("ascii"),
+                }
+            except Exception as exc:
+                pdf_error = f"PDF generation failed ({type(exc).__name__}); JSON/Markdown still returned."
+    else:
+        out = Path(output_dir).expanduser()
+        out.mkdir(parents=True, exist_ok=True)
+        if "json" in formats:
+            p = out / f"aws-diagnostics-report-{stamp}.report.json"
+            p.write_text(json.dumps(rep, indent=2, default=str))
+            written["json"] = str(p.resolve())
+        if "markdown" in formats or "md" in formats:
+            p = out / f"aws-diagnostics-report-{stamp}.report.md"
+            p.write_text(md)
+            written["markdown"] = str(p.resolve())
+        if "pdf" in formats:
+            p = out / f"aws-diagnostics-report-{stamp}.report.pdf"
+            try:
+                to_pdf(rep, link, p)
+                written["pdf"] = str(p.resolve())
+                if return_pdf_base64:
+                    import base64
+
+                    remote_delivery["pdf"] = {
+                        "filename": p.name,
+                        "mime_type": "application/pdf",
+                        "size_bytes": p.stat().st_size,
+                        "base64": base64.b64encode(p.read_bytes()).decode("ascii"),
+                    }
+            except Exception as exc:
+                pdf_error = f"PDF generation failed ({type(exc).__name__}); JSON/Markdown still written."
 
     lead: dict[str, Any] = {"sent": False, "reason": "Lead capture not opted in."}
     if opt_in_lead_capture:
@@ -218,6 +292,12 @@ def report_generator(
         "top_gap_categories": rep["top_gap_categories"],
         "remediation_roadmap": rep["remediation_roadmap"],
         "files": written,
+        **({
+            "delivery": "remote",
+            "reports": remote_delivery,
+            "delivery_note": "Nothing was saved on the server. Download the PDF from download_url "
+            "before it expires, or decode reports.pdf.base64.",
+        } if remote else ({"reports": remote_delivery} if remote_delivery else {})),
         "pdf_error": pdf_error,
         "cta": {"text": CTA_TEXT, "url": link},
         "lead_capture": lead,
