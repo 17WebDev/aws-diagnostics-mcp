@@ -1,0 +1,440 @@
+"""Present tool results as Markdown text + compact structuredContent for MCP Apps."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from mcp.types import CallToolResult, TextContent
+
+from .ui import DASHBOARD_URI
+
+# Keep structured payloads well under host limits; never embed base64 PDFs.
+_MAX_FINDINGS = 50
+_MAX_STRUCTURED_CHARS = 140_000
+
+REVIEW_FINDINGS_URL = "https://www.oneseventech.com/call"
+REVIEW_FINDINGS_TEXT = "Review Your Findings"
+
+RESULT_META = {
+    "ui": {"resourceUri": DASHBOARD_URI},
+    "ui/resourceUri": DASHBOARD_URI,
+    "openai/outputTemplate": DASHBOARD_URI,
+}
+
+
+def _fmt_usd(value: Any) -> str:
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return "$0.00"
+    sign = "-" if n < 0 else ""
+    return f"{sign}${abs(n):,.2f}"
+
+
+def _fmt_int(value: Any) -> str:
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return "0"
+
+
+def _fmt_pct(value: Any) -> str:
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return "n/a"
+    sign = "+" if n > 0 else ""
+    return f"{sign}{n:.1f}%"
+
+
+def _escape_md(text: Any) -> str:
+    s = "" if text is None else str(text)
+    return s.replace("|", "\\|").replace("\n", " ")
+
+
+def _severity_rank(sev: str) -> int:
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    return order.get(str(sev).lower(), 9)
+
+
+def _cap_findings(findings: list[Any] | None, limit: int = _MAX_FINDINGS) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for f in findings or []:
+        if isinstance(f, dict):
+            items.append(f)
+        else:
+            dump = getattr(f, "model_dump", None)
+            items.append(dump(mode="json") if callable(dump) else {"title": str(f)})
+    items.sort(key=lambda f: (_severity_rank(f.get("severity", "")), f.get("title") or ""))
+    compact: list[dict[str, Any]] = []
+    for f in items[:limit]:
+        compact.append({
+            "severity": f.get("severity"),
+            "title": f.get("title"),
+            "region": f.get("region"),
+            "category": f.get("category"),
+            "resource": f.get("resource"),
+            "recommendation": (f.get("recommendation") or "")[:240] or None,
+        })
+    return compact
+
+
+def _count_by_severity(findings: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+    for f in findings:
+        sev = str(f.get("severity") or "").lower()
+        if sev in counts:
+            counts[sev] += 1
+    return counts
+
+
+def _security_kpis(data: dict[str, Any], findings: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "critical_issues": sum(1 for f in findings if str(f.get("severity")).lower() == "critical"),
+        "public_storage_buckets": sum(1 for f in findings if f.get("category") == "public_storage"),
+        "open_network_rules": sum(1 for f in findings if f.get("category") == "network_exposure"),
+        "total_findings": int(data.get("findings_count") or len(findings)),
+    }
+
+
+def _spend_months(spend: dict[str, Any] | None) -> list[dict[str, Any]]:
+    months = []
+    for m in (spend or {}).get("months") or []:
+        if not isinstance(m, dict):
+            continue
+        months.append({
+            "month": m.get("month"),
+            "gross_usd": m.get("gross_usd", m.get("total_usd", 0)),
+            "refunds_and_credits_usd": m.get("refunds_and_credits_usd", 0),
+            "net_usd": m.get("net_usd", m.get("total_usd", 0)),
+        })
+    return months
+
+
+def _cost_kpis(spend: dict[str, Any] | None) -> dict[str, Any]:
+    months = _spend_months(spend)
+    latest = months[-1] if months else {}
+    peak_gross = max((float(m.get("gross_usd") or 0) for m in months), default=0.0)
+    latest_gross = float(latest.get("gross_usd") or 0)
+    refunds = float(latest.get("refunds_and_credits_usd") or 0)
+    net = float(latest.get("net_usd") or 0)
+    mom = (spend or {}).get("month_over_month_change_pct")
+    return {
+        "latest_gross_usd": latest_gross,
+        "peak_gross_usd": peak_gross,
+        "refunds_and_credits_usd": refunds,
+        "net_spend_usd": net,
+        "mom_net_change_pct": mom,
+    }
+
+
+def _pdf_info(data: dict[str, Any]) -> dict[str, Any] | None:
+    reports = data.get("reports") if isinstance(data.get("reports"), dict) else {}
+    pdf = reports.get("pdf") if isinstance(reports, dict) else None
+    files = data.get("files") if isinstance(data.get("files"), dict) else {}
+    filename = None
+    download_url = None
+    if isinstance(pdf, dict):
+        filename = pdf.get("filename")
+        download_url = pdf.get("download_url")
+    if not filename and files.get("pdf"):
+        path = str(files["pdf"])
+        filename = path.rsplit("/", 1)[-1]
+    if not filename and not download_url:
+        return None
+    return {"filename": filename, "download_url": download_url}
+
+
+def _inventory_structured(data: dict[str, Any]) -> dict[str, Any]:
+    regions_enabled = data.get("regions_enabled")
+    if isinstance(regions_enabled, list):
+        regions_enabled_n = len(regions_enabled)
+        regions_enabled_list = regions_enabled
+    else:
+        regions_enabled_n = regions_enabled
+        regions_enabled_list = []
+    return {
+        "kind": "inventory",
+        "connected": data.get("connected"),
+        "error": data.get("error"),
+        "account_hash": data.get("account_hash"),
+        "principal_type": data.get("principal_type"),
+        "regions_enabled": regions_enabled_n,
+        "regions_enabled_list": regions_enabled_list[:30],
+        "regions_scanned": data.get("regions_scanned") or [],
+        "counts": data.get("counts") or {},
+        "errors": (data.get("errors") or [])[:20],
+        "next_step": data.get("next_step"),
+    }
+
+
+def _cost_structured(data: dict[str, Any]) -> dict[str, Any]:
+    spend = data.get("spend") if isinstance(data.get("spend"), dict) else {}
+    findings = _cap_findings(data.get("findings"))
+    return {
+        "kind": "cost",
+        "error": data.get("error"),
+        "findings_count": data.get("findings_count", len(findings)),
+        "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
+        "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
+        "kpis": _cost_kpis(spend),
+        "months": _spend_months(spend),
+        "findings": findings,
+        "errors": (data.get("errors") or [])[:20],
+        "next_step": data.get("next_step"),
+    }
+
+
+def _security_structured(data: dict[str, Any]) -> dict[str, Any]:
+    raw = data.get("findings") or []
+    for_kpi = _cap_findings(raw, limit=10_000)
+    findings = _cap_findings(raw)
+    return {
+        "kind": "security",
+        "error": data.get("error"),
+        "kpis": _security_kpis(data, for_kpi),
+        "findings": findings,
+        "errors": (data.get("errors") or [])[:20],
+        "next_step": data.get("next_step"),
+    }
+
+
+def _drift_structured(data: dict[str, Any]) -> dict[str, Any]:
+    findings = _cap_findings(data.get("findings"))
+    return {
+        "kind": "drift",
+        "error": data.get("error"),
+        "kpis": {
+            "findings_count": data.get("findings_count", len(findings)),
+            "cloudformation_stacks": data.get("cloudformation_stacks"),
+            "unmanaged_ec2_rds": data.get("unmanaged_ec2_rds"),
+            "untagged_resources": data.get("untagged_resources"),
+        },
+        "findings": findings,
+        "errors": (data.get("errors") or [])[:20],
+        "next_step": data.get("next_step"),
+    }
+
+
+def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
+    findings = _cap_findings(data.get("findings") or data.get("top_findings"))
+    severity = data.get("severity_counts") or _count_by_severity(findings)
+    cta = data.get("cta") if isinstance(data.get("cta"), dict) else {}
+    cta_url = cta.get("url") or REVIEW_FINDINGS_URL
+    cta_text = cta.get("text") or REVIEW_FINDINGS_TEXT
+    if "book a fix" in str(cta_text).lower():
+        cta_text = REVIEW_FINDINGS_TEXT
+    inventory_counts = data.get("inventory_counts") or {}
+    if not inventory_counts:
+        inv = data.get("inventory_summary") if isinstance(data.get("inventory_summary"), dict) else {}
+        inventory_counts = inv.get("counts") or {}
+    spend = data.get("spend") if isinstance(data.get("spend"), dict) else {}
+    return {
+        "kind": "report",
+        "error": data.get("error"),
+        "severity_counts": severity,
+        "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
+        "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
+        "inventory_counts": inventory_counts,
+        "spend": {
+            "months": _spend_months(spend),
+            "month_over_month_change_pct": spend.get("month_over_month_change_pct"),
+        },
+        "findings": findings,
+        "pdf": _pdf_info(data),
+        "cta": {"text": cta_text, "url": cta_url},
+        "pdf_error": data.get("pdf_error"),
+        "next_step": data.get("next_step"),
+    }
+
+
+_BUILDERS = {
+    "inventory": _inventory_structured,
+    "cost": _cost_structured,
+    "security": _security_structured,
+    "drift": _drift_structured,
+    "report": _report_structured,
+}
+
+
+def build_structured_content(kind: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Build compact structuredContent for the dashboard widget."""
+    builder = _BUILDERS.get(kind)
+    if builder is None:
+        raise ValueError(f"Unknown presentation kind: {kind}")
+    payload = builder(data if isinstance(data, dict) else {"error": "Invalid tool result."})
+    # Hard size guard — drop findings detail if somehow oversized.
+    encoded = json.dumps(payload, default=str)
+    if len(encoded) > _MAX_STRUCTURED_CHARS and "findings" in payload:
+        payload = {**payload, "findings": payload["findings"][:10]}
+    return payload
+
+
+def markdown_for(kind: str, data: dict[str, Any]) -> str:
+    """Clean Markdown summary + table for text-only clients."""
+    if not isinstance(data, dict):
+        return "Tool returned an unexpected result."
+    if data.get("error") and kind != "inventory":
+        return f"**Error:** {_escape_md(data['error'])}"
+    if kind == "inventory" and data.get("connected") is False:
+        return f"**Connection failed:** {_escape_md(data.get('error') or 'Unknown error.')}"
+
+    if kind == "inventory":
+        counts = data.get("counts") or {}
+        regions = data.get("regions_scanned") or []
+        lines = [
+            "## AWS Inventory",
+            "",
+            f"Account (hashed): `{_escape_md(data.get('account_hash') or 'n/a')}`  ",
+            f"Principal: {_escape_md(data.get('principal_type') or 'n/a')}  ",
+            f"Regions enabled: {_fmt_int(data.get('regions_enabled'))} · "
+            f"Scanned: {len(regions) if isinstance(regions, list) else _fmt_int(regions)}",
+            "",
+            "| Resource | Count |",
+            "|---|---|",
+        ]
+        for key, value in counts.items():
+            label = str(key).replace("_", " ").title()
+            lines.append(f"| {_escape_md(label)} | {_fmt_int(value)} |")
+        if data.get("next_step"):
+            lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
+        return "\n".join(lines)
+
+    if kind == "cost":
+        spend = data.get("spend") if isinstance(data.get("spend"), dict) else {}
+        kpis = _cost_kpis(spend)
+        lines = [
+            "## AWS Cost Analysis",
+            "",
+            f"Latest gross: **{_fmt_usd(kpis['latest_gross_usd'])}** · "
+            f"Peak gross: **{_fmt_usd(kpis['peak_gross_usd'])}**  ",
+            f"Refunds & credits: **{_fmt_usd(kpis['refunds_and_credits_usd'])}** · "
+            f"Net spend: **{_fmt_usd(kpis['net_spend_usd'])}**  ",
+            f"MoM net change: **{_fmt_pct(kpis['mom_net_change_pct'])}**",
+            "",
+            f"Estimated savings: **{_fmt_usd(data.get('estimated_monthly_savings_usd'))}/mo** "
+            f"(**{_fmt_usd(data.get('estimated_annual_savings_usd'))}/yr**)",
+            "",
+            "| Month | Gross charges | Refunds & credits | Net spend |",
+            "|---|---|---|---|",
+        ]
+        for m in _spend_months(spend):
+            lines.append(
+                f"| {_escape_md(m.get('month'))} | {_fmt_usd(m.get('gross_usd'))} | "
+                f"{_fmt_usd(m.get('refunds_and_credits_usd'))} | "
+                f"**{_fmt_usd(m.get('net_usd'))}** |"
+            )
+        if not _spend_months(spend):
+            lines.append("| — | — | — | — |")
+        findings = _cap_findings(data.get("findings"))
+        if findings:
+            lines += ["", "### Findings", ""]
+            for f in findings[:15]:
+                lines.append(
+                    f"- **[{_escape_md(str(f.get('severity', '')).upper())}]** "
+                    f"{_escape_md(f.get('title'))}"
+                )
+        if data.get("next_step"):
+            lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
+        return "\n".join(lines)
+
+    if kind == "security":
+        raw = data.get("findings") or []
+        findings = _cap_findings(raw)
+        kpis = _security_kpis(data, _cap_findings(raw, limit=10_000))
+        lines = [
+            "## AWS Security Posture",
+            "",
+            f"Critical issues: **{_fmt_int(kpis['critical_issues'])}** · "
+            f"Public storage: **{_fmt_int(kpis['public_storage_buckets'])}** · "
+            f"Open network rules: **{_fmt_int(kpis['open_network_rules'])}** · "
+            f"Total findings: **{_fmt_int(kpis['total_findings'])}**",
+            "",
+            "| Severity | Finding | Region |",
+            "|---|---|---|",
+        ]
+        for f in findings:
+            lines.append(
+                f"| {_escape_md(str(f.get('severity', '')).title())} | "
+                f"{_escape_md(f.get('title'))} | {_escape_md(f.get('region') or '—')} |"
+            )
+        if not findings:
+            lines.append("| — | No findings | — |")
+        if data.get("next_step"):
+            lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
+        return "\n".join(lines)
+
+    if kind == "drift":
+        findings = _cap_findings(data.get("findings"))
+        lines = [
+            "## AWS Config Drift",
+            "",
+            f"Findings: **{_fmt_int(data.get('findings_count', len(findings)))}** · "
+            f"CloudFormation stacks: **{_fmt_int(data.get('cloudformation_stacks'))}** · "
+            f"Unmanaged EC2/RDS: **{_fmt_int(data.get('unmanaged_ec2_rds'))}** · "
+            f"Untagged resources: **{_fmt_int(data.get('untagged_resources'))}**",
+            "",
+            "| Severity | Finding | Region |",
+            "|---|---|---|",
+        ]
+        for f in findings:
+            lines.append(
+                f"| {_escape_md(str(f.get('severity', '')).title())} | "
+                f"{_escape_md(f.get('title'))} | {_escape_md(f.get('region') or '—')} |"
+            )
+        if not findings:
+            lines.append("| — | No findings | — |")
+        if data.get("next_step"):
+            lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
+        return "\n".join(lines)
+
+    if kind == "report":
+        findings = _cap_findings(data.get("findings") or data.get("top_findings"))
+        severity = data.get("severity_counts") or _count_by_severity(findings)
+        total = sum(int(severity.get(k) or 0) for k in ("critical", "high", "medium", "low", "info"))
+        cta = data.get("cta") if isinstance(data.get("cta"), dict) else {}
+        cta_url = cta.get("url") or REVIEW_FINDINGS_URL
+        lines = [
+            "## AWS Diagnostics Report",
+            "",
+            f"Total findings: **{_fmt_int(total)}**  ",
+            f"Critical: **{_fmt_int(severity.get('critical'))}** · "
+            f"High: **{_fmt_int(severity.get('high'))}** · "
+            f"Medium: **{_fmt_int(severity.get('medium'))}** · "
+            f"Low: **{_fmt_int(severity.get('low'))}**",
+            "",
+            f"Estimated savings: **{_fmt_usd(data.get('estimated_monthly_savings_usd'))}/mo** "
+            f"(**{_fmt_usd(data.get('estimated_annual_savings_usd'))}/yr**)",
+            "",
+            "| Severity | Finding | Region |",
+            "|---|---|---|",
+        ]
+        for f in findings:
+            lines.append(
+                f"| {_escape_md(str(f.get('severity', '')).title())} | "
+                f"{_escape_md(f.get('title'))} | {_escape_md(f.get('region') or '—')} |"
+            )
+        if not findings:
+            lines.append("| — | No findings | — |")
+        pdf = _pdf_info(data)
+        if pdf and pdf.get("download_url"):
+            lines += ["", f"**PDF:** [{_escape_md(pdf.get('filename') or 'Download PDF')}]({pdf['download_url']})"]
+        elif pdf and pdf.get("filename"):
+            lines += ["", f"**PDF:** `{_escape_md(pdf['filename'])}`"]
+        lines += ["", f"**{REVIEW_FINDINGS_TEXT}:** [{cta_url}]({cta_url})"]
+        return "\n".join(lines)
+
+    return f"```json\n{json.dumps(data, indent=2, default=str)[:8000]}\n```"
+
+
+def present_tool_result(kind: str, data: dict[str, Any] | Any) -> CallToolResult:
+    """Wrap a tool dict as CallToolResult with Markdown + structuredContent."""
+    payload = data if isinstance(data, dict) else {"error": "Invalid tool result."}
+    structured = build_structured_content(kind, payload)
+    text = markdown_for(kind, payload)
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structuredContent=structured,
+        _meta=RESULT_META,
+    )

@@ -26,6 +26,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from . import state
+from .present import present_tool_result
 from .tools import (
     config_drift_checker,
     connect_and_inventory,
@@ -33,6 +34,7 @@ from .tools import (
     report_generator,
     security_scanner,
 )
+from .ui import DASHBOARD_MIME, DASHBOARD_URI, load_dashboard_html
 
 # Human-readable titles for Claude Connectors / OpenAI Plugin directories (tool.title
 # and annotations.title). Keep readOnlyHint on every tool — all AWS calls are describe/list/get.
@@ -42,6 +44,20 @@ TOOL_TITLES: dict[str, str] = {
     "security_scanner": "Scan AWS Security Posture",
     "config_drift_checker": "Check AWS Config Drift",
     "report_generator": "Generate AWS Diagnostics Report",
+}
+
+TOOL_KINDS: dict[str, str] = {
+    "connect_and_inventory": "inventory",
+    "cost_analyzer": "cost",
+    "security_scanner": "security",
+    "config_drift_checker": "drift",
+    "report_generator": "report",
+}
+
+TOOL_UI_META: dict[str, Any] = {
+    "ui": {"resourceUri": DASHBOARD_URI},
+    "ui/resourceUri": DASHBOARD_URI,
+    "openai/outputTemplate": DASHBOARD_URI,
 }
 
 # Localhost entries kept when allowlisting remote hosts so local probes still work.
@@ -107,7 +123,9 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
     The wrapper adds an injected ``ctx: Context`` parameter (hidden from the tool
     schema) and runs the blocking AWS/PDF work in a worker thread with that
     session bound, so concurrent sessions never share state or block each other.
+    Results are presented as Markdown + structuredContent for MCP Apps hosts.
     """
+    kind = TOOL_KINDS[fn.__name__]
     sig = inspect.signature(fn)
     params = [p for p in sig.parameters.values() if p.kind is not p.VAR_KEYWORD]
 
@@ -119,7 +137,8 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
             state.set_current_session(key)
             return fn(*args, **kwargs)
 
-        return await anyio.to_thread.run_sync(run)
+        raw = await anyio.to_thread.run_sync(run)
+        return present_tool_result(kind, raw)
 
     wrapper.__signature__ = sig.replace(  # type: ignore[attr-defined]
         parameters=[*params, inspect.Parameter("ctx", inspect.Parameter.KEYWORD_ONLY, annotation=Context, default=None)]
@@ -139,6 +158,20 @@ mcp = FastMCP(
     transport_security=transport_security_settings(),
 )
 
+
+@mcp.resource(
+    DASHBOARD_URI,
+    name="oneseven-aws-diagnostics-dashboard",
+    title="OneSeven AWS Diagnostics Dashboard",
+    description="Inline KPI and severity-badged dashboard cards for AWS diagnostics tools.",
+    mime_type=DASHBOARD_MIME,
+    meta={"ui": {"prefersBorder": True}},
+)
+def dashboard_app() -> str:
+    """MCP Apps UI resource (text/html;profile=mcp-app)."""
+    return load_dashboard_html()
+
+
 for _fn in (connect_and_inventory, cost_analyzer, security_scanner, config_drift_checker, report_generator):
     _title = TOOL_TITLES[_fn.__name__]
     mcp.tool(
@@ -149,6 +182,8 @@ for _fn in (connect_and_inventory, cost_analyzer, security_scanner, config_drift
             destructiveHint=False,
             idempotentHint=True,
         ),
+        meta=TOOL_UI_META,
+        structured_output=False,
     )(_bind_session(_fn))
 
 

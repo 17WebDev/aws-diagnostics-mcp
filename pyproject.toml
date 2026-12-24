@@ -29,7 +29,7 @@ classifiers = [
   "Topic :: Security",
 ]
 dependencies = [
-  "mcp[cli]>=1.2.0,<2",
+  "mcp[cli]>=1.12.0,<2",
   "boto3>=1.34",
   "botocore>=1.34",
   "pydantic>=2.6",
@@ -50,3 +50,17 @@ Issues = "https://github.com/17WebDev/aws-diagnostics-mcp/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/aws_diagnostics_mcp"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/aws_diagnostics_mcp/ui/dashboard.html" = "aws_diagnostics_mcp/ui/dashboard.html"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/pyproject.toml",
+  "/README.md",
+  "/server.json",
+  "/Dockerfile",
+  "/iam",
+]
