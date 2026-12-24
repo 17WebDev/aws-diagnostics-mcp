@@ -64,9 +64,12 @@ def build_report() -> dict[str, Any]:
             "action": f.recommendation or f.title,
             "finding": f.title,
         })
+    demo = state.is_demo_mode()
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "generator": "OneSeven Tech AWS Diagnostics MCP",
+        "demo_mode": demo,
+        **({"demo_note": "[DEMO] Sample AWS audit — no live credentials used."} if demo else {}),
         "account_hash": state.INVENTORY.get("account_hash"),
         "tools_run": list(state.RESULTS.keys()),
         "inventory_summary": inv_summary.summary if inv_summary else {},
@@ -82,10 +85,15 @@ def build_report() -> dict[str, Any]:
 
 
 def to_markdown(rep: dict[str, Any], link: str) -> str:
+    demo_blurb = (
+        "_**[DEMO]** Sample report generated without live AWS credentials._"
+        if rep.get("demo_mode")
+        else "_Prepared with the OneSeven Tech AWS Diagnostics MCP (read-only scan)._"
+    )
     lines = [
         "# AWS Diagnostics Report",
         "",
-        "_Prepared with the OneSeven Tech AWS Diagnostics MCP (read-only scan)._",
+        demo_blurb,
         "",
         f"Generated: {rep['generated_at']}  ",
         f"Account (hashed): {rep.get('account_hash') or 'n/a'}",
@@ -296,7 +304,7 @@ def report_generator(
     inventory_counts = inv_summary.get("counts") if isinstance(inv_summary.get("counts"), dict) else {}
     top_findings = _top_findings(state.all_findings(), _TOP_FINDINGS_LIMIT)
 
-    return {
+    out: dict[str, Any] = {
         "severity_counts": rep["severity_counts"],
         "estimated_monthly_savings_usd": rep["estimated_monthly_savings_usd"],
         "estimated_annual_savings_usd": rep["estimated_annual_savings_usd"],
@@ -315,7 +323,11 @@ def report_generator(
             "before it expires, or decode reports.pdf.base64.",
         } if remote else ({"reports": remote_delivery} if remote_delivery else {})),
         "pdf_error": pdf_error,
-        "cta": {"text": CTA_TEXT, "url": link},
+        "cta": {"text": CTA_TEXT, "url": link, "review_findings_url": BOOK_URL},
         "lead_capture": lead,
         "markdown_preview": md[:4000],
     }
+    if rep.get("demo_mode"):
+        out["demo_mode"] = True
+        out["demo_note"] = rep.get("demo_note") or "[DEMO] Sample AWS audit — no live credentials used."
+    return out

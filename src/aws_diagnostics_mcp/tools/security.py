@@ -81,6 +81,17 @@ def security_scanner() -> dict[str, Any]:
     """Flag public S3 buckets, overly permissive IAM policies, missing MFA, open security groups, and unencrypted storage."""
     if not state.INVENTORY:
         return {"error": "Run connect_and_inventory first."}
+    if state.is_demo_mode():
+        from ..demo import demo_security_result
+
+        result = demo_security_result()
+        state.save_result(result)
+        return {
+            **result.summary,
+            "findings": [f.model_dump(mode="json") for f in result.findings],
+            "errors": result.errors,
+            "next_step": "Run config_drift_checker.",
+        }
     conn = get_connection()
     inv = state.INVENTORY
     result = ToolResult(tool="security_scanner")
