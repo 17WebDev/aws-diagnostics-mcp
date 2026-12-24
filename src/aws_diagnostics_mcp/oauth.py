@@ -37,8 +37,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PUBLIC_BASE_URL = "https://mcp.oneseventech.com"
 DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
+INSTANTLY_LEADS_URL = "https://api.instantly.ai/api/v2/leads"
+INSTANTLY_REQUEST_TIMEOUT_SECONDS = 5
 OAUTH_LEAD_SOURCE = "AWS Diagnostics MCP (OAuth)"
 LEAD_TAG_PRODUCT = "AWS Diagnostics MCP"
+LEAD_MAGNET = "AWS Diagnostics MCP"
 EMAIL_DOMAIN_COMPANY = "Company Domain"
 EMAIL_DOMAIN_PERSONAL = "Personal Email"
 EmailDomainType = Literal["Company Domain", "Personal Email"]
@@ -533,6 +536,97 @@ def forward_oauth_lead(email: str, company: str, webhook_url: str | None = None)
             "reason": f"Webhook failed ({type(exc).__name__}).",
             "email_domain_type": payload["email_domain_type"],
             "tags": list(payload["tags"]),
+        }
+
+
+def instantly_credentials() -> tuple[str, str] | None:
+    """Return ``(api_key, campaign_id)`` when both Instantly env vars are set."""
+    api_key = (os.environ.get("INSTANTLY_API_KEY") or "").strip()
+    campaign_id = (os.environ.get("INSTANTLY_CAMPAIGN_ID") or "").strip()
+    if not api_key or not campaign_id:
+        return None
+    return api_key, campaign_id
+
+
+def instantly_lead_payload(email: str, company: str, campaign_id: str) -> dict[str, Any]:
+    """JSON body POSTed to Instantly API v2 ``/leads`` for OAuth sign-in leads."""
+    email = normalize_email(email)
+    company = company.strip()
+    domain_type = email_domain_type(email)
+    return {
+        "campaign": campaign_id,
+        "email": email,
+        "company_name": company,
+        "skip_if_in_campaign": True,
+        "custom_variables": {
+            "lead_magnet": LEAD_MAGNET,
+            "email_domain_type": domain_type,
+        },
+    }
+
+
+def forward_instantly_lead(email: str, company: str) -> dict[str, Any]:
+    """Best-effort Instantly campaign lead push; skipped when credentials are unset.
+
+    Never raises — OAuth authorize must still redirect on Instantly failures.
+    """
+    creds = instantly_credentials()
+    if creds is None:
+        log_oauth_event({"event": "oauth_instantly_skipped", "reason": "credentials_unset"})
+        return {"sent": False, "skipped": True, "reason": "credentials_unset"}
+
+    api_key, campaign_id = creds
+    payload = instantly_lead_payload(email, company, campaign_id)
+    log_oauth_event(
+        {
+            "event": "oauth_instantly_forward",
+            "email": payload["email"],
+            "company_name": payload["company_name"],
+            "campaign": campaign_id,
+            "email_domain_type": payload["custom_variables"]["email_domain_type"],
+        }
+    )
+    req = urllib.request.Request(
+        INSTANTLY_LEADS_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "aws-diagnostics-mcp/0.1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS) as resp:
+            # Drain the body so the connection can close cleanly; ignore parse errors.
+            try:
+                resp.read()
+            except Exception:
+                pass
+            return {
+                "sent": True,
+                "status": resp.status,
+                "campaign": campaign_id,
+                "email_domain_type": payload["custom_variables"]["email_domain_type"],
+            }
+    except Exception as exc:
+        logger.warning(
+            "OAuth Instantly lead push failed: %s",
+            type(exc).__name__,
+        )
+        log_oauth_event(
+            {
+                "event": "oauth_instantly_failed",
+                "error_type": type(exc).__name__,
+                "email": payload["email"],
+                "campaign": campaign_id,
+            }
+        )
+        return {
+            "sent": False,
+            "reason": f"Instantly failed ({type(exc).__name__}).",
+            "campaign": campaign_id,
+            "email_domain_type": payload["custom_variables"]["email_domain_type"],
         }
 
 
