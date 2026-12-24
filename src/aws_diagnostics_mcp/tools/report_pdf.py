@@ -1,0 +1,819 @@
+"""OneSeven Tech branded executive PDF report (ReportLab).
+
+Light-mode pages (white #FFFFFF, subtle #F7F8FA card tint, #E5E7EB borders,
+charcoal headings, slate body text) with the OneSeven Tech Capabilities Deck
+2026 accents: the cover header and "Book a Fix" card keep the deck's
+near-black #010101 / #141414 surfaces with the white "ost" wordmark,
+periwinkle #6C80FC and mint #60F4D0. Logo assets live in ../assets.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from xml.sax.saxutils import escape
+
+ASSETS = Path(__file__).resolve().parent.parent / "assets"
+
+# Deck palette
+BG = "#FFFFFF"          # page background (light mode)
+DARK = "#010101"        # deck near-black: cover header
+NAVY = "#141414"        # deck charcoal: table headers, CTA card
+NAVY_2 = "#1C1C1E"      # decorative glow on dark surfaces
+NAVY_3 = "#26262A"      # decorative glow on dark surfaces
+ACCENT = "#6C80FC"      # periwinkle accent (deck)
+ACCENT_SOFT = "#B7BEE7" # light periwinkle (on dark surfaces)
+ACCENT_DARK = "#4F63E0" # periwinkle darkened for text on light surfaces
+MINT = "#60F4D0"        # mint highlight (deck)
+INK = "#0F1117"         # headings / primary text
+BODY = "#374151"        # body text
+MUTED = "#4B5563"       # secondary text
+LINE = "#E5E7EB"        # borders / dividers
+SURFACE = "#F7F8FA"     # card fill
+SURFACE_2 = "#F1F2F5"   # raised badge fill
+ZEBRA = "#FBFBFC"       # alternate table row
+WHITE = "#FFFFFF"
+
+# Severity colors tuned for dark surfaces (light text on tinted dark fills)
+
+
+SEVERITY_STYLE = {
+    "critical": {"label": "Critical", "fg": "#B42318", "bg": "#FEE4E2", "bar": "#D92D20", "group": "#FEF3F2"},
+    "high": {"label": "High", "fg": "#B93815", "bg": "#FFE6D5", "bar": "#F97316", "group": "#FFF4ED"},
+    "medium": {"label": "Medium", "fg": "#854A0E", "bg": "#FEF0C7", "bar": "#E0B13A", "group": "#FFFAEB"},
+    "low": {"label": "Low", "fg": "#344054", "bg": "#E4E7EC", "bar": "#64748B", "group": "#F2F4F7"},
+    "info": {"label": "Info", "fg": "#344054", "bg": "#E4E7EC", "bar": "#94A3B8", "group": "#F2F4F7"},
+}
+SEV_ORDER = ["critical", "high", "medium", "low", "info"]
+
+PAGE_W, PAGE_H = 612.0, 792.0
+MARGIN_X = 42.0
+CONTENT_W = PAGE_W - 2 * MARGIN_X
+FOOTER_Y = 30.0
+
+_FONTS: dict[str, str] | None = None
+
+
+def _fonts() -> dict[str, str]:
+    """Register bundled Inter fonts; fall back to Helvetica if unavailable."""
+    global _FONTS
+    if _FONTS is not None:
+        return _FONTS
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfbase.pdfmetrics import registerFontFamily
+
+    names = {"r": "OSTInter", "m": "OSTInter-Medium", "sb": "OSTInter-SemiBold", "b": "OSTInter-Bold"}
+    try:
+        for key, fname in (("r", "Inter-Regular"), ("m", "Inter-Medium"),
+                           ("sb", "Inter-SemiBold"), ("b", "Inter-Bold")):
+            pdfmetrics.registerFont(TTFont(names[key], str(ASSETS / f"{fname}.ttf")))
+        registerFontFamily("OSTInter", normal=names["r"], bold=names["b"],
+                           italic=names["r"], boldItalic=names["b"])
+        _FONTS = names
+    except Exception:
+        _FONTS = {"r": "Helvetica", "m": "Helvetica", "sb": "Helvetica-Bold", "b": "Helvetica-Bold"}
+    return _FONTS
+
+
+def _hex(c: str):
+    from reportlab.lib.colors import HexColor
+    return HexColor(c)
+
+
+def _logo(variant: str) -> Path | None:
+    p = ASSETS / f"oneseven-logo-{variant}.png"
+    return p if p.exists() else None
+
+
+LOGO_RATIO = 1563 / 3316
+
+
+def _money(v: float | None, decimals: int = 0) -> str:
+    if v is None:
+        return "n/a"
+    sign = "-" if v < 0 else ""
+    return f"{sign}${abs(v):,.{decimals}f}"
+
+
+def _fmt_date(iso: str | None) -> str:
+    if not iso:
+        return "n/a"
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return dt.strftime("%B %-d, %Y")
+    except Exception:
+        return str(iso)[:10]
+
+
+def _month_label(iso: str) -> str:
+    try:
+        return datetime.fromisoformat(iso).strftime("%b %Y")
+    except Exception:
+        return iso
+
+
+def _wrap(text: str, font: str, size: float, width: float) -> list[str]:
+    from reportlab.pdfbase import pdfmetrics
+    words = str(text).split()
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        trial = f"{cur} {w}".strip()
+        if pdfmetrics.stringWidth(trial, font, size) <= width:
+            cur = trial
+            continue
+        if cur:
+            lines.append(cur)
+        while pdfmetrics.stringWidth(w, font, size) > width and len(w) > 1:
+            k = len(w)
+            while k > 1 and pdfmetrics.stringWidth(w[:k], font, size) > width:
+                k -= 1
+            lines.append(w[:k])
+            w = w[k:]
+        cur = w
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def _spend_months(rep: dict[str, Any]) -> list[dict[str, Any]]:
+    spend = rep.get("spend") or {}
+    return list(spend.get("months") or [])
+
+
+def _phases(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    spec = [
+        ("Phase 1", "Immediate  ·  next 48 hours", "Contain the critical exposures first.", ("critical",), "#D92D20"),
+        ("Phase 2", "This week", "Resolve high-severity risks.", ("high",), "#F97316"),
+        ("Phase 3", "30-day hygiene", "Harden medium and low findings and prevent drift.", ("medium", "low"), "#6C80FC"),
+    ]
+    out = []
+    for name, timing, blurb, sevs, color in spec:
+        items = [f for f in findings if f.get("severity") in sevs]
+        groups: dict[str, dict[str, Any]] = {}
+        for f in items:
+            action = f.get("recommendation") or f.get("title") or "Review finding"
+            g = groups.setdefault(action, {"action": action, "count": 0, "examples": []})
+            g["count"] += 1
+            label = f.get("resource") or f.get("title")
+            if label and label not in g["examples"]:
+                g["examples"].append(label)
+        out.append({"name": name, "timing": timing, "blurb": blurb, "color": color,
+                    "count": len(items), "groups": list(groups.values())})
+    return out
+
+
+def _make_flowables():
+    from reportlab.platypus import Flowable
+
+    F = _fonts()
+
+    class KPICards(Flowable):
+        def __init__(self, cards: list[dict[str, str]], height: float = 88):
+            super().__init__()
+            self.cards = cards
+            self.height = height
+
+        def wrap(self, aw, ah):
+            self.width = aw
+            return aw, self.height
+
+        def draw(self):
+            c = self.canv
+            n = len(self.cards)
+            gap = 10
+            w = (self.width - gap * (n - 1)) / n
+            h = self.height
+            for i, card in enumerate(self.cards):
+                x = i * (w + gap)
+                c.setFillColor(_hex(SURFACE))
+                c.setStrokeColor(_hex(LINE))
+                c.setLineWidth(0.6)
+                c.roundRect(x, 0, w, h, 8, stroke=1, fill=1)
+                c.setFillColor(_hex(card.get("accent", ACCENT)))
+                c.roundRect(x + 12, h - 16, 22, 3, 1.5, stroke=0, fill=1)
+                c.setFillColor(_hex(MUTED))
+                c.setFont(F["sb"], 6.6)
+                c.drawString(x + 12, h - 31, card["label"].upper(), charSpace=0.6)
+                c.setFillColor(_hex(card.get("value_color", INK)))
+                size = 21
+                while size > 12 and c.stringWidth(card["value"], F["b"], size) > w - 24:
+                    size -= 1
+                c.setFont(F["b"], size)
+                c.drawString(x + 12, h - 57, card["value"])
+                c.setFillColor(_hex(MUTED))
+                c.setFont(F["r"], 7.0)
+                for j, ln in enumerate(_wrap(card.get("sub", ""), F["r"], 7.0, w - 22)[:2]):
+                    c.drawString(x + 12, 18 - j * 9, ln)
+
+    class SeverityBreakdown(Flowable):
+        def __init__(self, counts: dict[str, int], height: float = 50):
+            super().__init__()
+            self.counts = counts
+            self.height = height
+
+        def wrap(self, aw, ah):
+            self.width = aw
+            return aw, self.height
+
+        def draw(self):
+            c = self.canv
+            sevs = [s for s in SEV_ORDER if s != "info" or self.counts.get("info")]
+            total = sum(self.counts.get(s, 0) for s in sevs)
+            bar_y, bar_h = self.height - 12, 12
+            c.setFillColor(_hex("#E5E7EB"))
+            c.roundRect(0, bar_y, self.width, bar_h, bar_h / 2, stroke=0, fill=1)
+            if total:
+                x = 0.0
+                c.saveState()
+                p = c.beginPath()
+                p.roundRect(0, bar_y, self.width, bar_h, bar_h / 2)
+                c.clipPath(p, stroke=0, fill=0)
+                drawn = [s for s in sevs if self.counts.get(s, 0)]
+                for i, s in enumerate(drawn):
+                    w = self.width * self.counts.get(s, 0) / total
+                    c.setFillColor(_hex(SEVERITY_STYLE[s]["bar"]))
+                    c.rect(x, bar_y, w + 0.3, bar_h, stroke=0, fill=1)
+                    x += w
+                    if i < len(drawn) - 1:
+                        c.setFillColor(_hex(WHITE))
+                        c.rect(x - 0.75, bar_y, 1.5, bar_h, stroke=0, fill=1)
+                c.restoreState()
+            x = 0.0
+            pill_h = 20
+            pill_y = 2
+            for s in sevs:
+                st = SEVERITY_STYLE[s]
+                text = f"{st['label']}   {self.counts.get(s, 0)}"
+                tw = c.stringWidth(text, F["sb"], 8.5)
+                pw = tw + 27
+                c.setFillColor(_hex(st["bg"]))
+                c.roundRect(x, pill_y, pw, pill_h, pill_h / 2, stroke=0, fill=1)
+                c.setFillColor(_hex(st["bar"]))
+                c.circle(x + 11, pill_y + pill_h / 2, 3.2, stroke=0, fill=1)
+                c.setFillColor(_hex(st["fg"]))
+                c.setFont(F["sb"], 8.5)
+                c.drawString(x + 19, pill_y + 6, text)
+                x += pw + 8
+
+    class SectionTitle(Flowable):
+        def __init__(self, title: str, subtitle: str = ""):
+            super().__init__()
+            self.title, self.subtitle = title, subtitle
+            self.height = 34 if subtitle else 22
+
+        def wrap(self, aw, ah):
+            self.width = aw
+            return aw, self.height
+
+        def draw(self):
+            c = self.canv
+            top = self.height
+            c.setFillColor(_hex(ACCENT))
+            c.rect(0, top - 15, 3, 14, stroke=0, fill=1)
+            c.setFillColor(_hex(INK))
+            c.setFont(F["b"], 13.5)
+            c.drawString(11, top - 13.5, self.title)
+            if self.subtitle:
+                c.setFillColor(_hex(MUTED))
+                c.setFont(F["r"], 8.2)
+                for ln in _wrap(self.subtitle, F["r"], 8.2, self.width - 11)[:1]:
+                    c.drawString(11, top - 28, ln)
+
+    class Pill(Flowable):
+        def __init__(self, severity: str):
+            super().__init__()
+            self.sev = severity if severity in SEVERITY_STYLE else "info"
+
+        def wrap(self, aw, ah):
+            self.width, self.height = aw, 13
+            return aw, 13
+
+        def draw(self):
+            c = self.canv
+            st = SEVERITY_STYLE[self.sev]
+            label = st["label"].upper()
+            c.setFont(F["b"], 6.2)
+            tw = c.stringWidth(label, F["b"], 6.2) + 0.3 * len(label)
+            pw = tw + 12
+            c.setFillColor(_hex(st["bg"]))
+            c.roundRect(0, 0, pw, 13, 6.5, stroke=0, fill=1)
+            c.setFillColor(_hex(st["fg"]))
+            c.drawString(6, 3.9, label, charSpace=0.3)
+
+    class PhaseCard(Flowable):
+        def __init__(self, phase: dict[str, Any]):
+            super().__init__()
+            self.phase = phase
+
+        def _layout(self, width):
+            rows = []
+            text_w = width - 42 - 78
+            for g in self.phase["groups"]:
+                a_lines = _wrap(g["action"], F["sb"], 9, text_w)
+                ex = ", ".join(g["examples"][:4])
+                if len(g["examples"]) > 4:
+                    ex += f" +{len(g['examples']) - 4} more"
+                e_lines = _wrap(ex, F["r"], 7.6, text_w) if ex else []
+                rows.append((g, a_lines, e_lines))
+            h = 52
+            for _, a, e in rows:
+                h += len(a) * 12 + len(e) * 10 + 8
+            if not rows:
+                h += 18
+            return rows, h + 6
+
+        def wrap(self, aw, ah):
+            self.width = aw
+            self.rows, self.height = self._layout(aw)
+            return aw, self.height
+
+        def draw(self):
+            c = self.canv
+            p = self.phase
+            w, h = self.width, self.height
+            c.setFillColor(_hex(SURFACE))
+            c.setStrokeColor(_hex(LINE))
+            c.setLineWidth(0.7)
+            c.roundRect(0, 0, w, h, 8, stroke=1, fill=1)
+            c.saveState()
+            clip = c.beginPath()
+            clip.roundRect(0, 0, w, h, 8)
+            c.clipPath(clip, stroke=0, fill=0)
+            c.setFillColor(_hex(p["color"]))
+            c.rect(0, 0, 5, h, stroke=0, fill=1)
+            c.restoreState()
+            c.setFillColor(_hex(INK))
+            c.setFont(F["b"], 11.5)
+            c.drawString(20, h - 24, p["name"])
+            nw = c.stringWidth(p["name"], F["b"], 11.5)
+            c.setFillColor(_hex(p["color"] if p["color"] != "#6C80FC" else ACCENT_DARK))
+            c.setFont(F["sb"], 9.5)
+            c.drawString(20 + nw + 10, h - 23, p["timing"])
+            c.setFillColor(_hex(MUTED))
+            c.setFont(F["r"], 8)
+            c.drawString(20, h - 38, p["blurb"])
+            badge = f"{p['count']} finding{'s' if p['count'] != 1 else ''}"
+            c.setFont(F["sb"], 8)
+            bw = c.stringWidth(badge, F["sb"], 8) + 16
+            c.setFillColor(_hex(SURFACE_2))
+            c.setStrokeColor(_hex(LINE))
+            c.setLineWidth(0.5)
+            c.roundRect(w - 16 - bw, h - 30, bw, 17, 8.5, stroke=1, fill=1)
+            c.setFillColor(_hex(INK))
+            c.drawString(w - 16 - bw + 8, h - 25, badge)
+            c.setStrokeColor(_hex(LINE))
+            c.setLineWidth(0.5)
+            c.line(20, h - 46, w - 16, h - 46)
+            y = h - 50
+            if not self.rows:
+                c.setFillColor(_hex(MUTED))
+                c.setFont(F["r"], 8.5)
+                c.drawString(20, y - 12, "No findings in this phase.")
+                return
+            for idx, (g, a_lines, e_lines) in enumerate(self.rows, start=1):
+                y -= 11
+                top_base = y
+                c.setFillColor(_hex(ACCENT))
+                c.circle(28, y + 3, 6.5, stroke=0, fill=1)
+                c.setFillColor(_hex(WHITE))
+                c.setFont(F["b"], 6.8)
+                c.drawCentredString(28, y + 0.8, str(idx))
+                c.setFillColor(_hex(INK))
+                c.setFont(F["sb"], 9)
+                for ln in a_lines:
+                    c.drawString(42, y, ln)
+                    y -= 12
+                c.setFillColor(_hex(MUTED))
+                c.setFont(F["r"], 7.6)
+                for ln in e_lines:
+                    c.drawString(42, y + 1, ln)
+                    y -= 10
+                cnt = f"{g['count']} item{'s' if g['count'] != 1 else ''}"
+                c.setFillColor(_hex(BODY))
+                c.setFont(F["m"], 8)
+                c.drawRightString(w - 16, top_base, cnt)
+                y -= 8
+
+    class CTABox(Flowable):
+        def __init__(self, link: str, headline: str, height: float = 124):
+            super().__init__()
+            self.link, self.headline, self.height = link, headline, height
+
+        def wrap(self, aw, ah):
+            self.width = aw
+            return aw, self.height
+
+        def draw(self):
+            c = self.canv
+            w, h = self.width, self.height
+            c.setFillColor(_hex(DARK))
+            c.roundRect(0, 0, w, h, 10, stroke=0, fill=1)
+            c.saveState()
+            clip = c.beginPath()
+            clip.roundRect(0, 0, w, h, 10)
+            c.clipPath(clip, stroke=0, fill=0)
+            c.setFillColor(_hex(NAVY_2))
+            c.circle(w - 30, h + 10, 90, stroke=0, fill=1)
+            c.setFillColor(_hex(NAVY_3))
+            c.circle(w - 10, -20, 60, stroke=0, fill=1)
+            c.restoreState()
+            c.setFillColor(_hex(MINT))
+            c.roundRect(22, h - 26, 24, 3, 1.5, stroke=0, fill=1)
+            c.setFillColor(_hex(ACCENT_SOFT))
+            c.setFont(F["sb"], 7.2)
+            c.drawString(52, h - 26.5, "ONESEVEN TECH   ·   BOOK A FIX", charSpace=0.8)
+            c.setFillColor(_hex(WHITE))
+            c.setFont(F["b"], 16)
+            c.drawString(22, h - 52, self.headline)
+            c.setFillColor(_hex("#B3B3B3"))
+            c.setFont(F["r"], 8.8)
+            text = ("Our senior AWS engineers remediate these findings with you: lock down public exposure, "
+                    "tighten IAM, and right-size spend. Read-only review first, fixed-scope plan after.")
+            for j, ln in enumerate(_wrap(text, F["r"], 8.8, w - 220)[:3]):
+                c.drawString(22, h - 70 - j * 11.5, ln)
+            label = "Book a Fix call   →"
+            c.setFont(F["sb"], 9.5)
+            bw = c.stringWidth(label, F["sb"], 9.5) + 32
+            bh = 30
+            bx, by = w - 22 - bw, 30
+            c.setFillColor(_hex(ACCENT))
+            c.roundRect(bx, by, bw, bh, 15, stroke=0, fill=1)
+            c.setFillColor(_hex(WHITE))
+            c.drawString(bx + 16, by + 10.5, label)
+            c.linkURL(self.link, (bx, by, bx + bw, by + bh), relative=1, thickness=0)
+            short = "oneseventech.com/call"
+            c.setFillColor(_hex(ACCENT_SOFT))
+            c.setFont(F["m"], 8.2)
+            ly = 20
+            c.drawString(22, ly, short)
+            sw = c.stringWidth(short, F["m"], 8.2)
+            c.setStrokeColor(_hex(ACCENT_SOFT))
+            c.setLineWidth(0.5)
+            c.line(22, ly - 1.5, 22 + sw, ly - 1.5)
+            c.linkURL(self.link, (22, ly - 3, 22 + sw, ly + 9), relative=1, thickness=0)
+
+    return {"KPICards": KPICards, "SeverityBreakdown": SeverityBreakdown, "SectionTitle": SectionTitle,
+            "Pill": Pill, "PhaseCard": PhaseCard, "CTABox": CTABox}
+
+
+def _findings_table(findings: list[dict[str, Any]], fl: dict[str, Any]):
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph, Table, TableStyle
+
+    F = _fonts()
+    cell = ParagraphStyle("cell", fontName=F["r"], fontSize=8.2, leading=10.8, textColor=_hex(INK))
+    cell_b = ParagraphStyle("cellb", parent=cell, fontName=F["sb"])
+    fix = ParagraphStyle("fix", parent=cell, textColor=_hex(BODY))
+    small = ParagraphStyle("small", parent=cell, fontSize=7.6, textColor=_hex(MUTED))
+    head = ParagraphStyle("head", fontName=F["sb"], fontSize=7, leading=9, textColor=_hex(WHITE))
+    grp = ParagraphStyle("grp", fontName=F["b"], fontSize=7.4, leading=10, textColor=_hex(INK))
+
+    cols = [66, 212, 54, CONTENT_W - 66 - 212 - 54]
+    rows: list[list[Any]] = [[Paragraph(h, head) for h in ("SEVERITY", "FINDING", "REGION", "RECOMMENDED ACTION")]]
+    style = [
+        ("BACKGROUND", (0, 0), (-1, 0), _hex(NAVY)),
+        ("TOPPADDING", (0, 0), (-1, 0), 7),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 7),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LINEBELOW", (0, 1), (-1, -1), 0.4, _hex(LINE)),
+        ("TOPPADDING", (0, 1), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 1), (-1, -1), 6),
+    ]
+    if not findings:
+        rows.append([Paragraph("No findings recorded.", cell), "", "", ""])
+        style.append(("SPAN", (0, 1), (-1, 1)))
+    zebra = 0
+    for sev in SEV_ORDER:
+        group = [f for f in findings if f.get("severity") == sev]
+        if not group:
+            continue
+        st = SEVERITY_STYLE[sev]
+        r = len(rows)
+        grp_sev = ParagraphStyle(f"grp_{sev}", parent=grp, textColor=_hex(st["fg"]))
+        rows.append([Paragraph(
+            f"{st['label'].upper()}&nbsp;&nbsp;·&nbsp;&nbsp;{len(group)} finding{'s' if len(group) != 1 else ''}", grp_sev),
+            "", "", ""])
+        style += [("SPAN", (0, r), (-1, r)), ("BACKGROUND", (0, r), (-1, r), _hex(st["group"])),
+                  ("TEXTCOLOR", (0, r), (-1, r), _hex(st["fg"])),
+                  ("TOPPADDING", (0, r), (-1, r), 5), ("BOTTOMPADDING", (0, r), (-1, r), 5)]
+        for f in group:
+            r = len(rows)
+            title = escape(f.get("title") or "")
+            detail = f.get("detail") or ""
+            title_html = title + (f'<br/><font color="{MUTED}" size="7.2">{escape(detail)}</font>' if detail else "")
+            rows.append([
+                fl["Pill"](sev),
+                Paragraph(title_html, cell_b),
+                Paragraph(escape(f.get("region") or "Global"), small),
+                Paragraph(escape(f.get("recommendation") or "Review this finding."), fix),
+            ])
+            if zebra % 2 == 1:
+                style.append(("BACKGROUND", (0, r), (-1, r), _hex(ZEBRA)))
+            zebra += 1
+    t = Table(rows, colWidths=cols, repeatRows=1)
+    t.setStyle(TableStyle(style))
+    return t
+
+
+def _spend_table(months: list[dict[str, Any]]):
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph, Table, TableStyle
+
+    F = _fonts()
+    cell = ParagraphStyle("c", fontName=F["r"], fontSize=8.2, leading=10.8, textColor=_hex(INK))
+    cellb = ParagraphStyle("cb", parent=cell, fontName=F["sb"])
+    right = ParagraphStyle("r", parent=cell, alignment=2)
+    rightb = ParagraphStyle("rb", parent=cellb, alignment=2)
+    head = ParagraphStyle("h", fontName=F["sb"], fontSize=7, leading=9, textColor=_hex(WHITE))
+    headr = ParagraphStyle("hr", parent=head, alignment=2)
+    note = ParagraphStyle("n", parent=cell, fontSize=7.4, leading=9.8, textColor=_hex(BODY))
+
+    has_breakdown = any("gross_usd" in m for m in months)
+    header = [Paragraph("MONTH", head), Paragraph("GROSS CHARGES", headr),
+              Paragraph("REFUNDS &amp; CREDITS", headr), Paragraph("NET SPEND", headr),
+              Paragraph("TOP SERVICES BY GROSS CHARGES", head)]
+    rows = [header]
+    for m in months:
+        net = m.get("net_usd", m.get("total_usd"))
+        gross = m.get("gross_usd")
+        adj = m.get("refunds_and_credits_usd")
+        tops = m.get("top_services") or {}
+        top_txt = " · ".join(f"{escape(k)} {_money(v, 2)}" for k, v in list(tops.items())[:3]) or "—"
+        rows.append([
+            Paragraph(_month_label(m.get("month", "")), cellb),
+            Paragraph(_money(gross, 2) if gross is not None else "—", right),
+            Paragraph((_money(adj, 2) if adj else "$0.00") if adj is not None else "—", right),
+            Paragraph(_money(net, 2), rightb),
+            Paragraph(top_txt, note),
+        ])
+    widths = [60, 74, 88, 66, CONTENT_W - 288]
+    t = Table(rows, colWidths=widths, repeatRows=1)
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), _hex(NAVY)),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LINEBELOW", (0, 1), (-1, -1), 0.4, _hex(LINE)),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [_hex(SURFACE), _hex(ZEBRA)]),
+    ]))
+    return t, has_breakdown
+
+
+def _draw_background(c):
+    c.saveState()
+    c.setFillColor(_hex(BG))
+    c.rect(0, 0, PAGE_W, PAGE_H, stroke=0, fill=1)
+    c.restoreState()
+
+
+def _draw_footer(c, page_num: int, page_count: int | None):
+    F = _fonts()
+    c.saveState()
+    c.setStrokeColor(_hex(LINE))
+    c.setLineWidth(0.6)
+    c.line(MARGIN_X, FOOTER_Y + 14, PAGE_W - MARGIN_X, FOOTER_Y + 14)
+    logo = _logo("dark")
+    x = MARGIN_X
+    if logo:
+        lw = 24
+        lh = lw * LOGO_RATIO
+        c.drawImage(str(logo), x, FOOTER_Y - lh / 2 + 2.5, lw, lh, mask="auto")
+        x += lw + 8
+    c.setFillColor(_hex(MUTED))
+    c.setFont(F["r"], 7.2)
+    c.drawString(x, FOOTER_Y, "Prepared by OneSeven Tech  ·  oneseventech.com  ·  Strictly Confidential")
+    c.setFont(F["m"], 7.2)
+    label = f"Page {page_num} of {page_count}" if page_count else f"Page {page_num}"
+    c.drawRightString(PAGE_W - MARGIN_X, FOOTER_Y, label)
+    c.restoreState()
+
+
+def _draw_cover_header(c, rep: dict[str, Any]):
+    F = _fonts()
+    hh = 206
+    top = PAGE_H
+    c.saveState()
+    c.setFillColor(_hex(DARK))
+    c.rect(0, top - hh, PAGE_W, hh, stroke=0, fill=1)
+    c.saveState()
+    clip = c.beginPath()
+    clip.rect(0, top - hh, PAGE_W, hh)
+    c.clipPath(clip, stroke=0, fill=0)
+    c.setFillColor(_hex("#121214"))
+    c.circle(PAGE_W - 40, top - 20, 150, stroke=0, fill=1)
+    c.setFillColor(_hex("#1A1A1E"))
+    c.circle(PAGE_W + 10, top - 150, 80, stroke=0, fill=1)
+    c.restoreState()
+    c.setFillColor(_hex(ACCENT))
+    c.rect(0, top - hh - 4, PAGE_W, 4, stroke=0, fill=1)
+
+    logo = _logo("white")
+    if logo:
+        lw = 62
+        lh = lw * LOGO_RATIO
+        c.drawImage(str(logo), MARGIN_X, top - 34 - lh, lw, lh, mask="auto")
+    else:
+        c.setFillColor(_hex(WHITE))
+        c.setFont(F["b"], 18)
+        c.drawString(MARGIN_X, top - 56, "ost")
+    c.setFillColor(_hex(ACCENT_SOFT))
+    c.setFont(F["sb"], 7.4)
+    c.drawRightString(PAGE_W - MARGIN_X, top - 48, "AWS DIAGNOSTICS   ·   READ-ONLY ASSESSMENT", charSpace=1.0)
+
+    c.setFillColor(_hex(MINT))
+    c.rect(MARGIN_X, top - 92, 26, 3, stroke=0, fill=1)
+    c.setFillColor(_hex(WHITE))
+    c.setFont(F["b"], 24)
+    c.drawString(MARGIN_X, top - 118, "AWS Infrastructure & Security")
+    c.drawString(MARGIN_X, top - 146, "Diagnostic Report")
+
+    inv = rep.get("inventory_summary") or {}
+    regions = inv.get("regions_enabled") or len(inv.get("regions_scanned") or []) or None
+    meta = [
+        ("ACCOUNT (HASHED)", str(rep.get("account_hash") or "n/a")),
+        ("SCAN DATE", _fmt_date(rep.get("generated_at"))),
+        ("REGIONS SCANNED", str(regions) if regions else "n/a"),
+        ("CHECKS RUN", f"{len(rep.get('tools_run') or [])} tools"),
+    ]
+    y_lab, y_val = top - 176, top - 190
+    x = MARGIN_X
+    for lab, val in meta:
+        c.setFillColor(_hex(ACCENT_SOFT))
+        c.setFont(F["sb"], 6.4)
+        c.drawString(x, y_lab, lab, charSpace=0.7)
+        c.setFillColor(_hex(WHITE))
+        c.setFont(F["sb"], 9.5)
+        c.drawString(x, y_val, val)
+        x += max(122, c.stringWidth(val, F["sb"], 9.5) + 30)
+    c.restoreState()
+
+
+def _draw_inner_header(c, rep: dict[str, Any]):
+    F = _fonts()
+    c.saveState()
+    logo = _logo("dark")
+    y = PAGE_H - 40
+    x = MARGIN_X
+    if logo:
+        lw = 30
+        lh = lw * LOGO_RATIO
+        c.drawImage(str(logo), x, y - lh / 2 + 3, lw, lh, mask="auto")
+        x += lw + 10
+    c.setFillColor(_hex(INK))
+    c.setFont(F["sb"], 8.2)
+    c.drawString(x, y, "AWS Infrastructure & Security Diagnostic Report")
+    c.setFillColor(_hex(MUTED))
+    c.setFont(F["r"], 7.6)
+    c.drawRightString(PAGE_W - MARGIN_X, y, f"Account {rep.get('account_hash') or 'n/a'}")
+    c.setStrokeColor(_hex(LINE))
+    c.setLineWidth(0.6)
+    c.line(MARGIN_X, y - 12, PAGE_W - MARGIN_X, y - 12)
+    c.setFillColor(_hex(ACCENT))
+    c.rect(MARGIN_X, y - 13, 40, 2, stroke=0, fill=1)
+    c.restoreState()
+
+
+def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
+    from reportlab.platypus import (BaseDocTemplate, Frame, PageTemplate, Paragraph, Spacer,
+                                    KeepTogether, NextPageTemplate, CondPageBreak)
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.pdfgen import canvas as pdfcanvas
+
+    F = _fonts()
+    fl = _make_flowables()
+    findings = list(rep.get("findings") or [])
+    counts = rep.get("severity_counts") or {}
+    total = sum(counts.get(s, 0) for s in SEV_ORDER) or len(findings)
+    crit_high = counts.get("critical", 0) + counts.get("high", 0)
+
+    body = ParagraphStyle("body", fontName=F["r"], fontSize=8.6, leading=12.4, textColor=_hex(BODY))
+
+    doc = BaseDocTemplate(
+        str(path), pagesize=(PAGE_W, PAGE_H),
+        title="AWS Infrastructure & Security Diagnostic Report",
+        author="OneSeven Tech", subject="Read-only AWS diagnostics assessment",
+        creator="OneSeven Tech AWS Diagnostics MCP",
+    )
+    bottom = FOOTER_Y + 28
+    cover_top = 206 + 4 + 22
+    frame_cover = Frame(MARGIN_X, bottom, CONTENT_W, PAGE_H - cover_top - bottom,
+                        id="cover", leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+    inner_top = 68
+    frame_inner = Frame(MARGIN_X, bottom, CONTENT_W, PAGE_H - inner_top - bottom,
+                        id="inner", leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+    doc.addPageTemplates([
+        PageTemplate(id="cover", frames=[frame_cover], onPage=lambda c, d: (_draw_background(c), _draw_cover_header(c, rep))),
+        PageTemplate(id="inner", frames=[frame_inner], onPage=lambda c, d: (_draw_background(c), _draw_inner_header(c, rep))),
+    ])
+
+    months = _spend_months(rep)
+    latest = months[-1] if months else None
+    if latest:
+        net = latest.get("net_usd", latest.get("total_usd"))
+        spend_val = _money(net, 2)
+        adj = latest.get("refunds_and_credits_usd")
+        ml = _month_label(latest.get("month", ""))
+        if adj:
+            spend_sub = f"{ml} net: {_money(latest.get('gross_usd'), 0)} gross, {_money(adj, 0)} refunds/credits"
+        else:
+            spend_sub = f"{ml} net AWS spend"
+    else:
+        spend_val, spend_sub = "n/a", "Cost Explorer data not included"
+    monthly_sav = rep.get("estimated_monthly_savings_usd") or 0.0
+    sav_sub = (f"{_money(rep.get('estimated_annual_savings_usd') or 0, 0)} per year"
+               if monthly_sav else "No priced savings identified")
+    cards = [
+        {"label": "Total findings", "value": str(total),
+         "sub": f"Across {len(rep.get('tools_run') or [])} diagnostic tools", "accent": ACCENT},
+        {"label": "Critical & high", "value": str(crit_high),
+         "sub": f"{counts.get('critical', 0)} critical · {counts.get('high', 0)} high",
+         "accent": "#E5484D", "value_color": "#B42318" if crit_high else INK},
+        {"label": "Monthly AWS spend", "value": spend_val, "sub": spend_sub, "accent": ACCENT},
+        {"label": "Estimated savings", "value": f"{_money(monthly_sav, 0)}/mo", "sub": sav_sub, "accent": "#1FB89A"},
+    ]
+
+    story: list[Any] = [NextPageTemplate("inner")]
+    story.append(fl["KPICards"](cards))
+    story.append(Spacer(1, 22))
+    story.append(fl["SectionTitle"]("Executive summary", "Severity distribution across security, cost, and configuration checks."))
+    story.append(Spacer(1, 8))
+    story.append(fl["SeverityBreakdown"](counts))
+    story.append(Spacer(1, 12))
+
+    cats = rep.get("top_gap_categories") or []
+    crit = [f for f in findings if f.get("severity") == "critical"]
+    bits = []
+    if total:
+        bits.append(f"The read-only scan identified <b>{total} findings</b>, including "
+                    f"<b>{counts.get('critical', 0)} critical</b> and <b>{counts.get('high', 0)} high</b> severity issues.")
+    else:
+        bits.append("The read-only scan identified no findings.")
+    if crit:
+        kinds: dict[str, int] = {}
+        for f in crit:
+            kinds[f.get("category", "other")] = kinds.get(f.get("category", "other"), 0) + 1
+        human = {"public_storage": "publicly exposed storage", "network_exposure": "internet-exposed network rules",
+                 "identity": "over-privileged identities"}
+        parts = [f"{n} {human.get(k, k.replace('_', ' '))}" for k, n in sorted(kinds.items(), key=lambda kv: -kv[1])]
+        bits.append("Critical issues break down as " + ", ".join(parts) + ".")
+    if cats:
+        bits.append("Top gap areas: " + ", ".join(c.replace("_", " ") for c in cats[:5]) + ".")
+    story.append(Paragraph(" ".join(bits), body))
+    story.append(Spacer(1, 22))
+
+    if months:
+        t, has_breakdown = _spend_table(months)
+        note = ("Gross charges are separated from refunds and credits, so one-off refunds do not distort service spend."
+                if has_breakdown else "Spend as reported by AWS Cost Explorer.")
+        story.append(KeepTogether([fl["SectionTitle"]("AWS spend overview", note), Spacer(1, 8), t]))
+        story.append(Spacer(1, 24))
+
+    story.append(CondPageBreak(170))
+    story.append(fl["SectionTitle"]("Findings by severity",
+                                    "Every finding from the scan, grouped by severity, with the recommended fix."))
+    story.append(Spacer(1, 8))
+    story.append(_findings_table(findings, fl))
+    story.append(Spacer(1, 26))
+
+    story.append(CondPageBreak(220))
+    story.append(fl["SectionTitle"]("Prioritized remediation roadmap",
+                                    "Sequenced by risk: contain critical exposures first, then close highs, then hygiene."))
+    story.append(Spacer(1, 10))
+    for ph in _phases(findings):
+        story.append(fl["PhaseCard"](ph))
+        story.append(Spacer(1, 10))
+    story.append(Spacer(1, 12))
+
+    headline = "Need help fixing these gaps?" if findings else "Want a deeper AWS review?"
+    story.append(KeepTogether([fl["CTABox"](link, headline)]))
+    story.append(Spacer(1, 8))
+    story.append(Paragraph(
+        "Savings figures are directional estimates based on public on-demand list prices, not a billing quote. "
+        "This assessment used read-only access and did not change any AWS resources.",
+        ParagraphStyle("disc", parent=body, fontSize=7.2, leading=9.6, textColor=_hex(MUTED))))
+
+    class NumberedCanvas(pdfcanvas.Canvas):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self._saved = []
+
+        def showPage(self):
+            self._saved.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self):
+            n = len(self._saved)
+            for st in self._saved:
+                self.__dict__.update(st)
+                _draw_footer(self, self._pageNumber, n)
+                super().showPage()
+            super().save()
+
+    doc.build(story, canvasmaker=NumberedCanvas)

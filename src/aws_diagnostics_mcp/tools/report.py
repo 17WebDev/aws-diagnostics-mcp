@@ -63,6 +63,7 @@ def build_report() -> dict[str, Any]:
         "account_hash": state.INVENTORY.get("account_hash"),
         "tools_run": list(state.RESULTS.keys()),
         "inventory_summary": inv_summary.summary if inv_summary else {},
+        "spend": (state.RESULTS["cost_analyzer"].summary.get("spend") or {}) if "cost_analyzer" in state.RESULTS else {},
         "severity_counts": _severity_counts(findings),
         "top_gap_categories": [c for c, _ in Counter(f.category for f in findings).most_common(5)],
         "estimated_monthly_savings_usd": monthly,
@@ -122,37 +123,10 @@ def to_markdown(rep: dict[str, Any], link: str) -> str:
 
 
 def to_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
-    from xml.sax.saxutils import escape
+    """Render the OneSeven Tech branded executive PDF."""
+    from .report_pdf import build_pdf
 
-    from reportlab.lib.pagesizes import letter
-    from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
-
-    styles = getSampleStyleSheet()
-    story = [Paragraph("AWS Diagnostics Report", styles["Title"]),
-             Paragraph("Prepared with the OneSeven Tech AWS Diagnostics MCP (read-only scan).", styles["Italic"]),
-             Spacer(1, 12)]
-    story.append(Paragraph(f"Generated: {escape(rep['generated_at'])}", styles["Normal"]))
-    story.append(Paragraph(f"Account (hashed): {escape(str(rep.get('account_hash') or 'n/a'))}", styles["Normal"]))
-    story.append(Spacer(1, 8))
-    story.append(Paragraph("Summary", styles["Heading2"]))
-    for sev, n in rep["severity_counts"].items():
-        story.append(Paragraph(f"{sev.title()}: {n}", styles["Normal"]))
-    story.append(Paragraph(
-        f"Estimated savings: ${rep['estimated_monthly_savings_usd']:,.2f}/month "
-        f"(${rep['estimated_annual_savings_usd']:,.2f}/year)", styles["Normal"]))
-    story.append(Paragraph("Findings", styles["Heading2"]))
-    for f in rep["findings"]:
-        story.append(Paragraph(f"<b>[{f['severity'].upper()}]</b> {escape(f['title'])}", styles["Normal"]))
-        if f.get("recommendation"):
-            story.append(Paragraph(f"&nbsp;&nbsp;Fix: {escape(f['recommendation'])}", styles["Normal"]))
-    story.append(Paragraph("Prioritized remediation roadmap", styles["Heading2"]))
-    for r in rep["remediation_roadmap"]:
-        story.append(Paragraph(f"{r['priority']}. [{r['severity'].upper()}] {escape(r['action'])}", styles["Normal"]))
-    story.append(Spacer(1, 16))
-    story.append(Paragraph(f'<b>{escape(CTA_TEXT)}:</b> <link href="{escape(link)}">{escape(link)}</link>', styles["Normal"]))
-    story.append(Paragraph("OneSeven Tech · 17 Web Dev, LLC, DBA OneSeven Tech", styles["Normal"]))
-    SimpleDocTemplate(str(path), pagesize=letter).build(story)
+    build_pdf(rep, link, path)
 
 
 def lead_payload(company: str, email: str) -> dict[str, Any]:

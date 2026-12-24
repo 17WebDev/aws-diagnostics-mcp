@@ -116,19 +116,59 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
         errs, "ce:GetCostAndUsage", ce.get_cost_and_usage,
         TimePeriod={"Start": start.isoformat(), "End": today.replace(day=1).isoformat()},
         Granularity="MONTHLY", Metrics=["UnblendedCost"],
-        GroupBy=[{"Type": "DIMENSION", "Key": "SERVICE"}],
+        GroupBy=[{"Type": "DIMENSION", "Key": "SERVICE"}, {"Type": "DIMENSION", "Key": "RECORD_TYPE"}],
     )
+    if resp is None:
+        # Fallback for callers/permissions that cannot group by record type.
+        resp = safe_call(
+            errs, "ce:GetCostAndUsage", ce.get_cost_and_usage,
+            TimePeriod={"Start": start.isoformat(), "End": today.replace(day=1).isoformat()},
+            Granularity="MONTHLY", Metrics=["UnblendedCost"],
+            GroupBy=[{"Type": "DIMENSION", "Key": "SERVICE"}],
+        )
     if resp:
         months = []
         for period in resp.get("ResultsByTime", []):
-            total = 0.0
+            net = 0.0
+            gross = 0.0
+            refunds = 0.0
+            credits = 0.0
             by_service: dict[str, float] = {}
+            adjustments: list[dict[str, Any]] = []
             for g in period.get("Groups", []):
+                keys = g["Keys"]
+                service = keys[0]
+                record_type = keys[1] if len(keys) > 1 else ""
                 amt = float(g["Metrics"]["UnblendedCost"]["Amount"])
-                by_service[g["Keys"][0]] = round(amt, 2)
-                total += amt
-            top = dict(sorted(by_service.items(), key=lambda kv: kv[1], reverse=True)[:5])
-            months.append({"month": period["TimePeriod"]["Start"], "total_usd": round(total, 2), "top_services": top})
+                net += amt
+                kind = record_type.lower()
+                if kind in ("refund", "credit") or (not record_type and amt < 0):
+                    if kind == "credit":
+                        credits += amt
+                    else:
+                        refunds += amt
+                    adjustments.append({
+                        "type": record_type or "Adjustment",
+                        "service": service,
+                        "amount_usd": round(amt, 2),
+                    })
+                    continue
+                gross += amt
+                by_service[service] = by_service.get(service, 0.0) + amt
+            top = {k: round(v, 2) for k, v in
+                   sorted(by_service.items(), key=lambda kv: kv[1], reverse=True)[:5]}
+            months.append({
+                "month": period["TimePeriod"]["Start"],
+                "total_usd": round(net, 2),
+                "net_usd": round(net, 2),
+                "gross_usd": round(gross, 2),
+                "refunds_usd": round(refunds, 2),
+                "credits_usd": round(credits, 2),
+                "refunds_and_credits_usd": round(refunds + credits, 2),
+                "adjustments": adjustments,
+                "top_services": top,
+                "top_services_basis": "gross charges, excluding refunds and credits",
+            })
         trend = None
         if len(months) >= 2 and months[-2]["total_usd"]:
             trend = round((months[-1]["total_usd"] - months[-2]["total_usd"]) / months[-2]["total_usd"] * 100, 1)
