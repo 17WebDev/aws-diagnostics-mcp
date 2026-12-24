@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
-from urllib.parse import parse_qs, urlparse
+from typing import Any
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 import pytest
 from starlette.requests import Request
@@ -133,19 +134,47 @@ def test_authorize_get_renders_branded_form() -> None:
     resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
     assert resp.status_code == 200
     html = resp.body.decode()
-    assert "Connect AWS Diagnostics MCP — Free" in html
+    assert "Connect AWS Diagnostics MCP" in html
+    assert "Connect AWS Diagnostics MCP — Free" not in html
     assert "Work Email" in html
     assert "Company Name" in html
     assert "OneSeven Tech" in html
+    assert "Connect MCP" in html
     assert challenge in html
 
 
-def test_authorize_rejects_personal_email(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_authorize_page_has_no_free_copy() -> None:
+    html = oauth.render_authorize_page(
+        client_id="cid",
+        redirect_uri="http://127.0.0.1:8765/callback",
+        response_type="code",
+        code_challenge="challenge",
+        code_challenge_method="S256",
+    )
+    # Heading and button must not use "Free" / "free" (sitewide copy rule).
+    assert "<h1>Connect AWS Diagnostics MCP</h1>" in html
+    assert "Connect free" not in html
+    assert "— Free" not in html
+    heading = html.split("<h1>", 1)[1].split("</h1>", 1)[0]
+    button = html.split("<button", 1)[1].split("</button>", 1)[0]
+    assert "free" not in heading.lower()
+    assert "free" not in button.lower()
+
+
+def _authorize_post(monkeypatch: pytest.MonkeyPatch, email: str, company: str = "Acme") -> tuple[Any, list[dict]]:
     calls: list[dict] = []
 
-    def fake_forward(email: str, company: str, webhook_url: str | None = None) -> dict:
-        calls.append({"email": email, "company": company})
-        return {"sent": True}
+    def fake_forward(em: str, co: str, webhook_url: str | None = None) -> dict:
+        calls.append(
+            {
+                "email": em,
+                "company": co,
+                "webhook_url": webhook_url,
+                "email_domain_type": oauth.email_domain_type(em),
+                "tags": oauth.lead_tags_for_email(em),
+            }
+        )
+        return {"sent": True, "status": 200}
 
     monkeypatch.setattr(oauth, "forward_oauth_lead", fake_forward)
     reg = _register_client()
@@ -155,7 +184,7 @@ def test_authorize_rejects_personal_email(monkeypatch: pytest.MonkeyPatch) -> No
         f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
         f"&response_type=code&code_challenge={challenge}"
         f"&code_challenge_method=S256&state=s1"
-        f"&email=person%40gmail.com&company=Acme"
+        f"&email={quote_plus(email)}&company={quote_plus(company)}"
     ).encode()
     resp = asyncio.run(
         oauth_authorize(
@@ -167,9 +196,54 @@ def test_authorize_rejects_personal_email(monkeypatch: pytest.MonkeyPatch) -> No
             )
         )
     )
-    assert resp.status_code == 200
-    assert "work email" in resp.body.decode().lower()
+    return resp, calls
+
+
+@pytest.mark.parametrize(
+    "email",
+    [
+        "person@gmail.com",
+        "a@yahoo.com",
+        "a@hotmail.com",
+        "a@outlook.com",
+        "a@icloud.com",
+        "a@proton.me",
+        "a@protonmail.com",
+        "a@aol.com",
+        "a@live.com",
+        "a@msn.com",
+        "a@me.com",
+    ],
+)
+def test_authorize_accepts_personal_email_tagged(monkeypatch: pytest.MonkeyPatch, email: str) -> None:
+    resp, calls = _authorize_post(monkeypatch, email)
+    assert resp.status_code == 302, resp.body
+    assert len(calls) == 1
+    assert calls[0]["email"] == email
+    assert calls[0]["email_domain_type"] == "Personal Email"
+    assert calls[0]["tags"] == ["AWS Diagnostics MCP", "Personal Email"]
+    assert "Personal Email" in calls[0]["tags"]
+
+
+def test_authorize_accepts_company_email_tagged(monkeypatch: pytest.MonkeyPatch) -> None:
+    resp, calls = _authorize_post(monkeypatch, "jane@acme.com", company="Acme Corp")
+    assert resp.status_code == 302, resp.body
+    assert len(calls) == 1
+    assert calls[0]["email"] == "jane@acme.com"
+    assert calls[0]["email_domain_type"] == "Company Domain"
+    assert calls[0]["tags"] == ["AWS Diagnostics MCP", "Company Domain"]
+    assert "Company Domain" in calls[0]["tags"]
+
+
+@pytest.mark.parametrize("email", ["not-an-email", "missing-domain@", "@nodomain.com", "a@", ""])
+def test_authorize_rejects_invalid_email_syntax_with_400(
+    monkeypatch: pytest.MonkeyPatch, email: str
+) -> None:
+    resp, calls = _authorize_post(monkeypatch, email)
+    assert resp.status_code == 400
     assert calls == []
+    body = resp.body.decode().lower()
+    assert "valid email" in body or "email is required" in body
 
 
 @pytest.mark.parametrize(
@@ -190,6 +264,19 @@ def test_is_work_email_rejects_personal_and_invalid(email: str) -> None:
 
 def test_is_work_email_accepts_corporate() -> None:
     assert oauth.is_work_email("james@oneseventech.com") is True
+
+
+def test_email_domain_type_classification() -> None:
+    assert oauth.email_domain_type("person@gmail.com") == "Personal Email"
+    assert oauth.email_domain_type("jane@acme.com") == "Company Domain"
+    assert oauth.lead_tags_for_email("person@gmail.com") == [
+        "AWS Diagnostics MCP",
+        "Personal Email",
+    ]
+    assert oauth.lead_tags_for_email("jane@acme.com") == [
+        "AWS Diagnostics MCP",
+        "Company Domain",
+    ]
 
 
 def test_authorize_forwards_lead_and_token_pkce(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -355,7 +442,9 @@ def test_mcp_accepts_valid_bearer_when_require_oauth_true(monkeypatch: pytest.Mo
         assert resp.text == "ok"
 
 
-def test_forward_oauth_lead_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_forward_oauth_lead_payload_company_domain(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     captured: dict = {}
 
     class FakeResp:
@@ -380,10 +469,58 @@ def test_forward_oauth_lead_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     result = oauth.forward_oauth_lead("ops@oneseventech.com", "OneSeven Tech")
     assert result["sent"] is True
     assert result["lead_id"] == "L1"
+    assert result["email_domain_type"] == "Company Domain"
+    assert result["tags"] == ["AWS Diagnostics MCP", "Company Domain"]
     assert captured["url"] == oauth.DEFAULT_LEAD_WEBHOOK_URL
     assert captured["body"]["source"] == "AWS Diagnostics MCP (OAuth)"
     assert captured["body"]["email"] == "ops@oneseventech.com"
     assert captured["body"]["company"] == "OneSeven Tech"
+    assert captured["body"]["email_domain_type"] == "Company Domain"
+    assert captured["body"]["tags"] == ["AWS Diagnostics MCP", "Company Domain"]
+    assert captured["body"]["notes"].startswith("[Company Domain]")
+
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert any(
+        row.get("event") == "oauth_lead_forward" and row.get("email_domain_type") == "Company Domain"
+        for row in logged
+    )
+
+
+def test_forward_oauth_lead_payload_personal_email(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    captured: dict = {}
+
+    class FakeResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return b'{"ok":true,"lead_id":"L2"}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=60):  # noqa: ARG001
+        captured["body"] = json.loads(req.data.decode())
+        return FakeResp()
+
+    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+    result = oauth.forward_oauth_lead("person@gmail.com", "Acme")
+    assert result["sent"] is True
+    assert result["email_domain_type"] == "Personal Email"
+    assert "Personal Email" in result["tags"]
+    assert captured["body"]["email_domain_type"] == "Personal Email"
+    assert captured["body"]["tags"] == ["AWS Diagnostics MCP", "Personal Email"]
+    assert captured["body"]["notes"].startswith("[Personal Email]")
+
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert any(
+        row.get("event") == "oauth_lead_forward" and row.get("email_domain_type") == "Personal Email"
+        for row in logged
+    )
 
 
 def test_pkce_s256_matches_rfc7636() -> None:
