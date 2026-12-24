@@ -1,0 +1,666 @@
+"""MCP-spec OAuth 2.1 (lead-capture login) for the hosted Streamable HTTP server.
+
+Implements the authorization-server + resource-server surfaces Claude.ai,
+ChatGPT, and other MCP clients expect:
+
+- ``GET /.well-known/oauth-protected-resource`` (RFC 9728)
+- ``GET /.well-known/oauth-authorization-server`` (RFC 8414)
+- ``POST /oauth/register`` (RFC 7591 Dynamic Client Registration)
+- ``GET|POST /oauth/authorize`` (branded Work Email + Company sign-in)
+- ``POST /oauth/token`` (authorization_code + PKCE S256)
+
+Access tokens are HMAC-signed with ``MCP_KEY_SECRET`` so they survive Render
+restarts. Authorization codes and DCR client records stay in-process memory
+(short-lived / re-registerable).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import threading
+import time
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any
+from xml.sax.saxutils import escape
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_PUBLIC_BASE_URL = "https://mcp.oneseventech.com"
+DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
+OAUTH_LEAD_SOURCE = "AWS Diagnostics MCP (OAuth)"
+
+AUTH_CODE_TTL_SECONDS = 300
+ACCESS_TOKEN_TTL_SECONDS = 86400 * 7  # 7 days
+CLIENT_ID_BYTES = 16
+AUTH_CODE_BYTES = 32
+
+PERSONAL_EMAIL_DOMAINS = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "yahoo.com",
+        "yahoo.co.uk",
+        "hotmail.com",
+        "hotmail.co.uk",
+        "outlook.com",
+        "live.com",
+        "msn.com",
+        "icloud.com",
+        "me.com",
+        "mac.com",
+        "aol.com",
+        "protonmail.com",
+        "proton.me",
+        "gmx.com",
+        "gmx.net",
+        "mail.com",
+        "yandex.com",
+        "yandex.ru",
+        "qq.com",
+        "163.com",
+        "126.com",
+    }
+)
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+_lock = threading.RLock()
+_clients: dict[str, dict[str, Any]] = {}
+_auth_codes: dict[str, dict[str, Any]] = {}
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def require_oauth() -> bool:
+    """When true, unauthenticated ``/mcp`` requests get 401 + WWW-Authenticate."""
+    return _env_flag("MCP_REQUIRE_OAUTH", default=False)
+
+
+def public_base_url() -> str:
+    return (os.environ.get("MCP_PUBLIC_BASE_URL") or DEFAULT_PUBLIC_BASE_URL).rstrip("/")
+
+
+def resource_url() -> str:
+    return f"{public_base_url()}/mcp"
+
+
+def resource_metadata_url() -> str:
+    return f"{public_base_url()}/.well-known/oauth-protected-resource"
+
+
+def issuer_url() -> str:
+    return public_base_url()
+
+
+def signing_secret() -> bytes:
+    """HMAC key for access tokens. Falls back to a process-local secret in tests/dev."""
+    secret = (os.environ.get("MCP_KEY_SECRET") or "").strip()
+    if secret:
+        return secret.encode("utf-8")
+    # Dev/test fallback — tokens will not survive restarts without MCP_KEY_SECRET.
+    fallback = getattr(signing_secret, "_fallback", None)
+    if fallback is None:
+        fallback = secrets.token_bytes(32)
+        setattr(signing_secret, "_fallback", fallback)
+        logger.warning("MCP_KEY_SECRET is unset; OAuth access tokens will not survive restarts")
+    return fallback
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(value: str) -> bytes:
+    pad = "=" * (-len(value) % 4)
+    return base64.urlsafe_b64decode(value + pad)
+
+
+def protected_resource_metadata() -> dict[str, Any]:
+    return {
+        "resource": resource_url(),
+        "authorization_servers": [issuer_url()],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": ["mcp"],
+        "resource_name": "OneSeven Tech AWS Diagnostics MCP",
+        "resource_documentation": "https://www.oneseventech.com/mcp/aws-diagnostics",
+    }
+
+
+def authorization_server_metadata() -> dict[str, Any]:
+    base = issuer_url()
+    return {
+        "issuer": base,
+        "authorization_endpoint": f"{base}/oauth/authorize",
+        "token_endpoint": f"{base}/oauth/token",
+        "registration_endpoint": f"{base}/oauth/register",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": ["mcp"],
+        "service_documentation": "https://www.oneseventech.com/mcp/aws-diagnostics",
+    }
+
+
+def www_authenticate_header() -> str:
+    return f'Bearer resource_metadata="{resource_metadata_url()}"'
+
+
+def is_personal_email_domain(domain: str) -> bool:
+    return domain.strip().lower() in PERSONAL_EMAIL_DOMAINS
+
+
+def normalize_email(email: str) -> str:
+    return (email or "").strip().lower()
+
+
+def is_work_email(email: str) -> bool:
+    email = normalize_email(email)
+    if not _EMAIL_RE.match(email):
+        return False
+    domain = email.rsplit("@", 1)[-1]
+    if "." not in domain:
+        return False
+    return not is_personal_email_domain(domain)
+
+
+def validate_lead_fields(email: str, company: str) -> list[str]:
+    errors: list[str] = []
+    email = normalize_email(email)
+    company = (company or "").strip()
+    if not email:
+        errors.append("Work email is required.")
+    elif not _EMAIL_RE.match(email):
+        errors.append("Enter a valid work email address.")
+    elif is_personal_email_domain(email.rsplit("@", 1)[-1]):
+        errors.append("Please use your work email (personal domains like Gmail, Yahoo, Hotmail, Outlook, and iCloud are not accepted).")
+    if not company:
+        errors.append("Company name is required.")
+    elif len(company) < 2:
+        errors.append("Company name looks too short.")
+    return errors
+
+
+def pkce_challenge_s256(code_verifier: str) -> str:
+    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    return _b64url_encode(digest)
+
+
+def verify_pkce(code_verifier: str, code_challenge: str) -> bool:
+    if not code_verifier or not code_challenge:
+        return False
+    if len(code_verifier) < 43 or len(code_verifier) > 128:
+        return False
+    return hmac.compare_digest(pkce_challenge_s256(code_verifier), code_challenge)
+
+
+def _purge_expired_codes(now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    expired = [code for code, row in _auth_codes.items() if float(row.get("expires_at", 0)) <= now]
+    for code in expired:
+        _auth_codes.pop(code, None)
+
+
+def register_client(
+    *,
+    redirect_uris: list[str],
+    client_name: str | None = None,
+    grant_types: list[str] | None = None,
+    response_types: list[str] | None = None,
+    token_endpoint_auth_method: str | None = None,
+    scope: str | None = None,
+) -> dict[str, Any]:
+    if not redirect_uris:
+        raise ValueError("redirect_uris is required")
+    cleaned: list[str] = []
+    for uri in redirect_uris:
+        u = str(uri).strip()
+        if not u:
+            continue
+        parsed = urllib.parse.urlparse(u)
+        if parsed.scheme not in {"https", "http"}:
+            raise ValueError(f"Unsupported redirect_uri scheme: {u}")
+        if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1"}:
+            raise ValueError("http redirect_uris are only allowed for localhost")
+        cleaned.append(u)
+    if not cleaned:
+        raise ValueError("redirect_uris is required")
+
+    client_id = secrets.token_urlsafe(CLIENT_ID_BYTES)
+    record = {
+        "client_id": client_id,
+        "client_id_issued_at": int(time.time()),
+        "client_name": (client_name or "MCP Client").strip() or "MCP Client",
+        "redirect_uris": cleaned,
+        "grant_types": grant_types or ["authorization_code"],
+        "response_types": response_types or ["code"],
+        "token_endpoint_auth_method": token_endpoint_auth_method or "none",
+        "scope": scope or "mcp",
+    }
+    with _lock:
+        _clients[client_id] = record
+    return dict(record)
+
+
+def get_client(client_id: str) -> dict[str, Any] | None:
+    with _lock:
+        row = _clients.get(client_id)
+        return dict(row) if row else None
+
+
+def client_allows_redirect(client: dict[str, Any], redirect_uri: str) -> bool:
+    allowed = client.get("redirect_uris") or []
+    return redirect_uri in allowed
+
+
+@dataclass
+class AuthCode:
+    code: str
+    client_id: str
+    redirect_uri: str
+    code_challenge: str
+    code_challenge_method: str
+    email: str
+    company: str
+    state: str | None = None
+    scope: str = "mcp"
+    resource: str | None = None
+    expires_at: float = field(default_factory=lambda: time.time() + AUTH_CODE_TTL_SECONDS)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "client_id": self.client_id,
+            "redirect_uri": self.redirect_uri,
+            "code_challenge": self.code_challenge,
+            "code_challenge_method": self.code_challenge_method,
+            "email": self.email,
+            "company": self.company,
+            "state": self.state,
+            "scope": self.scope,
+            "resource": self.resource,
+            "expires_at": self.expires_at,
+        }
+
+
+def create_authorization_code(
+    *,
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    code_challenge_method: str = "S256",
+    email: str,
+    company: str,
+    state: str | None = None,
+    scope: str | None = None,
+    resource: str | None = None,
+) -> AuthCode:
+    auth = AuthCode(
+        code=secrets.token_urlsafe(AUTH_CODE_BYTES),
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        code_challenge=code_challenge,
+        code_challenge_method=code_challenge_method or "S256",
+        email=normalize_email(email),
+        company=company.strip(),
+        state=state,
+        scope=(scope or "mcp").strip() or "mcp",
+        resource=resource,
+    )
+    with _lock:
+        _purge_expired_codes()
+        _auth_codes[auth.code] = auth.as_dict()
+    return auth
+
+
+def consume_authorization_code(code: str) -> dict[str, Any] | None:
+    with _lock:
+        _purge_expired_codes()
+        row = _auth_codes.pop(code, None)
+    if not row:
+        return None
+    if float(row.get("expires_at", 0)) <= time.time():
+        return None
+    return row
+
+
+@dataclass(frozen=True)
+class AccessTokenClaims:
+    email: str
+    company: str
+    client_id: str
+    scope: str = "mcp"
+    exp: int = 0
+    iat: int = 0
+    sub: str = ""
+
+    def as_log_dict(self) -> dict[str, str]:
+        return {"email": self.email, "company": self.company}
+
+
+def issue_access_token(
+    *,
+    email: str,
+    company: str,
+    client_id: str,
+    scope: str = "mcp",
+    ttl_seconds: int = ACCESS_TOKEN_TTL_SECONDS,
+) -> tuple[str, AccessTokenClaims]:
+    now = int(time.time())
+    claims = AccessTokenClaims(
+        email=normalize_email(email),
+        company=company.strip(),
+        client_id=client_id,
+        scope=scope or "mcp",
+        exp=now + int(ttl_seconds),
+        iat=now,
+        sub=normalize_email(email),
+    )
+    payload = {
+        "email": claims.email,
+        "company": claims.company,
+        "client_id": claims.client_id,
+        "scope": claims.scope,
+        "exp": claims.exp,
+        "iat": claims.iat,
+        "sub": claims.sub,
+        "iss": issuer_url(),
+        "aud": resource_url(),
+    }
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = _b64url_encode(hmac.new(signing_secret(), body.encode("ascii"), hashlib.sha256).digest())
+    return f"{body}.{sig}", claims
+
+
+def verify_access_token(token: str) -> AccessTokenClaims | None:
+    if not token or "." not in token:
+        return None
+    try:
+        body, sig = token.split(".", 1)
+        expected = _b64url_encode(hmac.new(signing_secret(), body.encode("ascii"), hashlib.sha256).digest())
+        if not hmac.compare_digest(sig, expected):
+            return None
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+        exp = int(payload.get("exp") or 0)
+        if exp and exp < int(time.time()):
+            return None
+        email = normalize_email(str(payload.get("email") or ""))
+        company = str(payload.get("company") or "").strip()
+        client_id = str(payload.get("client_id") or "").strip()
+        if not email or not company or not client_id:
+            return None
+        return AccessTokenClaims(
+            email=email,
+            company=company,
+            client_id=client_id,
+            scope=str(payload.get("scope") or "mcp"),
+            exp=exp,
+            iat=int(payload.get("iat") or 0),
+            sub=str(payload.get("sub") or email),
+        )
+    except Exception:
+        return None
+
+
+def extract_bearer_token(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    parts = authorization.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
+def claims_from_authorization_header(authorization: str | None) -> AccessTokenClaims | None:
+    token = extract_bearer_token(authorization)
+    if not token:
+        return None
+    return verify_access_token(token)
+
+
+def forward_oauth_lead(email: str, company: str, webhook_url: str | None = None) -> dict[str, Any]:
+    """POST the OAuth sign-in lead to the OneSeven CRM webhook."""
+    url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
+    if not url.startswith("https://"):
+        return {"sent": False, "reason": "Lead webhook must use HTTPS."}
+    email = normalize_email(email)
+    company = company.strip()
+    payload = {
+        "email": email,
+        "company": company,
+        "source": OAUTH_LEAD_SOURCE,
+        "notes": "MCP OAuth 2.1 sign-in (Work Email + Company).",
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "aws-diagnostics-mcp/0.1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body: dict[str, Any] = {}
+            try:
+                body = json.loads(resp.read().decode() or "{}")
+            except Exception:
+                body = {}
+            result: dict[str, Any] = {
+                "sent": True,
+                "status": resp.status,
+                "fields_sent": sorted(payload.keys()),
+            }
+            if isinstance(body, dict):
+                for key in ("ok", "action", "lead_id", "deal_id"):
+                    if key in body:
+                        result[key] = body[key]
+            return result
+    except Exception as exc:
+        logger.warning("OAuth lead webhook failed: %s", type(exc).__name__)
+        return {"sent": False, "reason": f"Webhook failed ({type(exc).__name__})."}
+
+
+def build_authorize_redirect(redirect_uri: str, **params: str | None) -> str:
+    cleaned = {k: v for k, v in params.items() if v is not None}
+    parts = urllib.parse.urlparse(redirect_uri)
+    query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+    query.update({k: str(v) for k, v in cleaned.items()})
+    return urllib.parse.urlunparse(parts._replace(query=urllib.parse.urlencode(query)))
+
+
+def render_authorize_page(
+    *,
+    client_id: str,
+    redirect_uri: str,
+    response_type: str,
+    code_challenge: str,
+    code_challenge_method: str,
+    state: str | None = None,
+    scope: str | None = None,
+    resource: str | None = None,
+    email: str = "",
+    company: str = "",
+    errors: list[str] | None = None,
+) -> str:
+    """OneSeven Tech branded dark-mode Work Email + Company sign-in screen."""
+    err_html = ""
+    if errors:
+        items = "".join(f"<li>{escape(e)}</li>" for e in errors)
+        err_html = f'<ul class="errors" role="alert">{items}</ul>'
+
+    def hidden(name: str, value: str | None) -> str:
+        if value is None:
+            return ""
+        return f'<input type="hidden" name="{escape(name)}" value="{escape(value)}" />'
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Connect AWS Diagnostics MCP — Free | OneSeven Tech</title>
+  <style>
+    :root {{
+      --bg: #07080c;
+      --panel: #12141c;
+      --ink: #f4f5f7;
+      --muted: #9aa3b5;
+      --line: #2a2f3d;
+      --accent: #6c80fc;
+      --mint: #60f4d0;
+      --danger: #f97066;
+      --input: #0c0e14;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(1200px 600px at 10% -10%, rgba(108,128,252,0.22), transparent 55%),
+        radial-gradient(900px 500px at 100% 0%, rgba(96,244,208,0.12), transparent 50%),
+        var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 32px 16px;
+    }}
+    .card {{
+      width: 100%;
+      max-width: 440px;
+      background: linear-gradient(180deg, #161925 0%, var(--panel) 100%);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 32px 28px 28px;
+      box-shadow: 0 24px 80px rgba(0,0,0,0.45);
+    }}
+    .brand {{
+      font-size: 12px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--mint);
+      font-weight: 600;
+      margin-bottom: 14px;
+    }}
+    h1 {{
+      margin: 0 0 8px;
+      font-size: 24px;
+      line-height: 1.25;
+      font-weight: 700;
+    }}
+    .sub {{
+      margin: 0 0 24px;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.5;
+    }}
+    label {{
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      margin: 0 0 6px;
+    }}
+    input[type="email"], input[type="text"] {{
+      width: 100%;
+      border: 1px solid var(--line);
+      background: var(--input);
+      color: var(--ink);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 15px;
+      margin-bottom: 16px;
+      outline: none;
+    }}
+    input:focus {{
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(108,128,252,0.25);
+    }}
+    button {{
+      width: 100%;
+      border: 0;
+      border-radius: 999px;
+      padding: 13px 18px;
+      font-size: 15px;
+      font-weight: 650;
+      color: #fff;
+      background: linear-gradient(90deg, var(--accent), #4f63e0);
+      cursor: pointer;
+      margin-top: 4px;
+    }}
+    button:hover {{ filter: brightness(1.06); }}
+    .errors {{
+      list-style: none;
+      margin: 0 0 16px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: rgba(249,112,102,0.12);
+      border: 1px solid rgba(249,112,102,0.35);
+      color: #fecaca;
+      font-size: 13px;
+    }}
+    .errors li + li {{ margin-top: 6px; }}
+    .footnote {{
+      margin: 18px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.45;
+      text-align: center;
+    }}
+    a {{ color: var(--accent); }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">OneSeven Tech</div>
+    <h1>Connect AWS Diagnostics MCP — Free</h1>
+    <p class="sub">Sign in with your work email to connect this MCP server. We use this only to follow up on your diagnostics interest.</p>
+    {err_html}
+    <form method="post" action="/oauth/authorize" autocomplete="on">
+      {hidden("client_id", client_id)}
+      {hidden("redirect_uri", redirect_uri)}
+      {hidden("response_type", response_type)}
+      {hidden("code_challenge", code_challenge)}
+      {hidden("code_challenge_method", code_challenge_method)}
+      {hidden("state", state)}
+      {hidden("scope", scope)}
+      {hidden("resource", resource)}
+      <label for="email">Work Email</label>
+      <input id="email" name="email" type="email" required placeholder="you@company.com" value="{escape(email)}" />
+      <label for="company">Company Name</label>
+      <input id="company" name="company" type="text" required placeholder="Acme Corp" value="{escape(company)}" />
+      <button type="submit">Connect free</button>
+    </form>
+    <p class="footnote">By connecting you agree to OneSeven Tech’s
+      <a href="https://www.oneseventech.com/privacy-policy" target="_blank" rel="noopener">Privacy Policy</a>
+      and <a href="https://www.oneseventech.com/terms" target="_blank" rel="noopener">Terms</a>.
+    </p>
+  </main>
+</body>
+</html>"""
+
+
+def reset_oauth_state_for_tests() -> None:
+    """Clear in-memory OAuth state between tests."""
+    with _lock:
+        _clients.clear()
+        _auth_codes.clear()
+    if hasattr(signing_secret, "_fallback"):
+        delattr(signing_secret, "_fallback")
