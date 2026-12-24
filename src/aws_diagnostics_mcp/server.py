@@ -19,6 +19,7 @@ from typing import Any
 
 import anyio
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -33,6 +34,43 @@ from .tools import (
 )
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+
+# Localhost entries kept when allowlisting remote hosts so local probes still work.
+_LOCAL_HOSTS = ("127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*", "[::1]", "[::1]:*")
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _split_env_list(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
+def transport_security_settings() -> TransportSecuritySettings | None:
+    """DNS-rebinding settings for Streamable HTTP Host/Origin checks.
+
+    ``FastMCP`` defaults to ``host=127.0.0.1``, which auto-enables protection that
+    only allows localhost. That rejects reverse-proxied cloud hosts (e.g. Render)
+    with HTTP 421. Resolve security from env at construction time (and again when
+    ``main`` switches into streamable-http) so remote deploys work.
+
+    - ``MCP_ALLOWED_HOSTS`` set: keep protection on; allow those hosts plus localhost.
+    - ``MCP_REMOTE_MODE=1`` without allowlist: disable protection (Dockerfile path).
+    - Otherwise: return ``None`` so FastMCP keeps its safe localhost defaults.
+    """
+    allowed_hosts = _split_env_list(os.environ.get("MCP_ALLOWED_HOSTS"))
+    if allowed_hosts:
+        hosts = list(dict.fromkeys([*allowed_hosts, *_LOCAL_HOSTS]))
+        return TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=hosts,
+        )
+    if _env_flag("MCP_REMOTE_MODE"):
+        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    return None
 
 
 def _session_key(ctx: Context | None) -> str:
@@ -89,6 +127,7 @@ mcp = FastMCP(
         "report_generator. Never send lead data unless the user explicitly opts in."
     ),
     stateless_http=False,
+    transport_security=transport_security_settings(),
 )
 
 for _fn in (connect_and_inventory, cost_analyzer, security_scanner, config_drift_checker, report_generator):
@@ -117,10 +156,6 @@ async def download_report(request: Request) -> Response:
     )
 
 
-def _env_flag(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(prog="aws-diagnostics-mcp", description="OneSeven Tech AWS Diagnostics MCP server")
     parser.add_argument(
@@ -134,6 +169,9 @@ def main() -> None:
 
     if args.transport == "streamable-http":
         os.environ["MCP_REMOTE_MODE"] = "1"
+        # Re-resolve after setting remote mode: FastMCP was constructed at import
+        # time (often before CLI flags), and session manager reads this once.
+        mcp.settings.transport_security = transport_security_settings()
         mcp.settings.host = args.host
         mcp.settings.port = args.port
         mcp.settings.streamable_http_path = "/mcp"
