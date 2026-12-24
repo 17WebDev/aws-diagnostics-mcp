@@ -2,8 +2,9 @@
 
 Transports:
 - ``stdio`` (default): local use from Claude Desktop, Cursor, etc. Unchanged.
-- ``streamable-http``: hosted remote use (e.g. AWS App Runner). Serves MCP at
-  ``/mcp``, a health check at ``GET /health``, and short-lived report downloads
+- ``streamable-http``: hosted remote use (e.g. Render / App Runner). Serves MCP at
+  ``/mcp``, a health check at ``GET /health``, OpenAI domain verification at
+  ``GET /.well-known/openai-apps-challenge``, and short-lived report downloads
   at ``GET /reports/<token>.pdf``. Remote mode requires each user to supply a
   cross-account read-only ``role_arn``.
 """
@@ -22,7 +23,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from . import state
 from .tools import (
@@ -33,7 +34,15 @@ from .tools import (
     security_scanner,
 )
 
-READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+# Human-readable titles for Claude Connectors / OpenAI Plugin directories (tool.title
+# and annotations.title). Keep readOnlyHint on every tool — all AWS calls are describe/list/get.
+TOOL_TITLES: dict[str, str] = {
+    "connect_and_inventory": "Connect & Inventory AWS Account",
+    "cost_analyzer": "Analyze AWS Costs & Waste",
+    "security_scanner": "Scan AWS Security Posture",
+    "config_drift_checker": "Check AWS Config Drift",
+    "report_generator": "Generate AWS Diagnostics Report",
+}
 
 # Localhost entries kept when allowlisting remote hosts so local probes still work.
 _LOCAL_HOSTS = ("127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*", "[::1]", "[::1]:*")
@@ -131,12 +140,30 @@ mcp = FastMCP(
 )
 
 for _fn in (connect_and_inventory, cost_analyzer, security_scanner, config_drift_checker, report_generator):
-    mcp.tool(annotations=READ_ONLY)(_bind_session(_fn))
+    _title = TOOL_TITLES[_fn.__name__]
+    mcp.tool(
+        title=_title,
+        annotations=ToolAnnotations(
+            title=_title,
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+        ),
+    )(_bind_session(_fn))
 
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request: Request) -> Response:
     return JSONResponse({"status": "ok"})
+
+
+@mcp.custom_route("/.well-known/openai-apps-challenge", methods=["GET"])
+async def openai_apps_challenge(request: Request) -> Response:
+    """OpenAI Apps / Plugin Directory domain verification challenge."""
+    token = os.environ.get("OPENAI_APPS_CHALLENGE_TOKEN", "").strip()
+    if token:
+        return PlainTextResponse(token)
+    return Response(status_code=404)
 
 
 @mcp.custom_route("/reports/{name}", methods=["GET"])
