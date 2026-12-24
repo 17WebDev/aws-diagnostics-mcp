@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .. import state
-from ..aws_client import connect, enabled_regions, paginate, safe_call
+from ..aws_client import RemoteAuthError, connect, enabled_regions, paginate, safe_call
 from ..models import ToolResult
 
 
@@ -20,10 +20,35 @@ def connect_and_inventory(
     Inventories active regions, EC2 instances, RDS instances, S3 buckets,
     Lambda functions, ECS clusters, IAM users and roles, and VPCs.
     """
+    remote = state.is_remote_mode()
+    if remote and not role_arn:
+        return {
+            "connected": False,
+            "error": "Remote mode requires role_arn. Create the read-only role with the OneSeven Tech "
+            "CloudFormation template, then call connect_and_inventory with its role_arn "
+            "(and external_id if configured). The hosted server never scans its own AWS account.",
+        }
+    if remote and profile:
+        return {
+            "connected": False,
+            "error": "The profile option is not available in remote mode; pass role_arn instead.",
+        }
+
     result = ToolResult(tool="connect_and_inventory")
     try:
-        conn = connect(profile=profile, role_arn=role_arn, external_id=external_id)
+        conn = connect(profile=profile, role_arn=role_arn, external_id=external_id, require_role=remote)
+    except RemoteAuthError as exc:
+        return {"connected": False, "error": str(exc)}
     except Exception as exc:
+        if remote:
+            resp = getattr(exc, "response", None)
+            code = resp.get("Error", {}).get("Code") if isinstance(resp, dict) else None
+            return {
+                "connected": False,
+                "error": f"Could not assume the read-only role ({code or type(exc).__name__}). "
+                "Check that the role ARN is correct, that the role trusts the OneSeven Tech scanner, "
+                "and that the external_id matches.",
+            }
         return {
             "connected": False,
             "error": f"Could not validate AWS credentials ({type(exc).__name__}). "
@@ -141,6 +166,7 @@ def connect_and_inventory(
 
     state.INVENTORY.clear()
     state.INVENTORY.update(inv)
+    state.RESULTS.clear()  # a fresh connection starts a fresh scan for this session
     counts = {k: len(v) for k, v in inv.items() if isinstance(v, list) and k not in ("regions_enabled", "regions_scanned")}
     result.summary = {
         "connected": True,
