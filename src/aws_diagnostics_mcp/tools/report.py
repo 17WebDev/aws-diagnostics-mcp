@@ -15,8 +15,10 @@ from typing import Any
 from .. import state
 from ..models import SEVERITY_ORDER, Finding
 
-BOOK_URL = "https://oneseventech.com/call"
+BOOK_URL = "https://www.oneseventech.com/call"
 CTA_TEXT = "Need help fixing these gaps? Review Your Findings with OneSeven Tech"
+REVIEW_FINDINGS_TEXT = "Review Your Findings"
+_TOP_FINDINGS_LIMIT = 50
 
 
 def _monthly_savings(findings: list[Finding]) -> float:
@@ -29,7 +31,7 @@ def _severity_counts(findings: list[Finding]) -> dict[str, int]:
 
 
 def book_a_fix_link(company: str | None = None, email: str | None = None) -> str:
-    """Build the pre-filled Book a Fix link (aggregate context only)."""
+    """Build the pre-filled Review Your Findings CTA link (aggregate context only)."""
     findings = state.all_findings()
     params: dict[str, str] = {"utm_source": "aws-diagnostics-mcp", "utm_medium": "report"}
     if company:
@@ -43,6 +45,11 @@ def book_a_fix_link(company: str | None = None, email: str | None = None) -> str
     if savings:
         params["est_monthly_savings"] = str(savings)
     return f"{BOOK_URL}?{urllib.parse.urlencode(params)}"
+
+
+def _top_findings(findings: list[Finding], limit: int = _TOP_FINDINGS_LIMIT) -> list[dict[str, Any]]:
+    ordered = sorted(findings, key=lambda f: SEVERITY_ORDER.index(f.severity))
+    return [f.model_dump(mode="json") for f in ordered[:limit]]
 
 
 def build_report() -> dict[str, Any]:
@@ -210,8 +217,8 @@ def report_generator(
     Markdown reports are returned inline. Set return_pdf_base64=True to also get
     the base64 PDF when running locally.
 
-    Includes the OneSeven Tech "Book a Fix" CTA. Lead capture is OFF by default;
-    set opt_in_lead_capture=True with company and email to send only the
+    Includes the OneSeven Tech "Review Your Findings" CTA. Lead capture is OFF by
+    default; set opt_in_lead_capture=True with company and email to send only the
     aggregate summary to OneSeven Tech.
     """
     if not state.RESULTS:
@@ -285,12 +292,21 @@ def report_generator(
     if opt_in_lead_capture:
         lead = send_lead(company or "", email or "")
 
+    inv_summary = rep.get("inventory_summary") if isinstance(rep.get("inventory_summary"), dict) else {}
+    inventory_counts = inv_summary.get("counts") if isinstance(inv_summary.get("counts"), dict) else {}
+    top_findings = _top_findings(state.all_findings(), _TOP_FINDINGS_LIMIT)
+
     return {
         "severity_counts": rep["severity_counts"],
         "estimated_monthly_savings_usd": rep["estimated_monthly_savings_usd"],
         "estimated_annual_savings_usd": rep["estimated_annual_savings_usd"],
         "top_gap_categories": rep["top_gap_categories"],
         "remediation_roadmap": rep["remediation_roadmap"],
+        "spend": rep.get("spend") or {},
+        "inventory_counts": inventory_counts,
+        "inventory_summary": inv_summary,
+        "findings": top_findings,
+        "top_findings": top_findings,
         "files": written,
         **({
             "delivery": "remote",

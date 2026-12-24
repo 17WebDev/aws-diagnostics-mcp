@@ -1,0 +1,650 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OneSeven AWS Diagnostics</title>
+  <style>
+    :root {
+      --bg: #f4f2ec;
+      --panel: #ffffff;
+      --border: #e6e2d8;
+      --text: #1c1917;
+      --muted: #6b6560;
+      --surface: #f8f7f4;
+      --surface-2: #f3f5f8;
+      --accent-bg: #eef6f8;
+      --accent-border: #c5dde6;
+      --accent-text: #0f5c6e;
+      --green: #0f7a4d;
+      --shadow: 0 1px 2px rgba(28, 25, 23, 0.04), 0 8px 24px rgba(28, 25, 23, 0.06);
+      --radius: 16px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+      --crit-bg: #fde8e6; --crit-fg: #c8322b;
+      --high-bg: #fff0df; --high-fg: #c4650c;
+      --med-bg: #fff6d6; --med-fg: #9a7400;
+      --low-bg: #e6efff; --low-fg: #2b5fc4;
+      --info-bg: #f3f5f8; --info-fg: #4b5563;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #141312;
+        --panel: #1c1a18;
+        --border: #3a3530;
+        --text: #f5f2eb;
+        --muted: #a8a29a;
+        --surface: #24211e;
+        --surface-2: #2a3038;
+        --accent-bg: #183038;
+        --accent-border: #2f5a66;
+        --accent-text: #8fd4e4;
+        --green: #4ade80;
+        --shadow: 0 1px 2px rgba(0,0,0,0.25), 0 10px 28px rgba(0,0,0,0.35);
+        --crit-bg: #3b1d1b; --crit-fg: #f5a39d;
+        --high-bg: #3b2a16; --high-fg: #f0b57a;
+        --med-bg: #3a3214; --med-fg: #e3c76a;
+        --low-bg: #1c2a4a; --low-fg: #8eb0f5;
+        --info-bg: #2a3038; --info-fg: #c4c9d1;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 18px 18px 16px;
+      max-width: 920px;
+    }
+    .header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      margin: 2px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 0 0 14px;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 720px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 12px 10px;
+      min-width: 0;
+    }
+    .kpi.accent {
+      background: var(--accent-bg);
+      border-color: var(--accent-border);
+    }
+    .kpi .label {
+      display: block;
+      color: var(--muted);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      margin-bottom: 6px;
+    }
+    .kpi .value {
+      display: block;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.1;
+      word-break: break-word;
+    }
+    .kpi.accent .value { color: var(--accent-text); }
+    .kpi .value.green, td.green, .green { color: var(--green); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 6px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    td.strong { font-weight: 700; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1.5;
+      white-space: nowrap;
+    }
+    .badge.critical { background: var(--crit-bg); color: var(--crit-fg); }
+    .badge.high { background: var(--high-bg); color: var(--high-fg); }
+    .badge.medium { background: var(--med-bg); color: var(--med-fg); }
+    .badge.low { background: var(--low-bg); color: var(--low-fg); }
+    .badge.info { background: var(--info-bg); color: var(--info-fg); }
+    .section-label {
+      margin: 4px 0 8px;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+    .bar-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      height: 14px;
+      display: flex;
+      margin-bottom: 10px;
+    }
+    .bar-seg { height: 100%; }
+    .bar-seg.critical { background: var(--crit-fg); }
+    .bar-seg.high { background: var(--high-fg); }
+    .bar-seg.medium { background: var(--med-fg); }
+    .bar-seg.low { background: var(--low-fg); }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 14px;
+      margin-bottom: 14px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      display: inline-block;
+    }
+    .pdf-panel {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .pdf-meta { color: var(--muted); font-size: 12px; }
+    .pdf-meta strong { color: var(--text); font-size: 13px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 8px 12px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 650;
+      text-decoration: none;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+    }
+    .btn.primary {
+      background: #1c1917;
+      border-color: #1c1917;
+      color: #fff;
+    }
+    @media (prefers-color-scheme: dark) {
+      .btn.primary { background: #f5f2eb; border-color: #f5f2eb; color: #1c1917; }
+    }
+    .error {
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--crit-bg);
+      color: var(--crit-fg);
+      font-weight: 600;
+    }
+    .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+    .muted { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div id="root" class="card"><div class="muted">Loading diagnostics…</div></div>
+  <script>
+(function () {
+  "use strict";
+
+  var PROTOCOL = "2026-01-26";
+  var hostOrigin = "*";
+  var initialized = false;
+  var pendingRequestId = 1;
+  var root = document.getElementById("root");
+
+  function esc(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function post(message) {
+    try {
+      window.parent.postMessage(Object.assign({ jsonrpc: "2.0" }, message), hostOrigin === "null" ? "*" : hostOrigin);
+    } catch (err) {
+      try { window.parent.postMessage(Object.assign({ jsonrpc: "2.0" }, message), "*"); } catch (_) {}
+    }
+  }
+
+  function reportSize() {
+    var height = Math.max(
+      document.documentElement.scrollHeight || 0,
+      document.body.scrollHeight || 0,
+      root ? root.scrollHeight + 8 : 0
+    );
+    post({ method: "ui/notifications/size-changed", params: { height: height } });
+  }
+
+  function openLink(url) {
+    if (!url) return;
+    if (window.parent && window.parent !== window) {
+      post({ id: ++pendingRequestId, method: "ui/open-link", params: { url: url } });
+      return;
+    }
+    if (window.openai && typeof window.openai.openExternal === "function") {
+      window.openai.openExternal({ href: url });
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+
+  function money(n) {
+    var x = Number(n);
+    if (!isFinite(x)) x = 0;
+    var sign = x < 0 ? "-" : "";
+    return sign + "$" + Math.abs(x).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function num(n) {
+    var x = Number(n);
+    if (!isFinite(x)) x = 0;
+    return Math.round(x).toLocaleString();
+  }
+
+  function pct(n) {
+    if (n == null || n === "") return "n/a";
+    var x = Number(n);
+    if (!isFinite(x)) return "n/a";
+    return (x > 0 ? "+" : "") + x.toFixed(1) + "%";
+  }
+
+  function badge(sev) {
+    var s = String(sev || "info").toLowerCase();
+    var label = s.charAt(0).toUpperCase() + s.slice(1);
+    return '<span class="badge ' + esc(s) + '">' + esc(label) + "</span>";
+  }
+
+  function kpiBox(label, value, opts) {
+    opts = opts || {};
+    var cls = "kpi" + (opts.accent ? " accent" : "");
+    var valCls = "value" + (opts.green ? " green" : "");
+    return (
+      '<div class="' + cls + '">' +
+        '<span class="label">' + esc(label) + "</span>" +
+        '<span class="' + valCls + '">' + value + "</span>" +
+      "</div>"
+    );
+  }
+
+  function findingsTable(rows) {
+    if (!rows || !rows.length) return '<div class="empty">No findings.</div>';
+    var html = '<table><thead><tr><th>Severity</th><th>Finding</th><th>Region</th></tr></thead><tbody>';
+    for (var i = 0; i < rows.length; i++) {
+      var f = rows[i] || {};
+      html +=
+        "<tr>" +
+          "<td>" + badge(f.severity) + "</td>" +
+          "<td>" + esc(f.title || "—") + "</td>" +
+          "<td class='muted'>" + esc(f.region || "—") + "</td>" +
+        "</tr>";
+    }
+    return html + "</tbody></table>";
+  }
+
+  function header(title, subtitle) {
+    return (
+      '<div class="header">' +
+        "<div>" +
+          '<h1 class="title">' + esc(title) + "</h1>" +
+          (subtitle ? '<p class="subtitle">' + subtitle + "</p>" : "") +
+        "</div>" +
+      "</div>"
+    );
+  }
+
+  function renderInventory(data) {
+    if (data.connected === false || data.error) {
+      return '<div class="error">' + esc(data.error || "Connection failed.") + "</div>";
+    }
+    var scanned = data.regions_scanned || [];
+    var chips = '<div class="chips">';
+    chips += '<span class="chip">Enabled: ' + esc(num(data.regions_enabled)) + "</span>";
+    chips += '<span class="chip">Scanned: ' + esc(String(scanned.length)) + "</span>";
+    for (var i = 0; i < Math.min(scanned.length, 12); i++) {
+      chips += '<span class="chip">' + esc(scanned[i]) + "</span>";
+    }
+    if (scanned.length > 12) chips += '<span class="chip">+' + (scanned.length - 12) + " more</span>";
+    chips += "</div>";
+
+    var counts = data.counts || {};
+    var keys = Object.keys(counts);
+    var boxes = "";
+    for (var k = 0; k < keys.length; k++) {
+      var label = keys[k].replace(/_/g, " ");
+      boxes += kpiBox(label, esc(num(counts[keys[k]])));
+    }
+    var sub =
+      "Account " + esc(data.account_hash || "n/a") +
+      " · " + esc(data.principal_type || "n/a");
+    return header("AWS Inventory", sub) + chips + '<div class="kpi-grid">' + boxes + "</div>";
+  }
+
+  function renderCost(data) {
+    if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
+    var k = data.kpis || {};
+    var latestPeak = esc(money(k.latest_gross_usd)) +
+      '<span class="muted" style="display:block;font-size:11px;font-weight:600;margin-top:4px">Peak ' +
+      esc(money(k.peak_gross_usd)) + "</span>";
+    var boxes =
+      '<div class="kpi-grid">' +
+        kpiBox("Latest / peak gross", latestPeak) +
+        kpiBox("Refunds & credits", esc(money(k.refunds_and_credits_usd)), { green: true }) +
+        kpiBox("Net spend", esc(money(k.net_spend_usd)), { accent: true }) +
+        kpiBox("MoM net spend", esc(pct(k.mom_net_change_pct)), { accent: true }) +
+      "</div>";
+
+    var months = data.months || [];
+    var table = '<div class="section-label">Monthly spend</div><table><thead><tr>' +
+      "<th>Month</th><th>Gross charges</th><th>Refunds &amp; credits</th><th>Net spend</th>" +
+      "</tr></thead><tbody>";
+    if (!months.length) {
+      table += '<tr><td colspan="4" class="muted">No Cost Explorer data.</td></tr>';
+    }
+    for (var i = 0; i < months.length; i++) {
+      var m = months[i] || {};
+      table +=
+        "<tr>" +
+          "<td>" + esc(m.month || "—") + "</td>" +
+          "<td>" + esc(money(m.gross_usd)) + "</td>" +
+          '<td class="green">' + esc(money(m.refunds_and_credits_usd)) + "</td>" +
+          '<td class="strong">' + esc(money(m.net_usd)) + "</td>" +
+        "</tr>";
+    }
+    table += "</tbody></table>";
+    return header("AWS Cost Analysis", "Gross, credits, and net spend") + boxes + table;
+  }
+
+  function renderSecurity(data) {
+    if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
+    var k = data.kpis || {};
+    var boxes =
+      '<div class="kpi-grid">' +
+        kpiBox("Critical issues", esc(num(k.critical_issues))) +
+        kpiBox("Public storage / S3", esc(num(k.public_storage_buckets))) +
+        kpiBox("Open network rules / SG", esc(num(k.open_network_rules))) +
+        kpiBox("Total findings", esc(num(k.total_findings)), { accent: true }) +
+      "</div>";
+    return header("AWS Security Posture") + boxes +
+      '<div class="section-label">Findings</div>' + findingsTable(data.findings);
+  }
+
+  function renderDrift(data) {
+    if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
+    var k = data.kpis || {};
+    var boxes =
+      '<div class="kpi-grid">' +
+        kpiBox("Findings", esc(num(k.findings_count)), { accent: true }) +
+        kpiBox("CloudFormation stacks", esc(num(k.cloudformation_stacks))) +
+        kpiBox("Unmanaged EC2 / RDS", esc(num(k.unmanaged_ec2_rds))) +
+        kpiBox("Untagged resources", esc(num(k.untagged_resources))) +
+      "</div>";
+    return header("AWS Config Drift") + boxes +
+      '<div class="section-label">Findings</div>' + findingsTable(data.findings);
+  }
+
+  function renderReport(data) {
+    if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
+    var sev = data.severity_counts || {};
+    var crit = Number(sev.critical || 0);
+    var high = Number(sev.high || 0);
+    var med = Number(sev.medium || 0);
+    var low = Number(sev.low || 0);
+    var total = crit + high + med + low + Number(sev.info || 0);
+    var boxes =
+      '<div class="kpi-grid">' +
+        kpiBox("Total findings", esc(num(total)), { accent: true }) +
+        kpiBox("Critical", esc(num(crit))) +
+        kpiBox("High", esc(num(high))) +
+        kpiBox("Medium / Low", esc(num(med + low))) +
+      "</div>";
+
+    var parts = [];
+    if (total > 0) {
+      if (crit) parts.push('<div class="bar-seg critical" style="width:' + ((crit / total) * 100) + '%"></div>');
+      if (high) parts.push('<div class="bar-seg high" style="width:' + ((high / total) * 100) + '%"></div>');
+      if (med) parts.push('<div class="bar-seg medium" style="width:' + ((med / total) * 100) + '%"></div>');
+      if (low) parts.push('<div class="bar-seg low" style="width:' + ((low / total) * 100) + '%"></div>');
+    }
+    var bar =
+      '<div class="section-label">Severity mix</div>' +
+      '<div class="bar-wrap">' + (parts.join("") || '<div class="bar-seg low" style="width:100%;opacity:.25"></div>') + "</div>" +
+      '<div class="legend">' +
+        '<span><i class="dot" style="background:var(--crit-fg)"></i>Critical ' + esc(num(crit)) + "</span>" +
+        '<span><i class="dot" style="background:var(--high-fg)"></i>High ' + esc(num(high)) + "</span>" +
+        '<span><i class="dot" style="background:var(--med-fg)"></i>Medium ' + esc(num(med)) + "</span>" +
+        '<span><i class="dot" style="background:var(--low-fg)"></i>Low ' + esc(num(low)) + "</span>" +
+      "</div>";
+
+    var pdf = data.pdf || null;
+    var cta = data.cta || {};
+    var ctaUrl = cta.url || "https://www.oneseventech.com/call";
+    var ctaText = cta.text || "Review Your Findings";
+    if (/book a fix/i.test(String(ctaText))) ctaText = "Review Your Findings";
+
+    var pdfHtml = '<div class="pdf-panel"><div class="pdf-meta">';
+    if (pdf && pdf.filename) {
+      pdfHtml += "<strong>" + esc(pdf.filename) + "</strong><div>PDF report</div>";
+    } else {
+      pdfHtml += "<strong>Diagnostics report</strong><div>Export &amp; next steps</div>";
+    }
+    pdfHtml += '</div><div class="actions">';
+    if (pdf && pdf.download_url) {
+      pdfHtml += '<a class="btn" href="' + esc(pdf.download_url) + '" data-external="' + esc(pdf.download_url) + '">Download PDF</a>';
+    }
+    pdfHtml += '<a class="btn primary" href="' + esc(ctaUrl) + '" data-external="' + esc(ctaUrl) + '">' + esc(ctaText) + "</a>";
+    pdfHtml += "</div></div>";
+
+    return header("AWS Diagnostics Report", "Prioritized findings and remediation") +
+      boxes + bar +
+      '<div class="section-label">Top prioritized findings</div>' +
+      findingsTable(data.findings) +
+      pdfHtml;
+  }
+
+  function extractPayload(result) {
+    if (!result) return null;
+    if (result.structuredContent && typeof result.structuredContent === "object") {
+      return result.structuredContent;
+    }
+    // Some hosts nest the CallToolResult under params directly.
+    if (result.kind) return result;
+    var content = result.content;
+    if (Array.isArray(content) && content.length) {
+      var text = content[0] && content[0].text;
+      if (typeof text === "string") {
+        try {
+          var parsed = JSON.parse(text);
+          if (parsed && typeof parsed === "object") return parsed;
+        } catch (_) {}
+      }
+    }
+    return null;
+  }
+
+  function render(payload) {
+    if (!payload || typeof payload !== "object") {
+      root.innerHTML = '<div class="muted">Waiting for tool result…</div>';
+      reportSize();
+      return;
+    }
+    var html;
+    switch (payload.kind) {
+      case "inventory": html = renderInventory(payload); break;
+      case "cost": html = renderCost(payload); break;
+      case "security": html = renderSecurity(payload); break;
+      case "drift": html = renderDrift(payload); break;
+      case "report": html = renderReport(payload); break;
+      default:
+        html = '<div class="error">Unsupported dashboard kind: ' + esc(payload.kind || "unknown") + "</div>";
+    }
+    root.innerHTML = html;
+    var links = root.querySelectorAll("[data-external]");
+    for (var i = 0; i < links.length; i++) {
+      (function (el) {
+        el.addEventListener("click", function (ev) {
+          var url = el.getAttribute("data-external");
+          if (!url) return;
+          ev.preventDefault();
+          openLink(url);
+        });
+        el.setAttribute("target", "_blank");
+        el.setAttribute("rel", "noopener noreferrer");
+      })(links[i]);
+    }
+    reportSize();
+  }
+
+  function onMessage(event) {
+    if (event.source !== window.parent) return;
+    var data = event.data;
+    if (!data || data.jsonrpc !== "2.0") return;
+
+    // Handshake response
+    if (data.id != null && data.result && (data.result.protocolVersion || data.result.hostContext || data.result.hostCapabilities)) {
+      if (event.origin && event.origin !== "null") hostOrigin = event.origin;
+      initialized = true;
+      post({ method: "ui/notifications/initialized" });
+      reportSize();
+      return;
+    }
+
+    if (data.method === "ui/resource-teardown") {
+      post({ id: data.id, result: {} });
+      return;
+    }
+    if (data.method === "ping") {
+      post({ id: data.id, result: {} });
+      return;
+    }
+    if (data.method === "ui/notifications/tool-result") {
+      render(extractPayload(data.params || {}));
+      return;
+    }
+    if (data.method === "ui/notifications/host-context-changed") {
+      reportSize();
+    }
+  }
+
+  window.addEventListener("message", onMessage);
+
+  // ChatGPT / OpenAI Apps compatibility
+  function readOpenAI() {
+    try {
+      if (window.openai && window.openai.toolOutput) {
+        var out = window.openai.toolOutput;
+        render(extractPayload(out) || out);
+      }
+    } catch (_) {}
+  }
+  readOpenAI();
+  if (window.openai) {
+    try {
+      Object.defineProperty(window.openai, "toolOutput", {
+        configurable: true,
+        set: function (v) { this._toolOutput = v; render(extractPayload(v) || v); },
+        get: function () { return this._toolOutput; }
+      });
+    } catch (_) {}
+  }
+
+  post({
+    id: 1,
+    method: "ui/initialize",
+    params: {
+      protocolVersion: PROTOCOL,
+      appInfo: { name: "oneseven-aws-diagnostics", version: "0.1.0" },
+      appCapabilities: {}
+    }
+  });
+
+  if (typeof ResizeObserver !== "undefined") {
+    var ro = new ResizeObserver(function () { reportSize(); });
+    ro.observe(document.body);
+    ro.observe(root);
+  }
+  window.addEventListener("load", reportSize);
+})();
+  </script>
+</body>
+</html>
