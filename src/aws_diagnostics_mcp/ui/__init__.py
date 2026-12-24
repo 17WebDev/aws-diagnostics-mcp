@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import resources
 from pathlib import Path
 
-DASHBOARD_URI = "ui://oneseven-aws-diagnostics/dashboard.html"
+DASHBOARD_URI = "ui://aws-diagnostics/dashboard.html"
 DASHBOARD_MIME = "text/html;profile=mcp-app"
 
 

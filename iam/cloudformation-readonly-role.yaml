@@ -2,7 +2,6 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   OneSeven Tech AWS Diagnostics MCP - read-only IAM role for diagnostics scans.
   Grants only the describe/list/get actions used by the five diagnostic tools.
-  17 Web Dev, LLC, DBA OneSeven Tech.
 
 Parameters:
   TrustedPrincipalArn:

@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Proprietary" }
 license-files = []
-authors = [{ name = "OneSeven Tech (17 Web Dev, LLC, DBA OneSeven Tech)" }]
+authors = [{ name = "OneSeven Tech" }]
 keywords = ["mcp", "aws", "diagnostics", "cost", "security", "model-context-protocol"]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -44,7 +44,7 @@ aws-diagnostics-mcp = "aws_diagnostics_mcp.server:main"
 
 [project.urls]
 Homepage = "https://oneseventech.com"
-"Book a Call" = "https://oneseventech.com/call"
+"Review Your Findings" = "https://oneseventech.com/call"
 Repository = "https://github.com/17WebDev/aws-diagnostics-mcp"
 Issues = "https://github.com/17WebDev/aws-diagnostics-mcp/issues"
 
