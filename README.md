@@ -13,7 +13,7 @@ A read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) serv
 
 | | |
 |---|---|
-| **Hosted Remote MCP Endpoint** | `https://mcp.oneseventech.com/mcp` (Streamable HTTP; MCP OAuth 2.1 available — pass your read-only `role_arn` per session) |
+| **Hosted Remote MCP Endpoint** | `https://mcp.oneseventech.com/mcp` (Streamable HTTP; MCP OAuth 2.1 available — pass your read-only `role_arn` and required `external_id` per session) |
 | **PyPI / Local CLI** | [`aws-diagnostics-mcp`](https://pypi.org/project/aws-diagnostics-mcp/) — `uvx aws-diagnostics-mcp` or `pip install aws-diagnostics-mcp` |
 | **Support** | [mcp@oneseventech.com](mailto:mcp@oneseventech.com) |
 | **Privacy Policy** | [oneseventech.com/privacy-policy](https://www.oneseventech.com/privacy-policy) |
@@ -50,7 +50,9 @@ MCP clients that support OAuth 2.1 discover metadata at
 sign-in at `/oauth/authorize` (Dynamic Client Registration + PKCE). Bearer auth on
 `/mcp` is controlled by `MCP_REQUIRE_OAUTH` (default `false` so directory reviews
 keep working). For each session, call `connect_and_inventory` with a cross-account
-read-only `role_arn` (and `external_id` if you configured one). See
+read-only `role_arn` and a required `external_id` (16+ characters, matching the
+role trust policy). MCP sessions are bound to the OAuth identity that created
+them so another caller cannot reuse your session or AWS role. See
 [Read-only AWS setup](#read-only-aws-setup).
 
 ### Claude
@@ -125,9 +127,9 @@ Local checkout version of the same config: `"args": ["--from", "/path/to/aws-dia
 
 1. Open CloudFormation in the AWS console and choose **Create stack → With new resources**.
 2. Upload [`iam/cloudformation-readonly-role.yaml`](iam/cloudformation-readonly-role.yaml).
-3. Set **TrustedPrincipalArn** to the IAM user or role that will run the scan (for the hosted service, use the principal documented in your deployment / OneSeven onboarding), and optionally set an **ExternalId**.
+3. Set **TrustedPrincipalArn** to the IAM user or role that will run the scan (for the hosted service, use the principal documented in your deployment / OneSeven onboarding), and set a required **ExternalId** (minimum 16 characters — generate a long random secret).
 4. Acknowledge that the template creates IAM resources, then create the stack.
-5. Copy the **RoleArn** output and pass it to `connect_and_inventory` as `role_arn` (plus `external_id` if you set one).
+5. Copy the **RoleArn** output and pass it to `connect_and_inventory` as `role_arn` together with the same `external_id`. Remote mode rejects missing or short ExternalIds and always sends `ExternalId` on `sts:AssumeRole`.
 
 Or with the AWS CLI:
 
@@ -136,16 +138,18 @@ aws cloudformation deploy \
   --template-file iam/cloudformation-readonly-role.yaml \
   --stack-name aws-diagnostics-readonly \
   --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides TrustedPrincipalArn=arn:aws:iam::<account-id>:user/<user>
+  --parameter-overrides \
+    TrustedPrincipalArn=arn:aws:iam::<account-id>:user/<user> \
+    ExternalId=<generate-a-long-random-secret-16plus-chars>
 ```
 
-The role only allows describe, list, and get calls. It cannot create, change, or delete anything in the account. Delete the stack at any time to revoke access.
+The role only allows describe, list, and get calls. It cannot create, change, or delete anything in the account. The trust policy always includes a `sts:ExternalId` condition so the role cannot be assumed without the shared secret (confused-deputy mitigation). Delete the stack at any time to revoke access.
 
 ## Privacy and trust
 
 - **Read-only.** Every AWS call is a describe/list/get action. The source is small and can be audited.
 - **Local mode.** With stdio, the server runs on your machine through your MCP client. Credentials come from your local AWS credential chain.
-- **Hosted mode.** With Streamable HTTP, you assume a read-only role you control (`role_arn`) for the session. Inventory and findings stay in that session; PDF report downloads use short-lived tokens.
+- **Hosted mode.** With Streamable HTTP, you assume a read-only role you control (`role_arn` + required `external_id`) for the session. Inventory and findings stay in that session, which is bound to your OAuth identity so another caller cannot hijack it; PDF report downloads use short-lived tokens.
 - **Lead capture.** Hosted OAuth sign-in collects work email + company and posts to `ONESEVEN_LEAD_WEBHOOK_URL` with source `AWS Diagnostics MCP` (personal domains like Gmail/Yahoo/Hotmail/Outlook/iCloud are rejected). Separately, `report_generator` lead capture stays opt-in and off by default (`opt_in_lead_capture=true` with company + email). Report leads include only: company name, email, a **hashed** AWS account ID, finding counts by severity, top gap categories, and estimated savings — never resource names, ARNs, IPs, bucket names, configs, or the raw account ID. The webhook URL must use HTTPS. Access tokens are HMAC-signed with `MCP_KEY_SECRET` so they survive Render restarts.
 - **Privacy policy:** [https://www.oneseventech.com/privacy-policy](https://www.oneseventech.com/privacy-policy)
 - **Terms:** [https://www.oneseventech.com/terms](https://www.oneseventech.com/terms)

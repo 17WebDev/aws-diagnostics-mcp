@@ -7,7 +7,9 @@ describe/list/get action.
 
 In remote (hosted Streamable HTTP) mode the host's own credential chain is used
 ONLY as the caller of ``sts:AssumeRole`` into the user's cross-account read-only
-role. It is never used to scan the host account itself.
+role. It is never used to scan the host account itself. Remote AssumeRole always
+requires a strong ``external_id`` (confused-deputy mitigation) and binds the
+role + external ID to the current MCP/OAuth session.
 
 The active connection is stored per MCP session (see ``state.py``).
 """
@@ -26,6 +28,12 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 BOTO_CONFIG = Config(retries={"max_attempts": 5, "mode": "standard"}, user_agent_extra="aws-diagnostics-mcp/0.1.0")
 
+# Confused-deputy mitigation: remote AssumeRole must always send ExternalId, and
+# the value must be long enough that guessing/omission is not viable.
+MIN_EXTERNAL_ID_LENGTH = 16
+
+ROLE_ARN_RE = re.compile(r"^arn:aws[a-z-]*:iam::\d{12}:role/[\w+=,.@/-]+$")
+
 
 @dataclass
 class Connection:
@@ -35,10 +43,11 @@ class Connection:
     arn: str
     principal_type: str
     regions: list[str] = field(default_factory=list)
+    role_arn: str | None = None
+    external_id: str | None = None
 
     def client(self, service: str, region: str | None = None):
         return self.session.client(service, region_name=region, config=BOTO_CONFIG)
-
 
 
 def hash_account_id(account_id: str) -> str:
@@ -56,11 +65,34 @@ def _principal_type(arn: str) -> str:
     return "other"
 
 
-ROLE_ARN_RE = re.compile(r"^arn:aws[a-z-]*:iam::\d{12}:role/[\w+=,.@/-]+$")
-
-
 class RemoteAuthError(ValueError):
     """Raised when a remote session tries to connect without a valid cross-account role."""
+
+
+def normalize_external_id(external_id: str | None) -> str | None:
+    """Trim whitespace; treat blank / whitespace-only as missing."""
+    if external_id is None:
+        return None
+    trimmed = str(external_id).strip()
+    return trimmed or None
+
+
+def require_remote_external_id(external_id: str | None) -> str:
+    """Fail closed unless ``external_id`` is present and at least 16 characters (trimmed)."""
+    trimmed = normalize_external_id(external_id)
+    if trimmed is None:
+        raise RemoteAuthError(
+            "Remote mode requires external_id: a secret of at least "
+            f"{MIN_EXTERNAL_ID_LENGTH} characters that matches the sts:ExternalId "
+            "condition on your read-only role trust policy. Roles that can be "
+            "assumed without an ExternalId are not accepted."
+        )
+    if len(trimmed) < MIN_EXTERNAL_ID_LENGTH:
+        raise RemoteAuthError(
+            f"external_id must be at least {MIN_EXTERNAL_ID_LENGTH} characters "
+            f"(got {len(trimmed)} after trimming). Short or blank values are rejected."
+        )
+    return trimmed
 
 
 def connect(
@@ -72,30 +104,37 @@ def connect(
 ) -> Connection:
     """Create a session and validate it with STS GetCallerIdentity.
 
-    With ``require_role=True`` (remote mode) a ``role_arn`` is mandatory, ``profile``
-    is rejected, and the resulting identity must be the assumed role. There is no
-    fallback to the host's own credentials.
+    With ``require_role=True`` (remote mode) a ``role_arn`` and a strong
+    ``external_id`` are mandatory, ``profile`` is rejected, ``AssumeRole`` always
+    passes ``ExternalId``, and the resulting identity must be the assumed role.
+    There is no fallback to the host's own credentials.
     """
     from . import state
 
+    resolved_external_id = normalize_external_id(external_id)
     if require_role:
         if not role_arn:
             raise RemoteAuthError(
                 "Remote mode requires role_arn: the ARN of a read-only IAM role in your AWS account "
-                "that trusts OneSeven Tech's scanner role (plus external_id if your role requires one)."
+                "that trusts OneSeven Tech's scanner role and requires an ExternalId."
             )
         if profile:
             raise RemoteAuthError("The profile option is not available in remote mode; pass role_arn instead.")
         if not ROLE_ARN_RE.match(role_arn.strip()):
             raise RemoteAuthError("role_arn must be an IAM role ARN like arn:aws:iam::123456789012:role/OneSevenDiagnosticsReadOnly.")
         role_arn = role_arn.strip()
+        resolved_external_id = require_remote_external_id(resolved_external_id)
 
     base = boto3.session.Session(profile_name=profile) if profile else boto3.session.Session()
     if role_arn:
         sts = base.client("sts", config=BOTO_CONFIG)
         kwargs: dict[str, Any] = {"RoleArn": role_arn, "RoleSessionName": "oneseven-aws-diagnostics"}
-        if external_id:
-            kwargs["ExternalId"] = external_id
+        # Remote mode always sends ExternalId (validated above). Local optional AssumeRole
+        # only includes it when the caller provided one.
+        if require_role:
+            kwargs["ExternalId"] = resolved_external_id
+        elif resolved_external_id:
+            kwargs["ExternalId"] = resolved_external_id
         creds = sts.assume_role(**kwargs)["Credentials"]
         session = boto3.session.Session(
             aws_access_key_id=creds["AccessKeyId"],
@@ -120,8 +159,13 @@ def connect(
         account_hash=hash_account_id(ident["Account"]),
         arn=ident["Arn"],
         principal_type=_principal_type(ident["Arn"]),
+        role_arn=role_arn,
+        external_id=resolved_external_id,
     )
-    state.get_session().connection = conn
+    sess = state.get_session()
+    sess.connection = conn
+    if role_arn and resolved_external_id:
+        state.bind_aws_role(role_arn=role_arn, external_id=resolved_external_id, key=state.current_session_key())
     return conn
 
 

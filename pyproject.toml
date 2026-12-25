@@ -37,7 +37,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pypdf>=4"]
+dev = ["pytest>=8", "pypdf>=4", "pyyaml>=6"]
 
 [project.scripts]
 aws-diagnostics-mcp = "aws_diagnostics_mcp.server:main"

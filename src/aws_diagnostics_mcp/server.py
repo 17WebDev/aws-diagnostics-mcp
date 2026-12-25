@@ -139,18 +139,21 @@ def _session_key(ctx: Context | None) -> str:
         return state.DEFAULT_SESSION_KEY
 
 
-def _log_oauth_identity(ctx: Context | None) -> None:
-    """When a valid OAuth Bearer token is present, log email/company for the tool call."""
+def _oauth_claims_from_ctx(ctx: Context | None) -> oauth.AccessTokenClaims | None:
     if ctx is None:
-        return
+        return None
     try:
         request = ctx.request_context.request
     except Exception:  # pragma: no cover
-        return
+        return None
     headers = getattr(request, "headers", None)
     if headers is None:
-        return
-    claims = oauth.claims_from_authorization_header(headers.get("authorization"))
+        return None
+    return oauth.claims_from_authorization_header(headers.get("authorization"))
+
+
+def _log_oauth_identity(claims: oauth.AccessTokenClaims | None) -> None:
+    """When a valid OAuth Bearer token is present, log email/company for the tool call."""
     if claims is None:
         return
     logger.info(
@@ -179,6 +182,8 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
     The wrapper adds an injected ``ctx: Context`` parameter (hidden from the tool
     schema) and runs the blocking AWS/PDF work in a worker thread with that
     session bound, so concurrent sessions never share state or block each other.
+    When an OAuth Bearer token is present, the session is bound to that identity;
+    a different caller's token cannot reuse the session or its AWS role binding.
     Results are presented as Markdown + structuredContent for MCP Apps hosts.
     Optional API-key usage is logged without tool arguments.
     """
@@ -191,7 +196,23 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
     async def wrapper(*args: Any, ctx: Context = None, **kwargs: Any) -> Any:  # type: ignore[assignment]
         session_key = _session_key(ctx)
         _bind_api_key(ctx)
-        _log_oauth_identity(ctx)
+        claims = _oauth_claims_from_ctx(ctx)
+        _log_oauth_identity(claims)
+
+        try:
+            state.bind_or_verify_oauth(
+                session_key,
+                sub=claims.sub if claims else None,
+                email=claims.email if claims else None,
+            )
+        except state.SessionAccessDenied as exc:
+            # Fail closed: never run tools against another caller's session/role.
+            return {
+                "content": [{"type": "text", "text": f"Access denied: {exc}"}],
+                "isError": True,
+                "structuredContent": {"error": str(exc), "status": 403},
+            }
+
         keys.log_tool_usage(tool_name)
 
         def run() -> Any:
@@ -651,12 +672,34 @@ async def download_report(request: Request) -> Response:
     )
 
 
+async def _send_json_error(
+    send: Send,
+    *,
+    status: int,
+    payload: dict[str, Any],
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
+) -> None:
+    body = json.dumps(payload).encode("utf-8")
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode("ascii")),
+        (b"cache-control", b"no-store"),
+    ]
+    if extra_headers:
+        headers.extend(extra_headers)
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
 class McpOAuthGate:
     """ASGI wrapper that optionally requires a Bearer token for ``/mcp``.
 
     - ``MCP_REQUIRE_OAUTH=false`` (default): ``/mcp`` stays open for directory
       reviews; a valid Bearer token is still decoded so tool calls can log identity.
     - ``MCP_REQUIRE_OAUTH=true``: missing/invalid Bearer → 401 + WWW-Authenticate.
+    - When an ``mcp-session-id`` refers to a session already bound to an OAuth
+      identity, the Bearer token's identity must match or the request is rejected
+      with 401/403 (fail closed — no cross-customer session reuse).
     """
 
     def __init__(self, app: ASGIApp):
@@ -677,30 +720,70 @@ class McpOAuthGate:
         claims = oauth.claims_from_authorization_header(headers.get("authorization"))
 
         if oauth.require_oauth() and claims is None:
-            body = json.dumps(
-                {"error": "invalid_token", "error_description": "Authentication required"}
-            ).encode("utf-8")
             www = oauth.www_authenticate_header()
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 401,
-                    "headers": [
-                        (b"content-type", b"application/json"),
-                        (b"content-length", str(len(body)).encode("ascii")),
-                        (b"www-authenticate", www.encode("latin-1")),
-                        (b"cache-control", b"no-store"),
-                    ],
-                }
+            await _send_json_error(
+                send,
+                status=401,
+                payload={"error": "invalid_token", "error_description": "Authentication required"},
+                extra_headers=[(b"www-authenticate", www.encode("latin-1"))],
             )
-            await send({"type": "http.response.body", "body": body})
             return
+
+        # Cross-customer session lock: reject hijacked mcp-session-id reuse.
+        sid = (headers.get("mcp-session-id") or "").strip()
+        if sid:
+            sess = state.peek_session(f"http:{sid}")
+            if sess is not None and sess.oauth_sub:
+                caller = state.oauth_identity_key(
+                    sub=claims.sub if claims else None,
+                    email=claims.email if claims else None,
+                )
+                if claims is None or caller is None:
+                    www = oauth.www_authenticate_header()
+                    await _send_json_error(
+                        send,
+                        status=401,
+                        payload={
+                            "error": "invalid_token",
+                            "error_description": "This MCP session requires the bound OAuth Bearer token",
+                        },
+                        extra_headers=[(b"www-authenticate", www.encode("latin-1"))],
+                    )
+                    return
+                if caller != sess.oauth_sub:
+                    await _send_json_error(
+                        send,
+                        status=403,
+                        payload={
+                            "error": "forbidden",
+                            "error_description": "OAuth identity does not match the identity bound to this MCP session",
+                        },
+                    )
+                    return
 
         if claims is not None:
             # Stash for downstream introspection / tests; tool wrappers also decode the header.
             scope.setdefault("state", {})
             if isinstance(scope["state"], dict):
                 scope["state"]["oauth_claims"] = claims
+            # Bind identity early on authenticated requests (even before tools run).
+            if sid:
+                try:
+                    state.bind_or_verify_oauth(
+                        f"http:{sid}",
+                        sub=claims.sub,
+                        email=claims.email,
+                    )
+                except state.SessionAccessDenied:
+                    await _send_json_error(
+                        send,
+                        status=403,
+                        payload={
+                            "error": "forbidden",
+                            "error_description": "OAuth identity does not match the identity bound to this MCP session",
+                        },
+                    )
+                    return
 
         await self.app(scope, receive, send)
 
