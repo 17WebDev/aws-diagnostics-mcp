@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aws-diagnostics-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "OneSeven Tech AWS Diagnostics MCP server: read-only AWS health check for cost, security, and config gaps."
 readme = "README.md"
 requires-python = ">=3.10"

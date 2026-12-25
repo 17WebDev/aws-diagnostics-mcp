@@ -181,7 +181,7 @@ def send_lead(company: str, email: str, webhook_url: str | None = None) -> dict[
     payload = lead_payload(company, email)
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode(), method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "aws-diagnostics-mcp/0.1.0"},
+        headers={"Content-Type": "application/json", "User-Agent": "aws-diagnostics-mcp/0.1.1"},
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
