@@ -2,6 +2,8 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   OneSeven Tech AWS Diagnostics MCP - read-only IAM role for diagnostics scans.
   Grants only the describe/list/get actions used by the five diagnostic tools.
+  ExternalId is required (MinLength 16) on the trust policy to prevent confused-deputy
+  AssumeRole without a shared secret.
 
 Parameters:
   TrustedPrincipalArn:
@@ -13,16 +15,15 @@ Parameters:
   ExternalId:
     Type: String
     NoEcho: true
+    MinLength: 16
     Description: >-
-      Optional ExternalId required when assuming the role. Leave blank to skip.
-    Default: ""
+      Required ExternalId (minimum 16 characters) that must be passed on every
+      sts:AssumeRole call. Generate a long random secret and keep it private;
+      pass the same value as external_id to connect_and_inventory.
   RoleName:
     Type: String
     Default: OneSevenAWSDiagnosticsReadOnly
     Description: Name of the read-only IAM role to create.
-
-Conditions:
-  HasExternalId: !Not [!Equals [!Ref ExternalId, ""]]
 
 Resources:
   DiagnosticsReadOnlyRole:
@@ -38,11 +39,9 @@ Resources:
             Principal:
               AWS: !Ref TrustedPrincipalArn
             Action: sts:AssumeRole
-            Condition: !If
-              - HasExternalId
-              - StringEquals:
-                  sts:ExternalId: !Ref ExternalId
-              - !Ref AWS::NoValue
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
       Policies:
         - PolicyName: OneSevenAWSDiagnosticsReadOnly
           PolicyDocument:
@@ -103,7 +102,7 @@ Resources:
 
 Outputs:
   RoleArn:
-    Description: Pass this ARN to connect_and_inventory as role_arn.
+    Description: Pass this ARN to connect_and_inventory as role_arn (with external_id).
     Value: !GetAtt DiagnosticsReadOnlyRole.Arn
   RoleName:
     Value: !Ref DiagnosticsReadOnlyRole

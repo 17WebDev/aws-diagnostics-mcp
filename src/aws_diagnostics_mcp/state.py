@@ -6,6 +6,10 @@ each other's AWS connection, inventory, or findings. Sessions idle for longer
 than ``MCP_SESSION_TTL_SECONDS`` (default 1800, matching the MCP SDK's own
 30-minute idle timeout) are dropped, along with their temporary credentials.
 
+In remote / OAuth mode each session is bound to the authenticated OAuth identity
+(``sub`` / email) that created it, and to the AWS ``role_arn`` + ``external_id``
+used for ``AssumeRole``. Another Bearer token / caller cannot reuse that session.
+
 ``RESULTS`` and ``INVENTORY`` are kept as module-level names for backward
 compatibility, but they are proxies that resolve to the *current* session's
 dictionaries, so existing tool code keeps working unchanged.
@@ -29,6 +33,10 @@ from typing import Any
 from .models import Finding, ToolResult
 
 DEFAULT_SESSION_KEY = "local-stdio"
+
+
+class SessionAccessDenied(PermissionError):
+    """Caller OAuth identity does not match the session's bound identity."""
 
 
 def is_remote_mode() -> bool:
@@ -58,6 +66,12 @@ class SessionState:
     connection: Any = None
     demo_mode: bool = False
     last_access: float = field(default_factory=time.monotonic)
+    # Bound on first authenticated request; subsequent callers must match.
+    oauth_sub: str | None = None
+    oauth_email: str | None = None
+    # Bound when connect_and_inventory assumes a cross-account role.
+    role_arn: str | None = None
+    external_id: str | None = None
 
 
 @dataclass
@@ -107,6 +121,14 @@ def get_session(key: str | None = None) -> SessionState:
         return sess
 
 
+def peek_session(key: str) -> SessionState | None:
+    """Return an existing session without creating one or refreshing TTL."""
+    now = time.monotonic()
+    with _lock:
+        _cleanup_locked(now)
+        return _sessions.get(key)
+
+
 def drop_session(key: str) -> None:
     with _lock:
         _sessions.pop(key, None)
@@ -116,6 +138,82 @@ def session_count() -> int:
     with _lock:
         _cleanup_locked(time.monotonic())
         return len(_sessions)
+
+
+def reset_sessions_for_tests() -> None:
+    """Clear all in-memory sessions and downloads (tests only)."""
+    with _lock:
+        _sessions.clear()
+        _downloads.clear()
+    set_current_session(DEFAULT_SESSION_KEY)
+
+
+def oauth_identity_key(*, sub: str | None = None, email: str | None = None) -> str | None:
+    """Stable identity key for session binding (prefer OAuth ``sub``, else email)."""
+    for raw in (sub, email):
+        if raw is None:
+            continue
+        value = str(raw).strip().lower()
+        if value:
+            return value
+    return None
+
+
+def bind_or_verify_oauth(
+    key: str,
+    *,
+    sub: str | None = None,
+    email: str | None = None,
+) -> SessionState:
+    """Bind the session to an OAuth identity, or reject a mismatched caller.
+
+    - Unbound session + identity present → bind ``oauth_sub`` / ``oauth_email``.
+    - Bound session + matching identity → allow (refresh last_access via get_session).
+    - Bound session + missing / different identity → ``SessionAccessDenied``.
+    - Unbound session + no identity → allow (local stdio / open directory review).
+    """
+    identity = oauth_identity_key(sub=sub, email=email)
+    sess = get_session(key)
+    with _lock:
+        if sess.oauth_sub:
+            if identity is None:
+                raise SessionAccessDenied(
+                    "This MCP session is bound to an authenticated OAuth identity; "
+                    "a matching Bearer token is required."
+                )
+            if identity != sess.oauth_sub:
+                raise SessionAccessDenied(
+                    "OAuth identity does not match the identity bound to this MCP session."
+                )
+            return sess
+        if identity is not None:
+            sess.oauth_sub = identity
+            sess.oauth_email = (email or sub or "").strip().lower() or identity
+        return sess
+
+
+def bind_aws_role(*, role_arn: str, external_id: str, key: str | None = None) -> SessionState:
+    """Bind the assumed role ARN + external_id to the session (and its OAuth identity)."""
+    sess = get_session(key)
+    with _lock:
+        # If already bound to a different role/external_id under the same session, refuse reuse.
+        if sess.role_arn and sess.role_arn != role_arn:
+            raise SessionAccessDenied("This MCP session is already bound to a different AWS role_arn.")
+        if sess.external_id and sess.external_id != external_id:
+            raise SessionAccessDenied("This MCP session is already bound to a different external_id.")
+        sess.role_arn = role_arn
+        sess.external_id = external_id
+        return sess
+
+
+def session_owns_aws_binding(key: str, *, role_arn: str | None, external_id: str | None) -> bool:
+    """True when the session's bound role/external_id match the provided values."""
+    sess = peek_session(key)
+    if sess is None:
+        return False
+    if not sess.role_arn or not sess.external_id:
+        return False
+    return sess.role_arn == role_arn and sess.external_id == external_id
 
 
 class _SessionDictProxy(MutableMapping):

@@ -49,19 +49,29 @@ def connect_and_inventory(
         return {
             "connected": False,
             "error": "Remote mode requires role_arn. Create the read-only role with the OneSeven Tech "
-            "CloudFormation template, then call connect_and_inventory with its role_arn "
-            "(and external_id if configured). The hosted server never scans its own AWS account.",
+            "CloudFormation template, then call connect_and_inventory with its role_arn and a "
+            "required external_id (16+ characters). The hosted server never scans its own AWS account.",
         }
     if remote and profile:
         return {
             "connected": False,
             "error": "The profile option is not available in remote mode; pass role_arn instead.",
         }
+    if remote:
+        # Fail closed before STS: remote AssumeRole always requires a strong ExternalId.
+        from ..aws_client import require_remote_external_id
+
+        try:
+            external_id = require_remote_external_id(external_id)
+        except RemoteAuthError as exc:
+            return {"connected": False, "error": str(exc)}
 
     result = ToolResult(tool="connect_and_inventory")
     try:
         conn = connect(profile=profile, role_arn=role_arn, external_id=external_id, require_role=remote)
     except RemoteAuthError as exc:
+        return {"connected": False, "error": str(exc)}
+    except state.SessionAccessDenied as exc:
         return {"connected": False, "error": str(exc)}
     except Exception as exc:
         if remote:
@@ -71,7 +81,7 @@ def connect_and_inventory(
                 "connected": False,
                 "error": f"Could not assume the read-only role ({code or type(exc).__name__}). "
                 "Check that the role ARN is correct, that the role trusts the OneSeven Tech scanner, "
-                "and that the external_id matches.",
+                "and that the external_id matches the trust policy sts:ExternalId condition.",
             }
         return {
             "connected": False,
