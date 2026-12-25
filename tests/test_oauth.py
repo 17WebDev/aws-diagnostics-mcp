@@ -479,7 +479,7 @@ def test_forward_oauth_lead_payload_company_domain(
     assert result["email_domain_type"] == "Company Domain"
     assert result["tags"] == ["AWS Diagnostics MCP", "Company Domain"]
     assert captured["url"] == oauth.DEFAULT_LEAD_WEBHOOK_URL
-    assert captured["body"]["source"] == "AWS Diagnostics MCP (OAuth)"
+    assert captured["body"]["source"] == "AWS Diagnostics MCP"
     assert captured["body"]["email"] == "ops@oneseventech.com"
     assert captured["body"]["company"] == "OneSeven Tech"
     assert captured["body"]["email_domain_type"] == "Company Domain"
