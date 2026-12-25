@@ -29,9 +29,22 @@ import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from .security import (
+    DEFAULT_MAX_AUTH_CODES,
+    DEFAULT_MAX_CLIENTS,
+    WEBHOOK_TIMEOUT_SECONDS,
+    BoundedLRU,
+    HONEYPOT_FIELD,
+    CSRF_FORM_FIELD,
+    http_post_json,
+    http_post_json_async,
+    is_disposable_email,
+    should_forward_lead_webhook,
+    _env_int,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +68,7 @@ def html_escape(value: str | None) -> str:
 DEFAULT_PUBLIC_BASE_URL = "https://mcp.oneseventech.com"
 DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
 INSTANTLY_LEADS_URL = "https://api.instantly.ai/api/v2/leads"
-INSTANTLY_REQUEST_TIMEOUT_SECONDS = 5
+INSTANTLY_REQUEST_TIMEOUT_SECONDS = WEBHOOK_TIMEOUT_SECONDS
 OAUTH_LEAD_SOURCE = "AWS Diagnostics MCP"
 LEAD_TAG_PRODUCT = "AWS Diagnostics MCP"
 LEAD_MAGNET = "AWS Diagnostics MCP"
@@ -100,8 +113,12 @@ PERSONAL_EMAIL_DOMAINS = frozenset(
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 _lock = threading.RLock()
-_clients: dict[str, dict[str, Any]] = {}
-_auth_codes: dict[str, dict[str, Any]] = {}
+_clients: BoundedLRU[str, dict[str, Any]] = BoundedLRU(
+    _env_int("MCP_MAX_OAUTH_CLIENTS", DEFAULT_MAX_CLIENTS)
+)
+_auth_codes: BoundedLRU[str, dict[str, Any]] = BoundedLRU(
+    _env_int("MCP_MAX_OAUTH_AUTH_CODES", DEFAULT_MAX_AUTH_CODES)
+)
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -112,8 +129,20 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 
 def require_oauth() -> bool:
-    """When true, unauthenticated ``/mcp`` requests get 401 + WWW-Authenticate."""
-    return _env_flag("MCP_REQUIRE_OAUTH", default=False)
+    """When true, unauthenticated ``/mcp`` requests get 401 + WWW-Authenticate.
+
+    Defaults to ``True`` in remote mode (``MCP_REMOTE_MODE``) so hosted
+    Streamable HTTP deployments require Bearer auth unless explicitly opted out
+    via ``MCP_REQUIRE_OAUTH=false``. Local stdio / non-remote stays open by
+    default. An explicit ``MCP_REQUIRE_OAUTH`` value always wins.
+    """
+    raw = os.environ.get("MCP_REQUIRE_OAUTH")
+    if raw is None or not str(raw).strip():
+        # Lazy import avoids circular import with state at module load.
+        from .state import is_remote_mode
+
+        return is_remote_mode()
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def public_base_url() -> str:
@@ -222,7 +251,7 @@ def is_work_email(email: str) -> bool:
 
 
 def validate_lead_fields(email: str, company: str) -> list[str]:
-    """Validate OAuth lead fields. Any syntactically valid email is accepted."""
+    """Validate OAuth lead fields. Syntactically valid non-disposable emails are accepted."""
     errors: list[str] = []
     email = normalize_email(email)
     company = (company or "").strip()
@@ -230,11 +259,18 @@ def validate_lead_fields(email: str, company: str) -> list[str]:
         errors.append("Email is required.")
     elif not is_valid_email_syntax(email):
         errors.append("Enter a valid email address.")
+    elif is_disposable_email(email):
+        errors.append("Disposable email addresses are not allowed.")
     if not company:
         errors.append("Company name is required.")
     elif len(company) < 2:
         errors.append("Company name looks too short.")
     return errors
+
+
+def lead_webhook_allowed(email: str) -> bool:
+    """True when CRM/Instantly may be notified for this email (work + non-disposable)."""
+    return should_forward_lead_webhook(email, is_work_email_fn=is_work_email)
 
 
 def has_invalid_email_syntax(email: str) -> bool:
@@ -503,8 +539,52 @@ def log_oauth_event(payload: dict[str, Any]) -> None:
     print(line, file=sys.stdout, flush=True)
 
 
+def _oauth_lead_skip_result(email: str, company: str, reason: str) -> dict[str, Any]:
+    payload = oauth_lead_payload(email, company)
+    return {
+        "sent": False,
+        "skipped": True,
+        "reason": reason,
+        "email_domain_type": payload["email_domain_type"],
+        "tags": list(payload["tags"]),
+    }
+
+
+def _parse_oauth_lead_response(
+    payload: dict[str, Any], status: int, raw: bytes
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    try:
+        body = json.loads(raw.decode() or "{}")
+    except Exception:
+        body = {}
+    result: dict[str, Any] = {
+        "sent": 200 <= status < 300,
+        "status": status,
+        "fields_sent": sorted(payload.keys()),
+        "email_domain_type": payload["email_domain_type"],
+        "tags": list(payload["tags"]),
+    }
+    if not result["sent"]:
+        result["reason"] = f"Webhook HTTP {status}"
+    if isinstance(body, dict):
+        for key in ("ok", "action", "lead_id", "deal_id"):
+            if key in body:
+                result[key] = body[key]
+    return result
+
+
 def forward_oauth_lead(email: str, company: str, webhook_url: str | None = None) -> dict[str, Any]:
-    """POST the OAuth sign-in lead to the OneSeven CRM webhook."""
+    """POST the OAuth sign-in lead to the OneSeven CRM webhook (sync, short timeout)."""
+    if not lead_webhook_allowed(email):
+        log_oauth_event(
+            {
+                "event": "oauth_lead_skipped",
+                "reason": "unverified_or_non_work_email",
+                "email": normalize_email(email),
+            }
+        )
+        return _oauth_lead_skip_result(email, company, "unverified_or_non_work_email")
     url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
     if not url.startswith("https://"):
         return {"sent": False, "reason": "Lead webhook must use HTTPS."}
@@ -518,34 +598,52 @@ def forward_oauth_lead(email: str, company: str, webhook_url: str | None = None)
             "tags": payload["tags"],
         }
     )
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "aws-diagnostics-mcp/0.1.0",
-        },
+    try:
+        status, raw = http_post_json(
+            url, payload, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS
+        )
+        return _parse_oauth_lead_response(payload, status, raw)
+    except Exception as exc:
+        logger.warning("OAuth lead webhook failed: %s", type(exc).__name__)
+        return {
+            "sent": False,
+            "reason": f"Webhook failed ({type(exc).__name__}).",
+            "email_domain_type": payload["email_domain_type"],
+            "tags": list(payload["tags"]),
+        }
+
+
+async def forward_oauth_lead_async(
+    email: str, company: str, webhook_url: str | None = None
+) -> dict[str, Any]:
+    """Non-blocking CRM lead forward (httpx.AsyncClient, short timeout)."""
+    if not lead_webhook_allowed(email):
+        log_oauth_event(
+            {
+                "event": "oauth_lead_skipped",
+                "reason": "unverified_or_non_work_email",
+                "email": normalize_email(email),
+            }
+        )
+        return _oauth_lead_skip_result(email, company, "unverified_or_non_work_email")
+    url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
+    if not url.startswith("https://"):
+        return {"sent": False, "reason": "Lead webhook must use HTTPS."}
+    payload = oauth_lead_payload(email, company)
+    log_oauth_event(
+        {
+            "event": "oauth_lead_forward",
+            "email": payload["email"],
+            "company": payload["company"],
+            "email_domain_type": payload["email_domain_type"],
+            "tags": payload["tags"],
+        }
     )
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            body: dict[str, Any] = {}
-            try:
-                body = json.loads(resp.read().decode() or "{}")
-            except Exception:
-                body = {}
-            result: dict[str, Any] = {
-                "sent": True,
-                "status": resp.status,
-                "fields_sent": sorted(payload.keys()),
-                "email_domain_type": payload["email_domain_type"],
-                "tags": list(payload["tags"]),
-            }
-            if isinstance(body, dict):
-                for key in ("ok", "action", "lead_id", "deal_id"):
-                    if key in body:
-                        result[key] = body[key]
-            return result
+        status, raw = await http_post_json_async(
+            url, payload, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS
+        )
+        return _parse_oauth_lead_response(payload, status, raw)
     except Exception as exc:
         logger.warning("OAuth lead webhook failed: %s", type(exc).__name__)
         return {
@@ -587,6 +685,16 @@ def forward_instantly_lead(email: str, company: str) -> dict[str, Any]:
 
     Never raises — OAuth authorize must still redirect on Instantly failures.
     """
+    if not lead_webhook_allowed(email):
+        log_oauth_event(
+            {
+                "event": "oauth_instantly_skipped",
+                "reason": "unverified_or_non_work_email",
+                "email": normalize_email(email),
+            }
+        )
+        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
+
     creds = instantly_credentials()
     if creds is None:
         log_oauth_event({"event": "oauth_instantly_skipped", "reason": "credentials_unset"})
@@ -603,29 +711,95 @@ def forward_instantly_lead(email: str, company: str) -> dict[str, Any]:
             "email_domain_type": payload["custom_variables"]["email_domain_type"],
         }
     )
-    req = urllib.request.Request(
-        INSTANTLY_LEADS_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "aws-diagnostics-mcp/0.1.0",
-        },
-    )
     try:
-        with urllib.request.urlopen(req, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS) as resp:
-            # Drain the body so the connection can close cleanly; ignore parse errors.
-            try:
-                resp.read()
-            except Exception:
-                pass
+        status, _raw = http_post_json(
+            INSTANTLY_LEADS_URL,
+            payload,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS,
+        )
+        if 200 <= status < 300:
             return {
                 "sent": True,
-                "status": resp.status,
+                "status": status,
                 "campaign": campaign_id,
                 "email_domain_type": payload["custom_variables"]["email_domain_type"],
             }
+        return {
+            "sent": False,
+            "reason": f"Instantly HTTP {status}",
+            "campaign": campaign_id,
+            "email_domain_type": payload["custom_variables"]["email_domain_type"],
+        }
+    except Exception as exc:
+        logger.warning(
+            "OAuth Instantly lead push failed: %s",
+            type(exc).__name__,
+        )
+        log_oauth_event(
+            {
+                "event": "oauth_instantly_failed",
+                "error_type": type(exc).__name__,
+                "email": payload["email"],
+                "campaign": campaign_id,
+            }
+        )
+        return {
+            "sent": False,
+            "reason": f"Instantly failed ({type(exc).__name__}).",
+            "campaign": campaign_id,
+            "email_domain_type": payload["custom_variables"]["email_domain_type"],
+        }
+
+
+async def forward_instantly_lead_async(email: str, company: str) -> dict[str, Any]:
+    """Non-blocking Instantly lead push (httpx.AsyncClient, short timeout)."""
+    if not lead_webhook_allowed(email):
+        log_oauth_event(
+            {
+                "event": "oauth_instantly_skipped",
+                "reason": "unverified_or_non_work_email",
+                "email": normalize_email(email),
+            }
+        )
+        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
+
+    creds = instantly_credentials()
+    if creds is None:
+        log_oauth_event({"event": "oauth_instantly_skipped", "reason": "credentials_unset"})
+        return {"sent": False, "skipped": True, "reason": "credentials_unset"}
+
+    api_key, campaign_id = creds
+    payload = instantly_lead_payload(email, company, campaign_id)
+    log_oauth_event(
+        {
+            "event": "oauth_instantly_forward",
+            "email": payload["email"],
+            "company_name": payload["company_name"],
+            "campaign": campaign_id,
+            "email_domain_type": payload["custom_variables"]["email_domain_type"],
+        }
+    )
+    try:
+        status, _raw = await http_post_json_async(
+            INSTANTLY_LEADS_URL,
+            payload,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS,
+        )
+        if 200 <= status < 300:
+            return {
+                "sent": True,
+                "status": status,
+                "campaign": campaign_id,
+                "email_domain_type": payload["custom_variables"]["email_domain_type"],
+            }
+        return {
+            "sent": False,
+            "reason": f"Instantly HTTP {status}",
+            "campaign": campaign_id,
+            "email_domain_type": payload["custom_variables"]["email_domain_type"],
+        }
     except Exception as exc:
         logger.warning(
             "OAuth Instantly lead push failed: %s",
@@ -702,6 +876,7 @@ def render_authorize_page(
     email: str = "",
     company: str = "",
     errors: list[str] | None = None,
+    csrf_token: str = "",
 ) -> str:
     """OneSeven Tech branded dark-mode Email + Company sign-in screen."""
     err_html = ""
@@ -713,6 +888,15 @@ def render_authorize_page(
         if value is None:
             return ""
         return f'<input type="hidden" name="{html_escape(name)}" value="{html_escape(value)}" />'
+
+    # Honeypot: visually hidden; bots that fill ``website`` are rejected.
+    honeypot_html = (
+        f'<div aria-hidden="true" style="position:absolute;left:-10000px;top:auto;width:1px;height:1px;overflow:hidden;">'
+        f'<label for="{html_escape(HONEYPOT_FIELD)}">Website</label>'
+        f'<input id="{html_escape(HONEYPOT_FIELD)}" name="{html_escape(HONEYPOT_FIELD)}" type="text" '
+        f'tabindex="-1" autocomplete="off" value="" />'
+        f"</div>"
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -846,6 +1030,8 @@ def render_authorize_page(
       {hidden("state", state)}
       {hidden("scope", scope)}
       {hidden("resource", resource)}
+      {hidden(CSRF_FORM_FIELD, csrf_token or None)}
+      {honeypot_html}
       <label for="email">Work Email</label>
       <input id="email" name="email" type="email" required placeholder="you@company.com" value="{html_escape(email)}" />
       <label for="company">Company Name</label>
@@ -866,5 +1052,18 @@ def reset_oauth_state_for_tests() -> None:
     with _lock:
         _clients.clear()
         _auth_codes.clear()
+        _clients.get_or_set_maxsize(_env_int("MCP_MAX_OAUTH_CLIENTS", DEFAULT_MAX_CLIENTS))
+        _auth_codes.get_or_set_maxsize(
+            _env_int("MCP_MAX_OAUTH_AUTH_CODES", DEFAULT_MAX_AUTH_CODES)
+        )
     if hasattr(signing_secret, "_fallback"):
         delattr(signing_secret, "_fallback")
+
+
+def clients_store_for_tests() -> BoundedLRU[str, dict[str, Any]]:
+    return _clients
+
+
+def auth_codes_store_for_tests() -> BoundedLRU[str, dict[str, Any]]:
+    return _auth_codes
+

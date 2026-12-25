@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import urllib.request
 
 import pytest
 from mcp.server.fastmcp import FastMCP
@@ -12,6 +11,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from aws_diagnostics_mcp import keys
+from aws_diagnostics_mcp.security import reset_rate_limiters_for_tests
 from aws_diagnostics_mcp.server import api_keys_create, api_keys_options, transport_security_settings
 
 
@@ -30,10 +30,13 @@ INITIALIZE_PAYLOAD = {
 @pytest.fixture(autouse=True)
 def _reset_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     keys.reset_for_tests()
+    reset_rate_limiters_for_tests()
     monkeypatch.delenv("MCP_KEY_SECRET", raising=False)
     monkeypatch.delenv("MCP_KEY_CORS_ORIGINS", raising=False)
     monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
     monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
 
 
 @pytest.fixture
@@ -58,8 +61,12 @@ def _post_keys(client: TestClient, payload: dict, **kwargs):
     return client.post("/api/keys", content=json.dumps(payload), headers=headers, **kwargs)
 
 
+async def _async_sent(**kwargs):  # noqa: ARG001
+    return {"sent": True, "status": 200}
+
+
 def test_work_email_rejected_for_personal_domains(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(keys, "forward_lead", lambda **kwargs: {"sent": True})
+    monkeypatch.setattr(keys, "forward_lead_async", _async_sent)
     for domain in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "icloud.com"):
         resp = _post_keys(client, {"email": f"user@{domain}", "company": "Acme", "page": "/mcp/aws-diagnostics", "hp": ""})
         assert resp.status_code == 400, domain
@@ -107,11 +114,11 @@ def test_content_length_header_413(client: TestClient) -> None:
 def test_qa_honeypot_skips_crm_and_marks_qa(client: TestClient, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     called = {"n": 0}
 
-    def boom(**kwargs):
+    async def boom(**kwargs):  # noqa: ARG001
         called["n"] += 1
         return {"sent": True}
 
-    monkeypatch.setattr(keys, "forward_lead", boom)
+    monkeypatch.setattr(keys, "forward_lead_async", boom)
     resp = _post_keys(
         client,
         {"email": "qa@oneseventech.com", "company": "OneSeven QA", "page": "/mcp/aws-diagnostics", "hp": "qa"},
@@ -135,11 +142,11 @@ def test_successful_key_issuance_forwards_lead_and_returns_mcp_url(
     monkeypatch.setenv("MCP_KEY_SECRET", "test-secret-value")
     forwarded: list[dict] = []
 
-    def fake_forward(**kwargs):
+    async def fake_forward(**kwargs):
         forwarded.append(kwargs)
         return {"sent": True, "status": 200}
 
-    monkeypatch.setattr(keys, "forward_lead", fake_forward)
+    monkeypatch.setattr(keys, "forward_lead_async", fake_forward)
     resp = _post_keys(
         client,
         {
@@ -164,13 +171,14 @@ def test_successful_key_issuance_forwards_lead_and_returns_mcp_url(
         e.get("event") == "mcp_key_issued"
         and e.get("email") == "platform@acme.io"
         and e.get("company") == "Acme Corp"
-        and e.get("lead_forwarded") is True
         for e in logged
     )
+    assert keys.get_key(body["key"]) is not None
+    assert keys.get_key(body["key"]).lead_forwarded is True
 
 
 def test_cors_allows_oneseventech_and_framer(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(keys, "forward_lead", lambda **kwargs: {"sent": True})
+    monkeypatch.setattr(keys, "forward_lead_async", _async_sent)
     for origin in (
         "https://www.oneseventech.com",
         "https://oneseventech.com",
@@ -205,7 +213,7 @@ def test_cors_rejects_unknown_origin_preflight(client: TestClient) -> None:
 
 def test_cors_origins_configurable(monkeypatch: pytest.MonkeyPatch, client: TestClient) -> None:
     monkeypatch.setenv("MCP_KEY_CORS_ORIGINS", "https://preview.example.com,*.framer.app")
-    monkeypatch.setattr(keys, "forward_lead", lambda **kwargs: {"sent": True})
+    monkeypatch.setattr(keys, "forward_lead_async", _async_sent)
     origin = "https://preview.example.com"
     resp = client.post(
         "/api/keys",
@@ -218,6 +226,7 @@ def test_cors_origins_configurable(monkeypatch: pytest.MonkeyPatch, client: Test
 
 def _mcp_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     mcp = FastMCP(
         "api-keys-mcp-regression",
         transport_security=transport_security_settings(),
@@ -228,7 +237,7 @@ def _mcp_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 
 def test_bare_mcp_still_returns_200(monkeypatch: pytest.MonkeyPatch) -> None:
-    """CRITICAL: directory reviews use bare /mcp with no key."""
+    """Directory reviews use bare /mcp with MCP_REQUIRE_OAUTH=false."""
     with _mcp_client(monkeypatch) as client:
         resp = client.post(
             "/mcp",
@@ -244,7 +253,7 @@ def test_bare_mcp_still_returns_200(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_keyed_mcp_query_param_still_returns_200(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(keys, "forward_lead", lambda **kwargs: {"sent": True})
-    issued = keys.issue_key(email="eng@acme.io", company="Acme", page="/mcp/aws-diagnostics", hp="")
+    issued = keys.issue_key(email="eng@acme.io", company="Acme", page="/mcp/aws-diagnostics", hp="", forward=False)
     key = issued["key"]
     with _mcp_client(monkeypatch) as client:
         resp = client.post(
@@ -259,8 +268,7 @@ def test_keyed_mcp_query_param_still_returns_200(monkeypatch: pytest.MonkeyPatch
 
 
 def test_keyed_mcp_bearer_still_returns_200(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(keys, "forward_lead", lambda **kwargs: {"sent": True})
-    issued = keys.issue_key(email="eng@acme.io", company="Acme", hp="")
+    issued = keys.issue_key(email="eng@acme.io", company="Acme", hp="", forward=False)
     key = issued["key"]
     with _mcp_client(monkeypatch) as client:
         resp = client.post(
@@ -280,7 +288,8 @@ def test_api_keys_mounted_on_real_server(monkeypatch: pytest.MonkeyPatch) -> Non
     from aws_diagnostics_mcp.server import mcp
 
     monkeypatch.setenv("MCP_REMOTE_MODE", "1")
-    monkeypatch.setattr(keys, "forward_lead", lambda **kwargs: {"sent": True})
+    monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
+    monkeypatch.setattr(keys, "forward_lead_async", _async_sent)
     # Reset so directory tests / other modules can still build an app later.
     mcp._session_manager = None
     mcp.settings.transport_security = transport_security_settings()
@@ -313,8 +322,7 @@ def test_extract_key_from_query_and_bearer() -> None:
 
 
 def test_tool_usage_log_never_includes_arguments(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(keys, "forward_lead", lambda **kwargs: {"sent": True})
-    issued = keys.issue_key(email="eng@acme.io", company="Acme", hp="")
+    issued = keys.issue_key(email="eng@acme.io", company="Acme", hp="", forward=False)
     keys.set_current_key(issued["key"])
     keys.log_tool_usage("connect_and_inventory")
     out = capsys.readouterr().out
@@ -331,29 +339,17 @@ def test_tool_usage_log_never_includes_arguments(capsys: pytest.CaptureFixture[s
 def test_forward_lead_posts_expected_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict = {}
 
-    class FakeResp:
-        status = 200
+    def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+        captured["url"] = url
+        captured["body"] = payload
+        captured["timeout"] = timeout
+        return 200, b'{"ok":true}'
 
-        def read(self):
-            return b'{"ok":true}'
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    def fake_urlopen(req, timeout=30):
-        captured["url"] = req.full_url
-        captured["body"] = json.loads(req.data.decode())
-        captured["method"] = req.get_method()
-        return FakeResp()
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("aws_diagnostics_mcp.keys.http_post_json", fake_post)
     result = keys.forward_lead(email="eng@acme.io", company="Acme", page="/mcp/aws-diagnostics")
     assert result["sent"] is True
-    assert captured["method"] == "POST"
     assert captured["url"] == keys.DEFAULT_LEAD_WEBHOOK_URL
+    assert captured["timeout"] <= 5.0
     assert captured["body"] == {
         "email": "eng@acme.io",
         "company": "Acme",

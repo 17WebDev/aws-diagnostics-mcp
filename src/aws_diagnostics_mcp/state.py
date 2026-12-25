@@ -31,6 +31,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .models import Finding, ToolResult
+from .security import (
+    DEFAULT_MAX_DOWNLOADS,
+    DEFAULT_MAX_SESSIONS,
+    BoundedLRU,
+    _env_int,
+)
 
 DEFAULT_SESSION_KEY = "local-stdio"
 
@@ -82,8 +88,12 @@ class Download:
     expires_at: float  # time.monotonic()
 
 
-_sessions: dict[str, SessionState] = {}
-_downloads: dict[str, Download] = {}
+_sessions: BoundedLRU[str, SessionState] = BoundedLRU(
+    _env_int("MCP_MAX_SESSIONS", DEFAULT_MAX_SESSIONS)
+)
+_downloads: BoundedLRU[str, Download] = BoundedLRU(
+    _env_int("MCP_MAX_DOWNLOADS", DEFAULT_MAX_DOWNLOADS)
+)
 _lock = threading.RLock()
 _current_key: ContextVar[str] = ContextVar("aws_diagnostics_session_key", default=DEFAULT_SESSION_KEY)
 
@@ -145,7 +155,17 @@ def reset_sessions_for_tests() -> None:
     with _lock:
         _sessions.clear()
         _downloads.clear()
+        _sessions.get_or_set_maxsize(_env_int("MCP_MAX_SESSIONS", DEFAULT_MAX_SESSIONS))
+        _downloads.get_or_set_maxsize(_env_int("MCP_MAX_DOWNLOADS", DEFAULT_MAX_DOWNLOADS))
     set_current_session(DEFAULT_SESSION_KEY)
+
+
+def sessions_store_for_tests() -> BoundedLRU[str, SessionState]:
+    return _sessions
+
+
+def downloads_store_for_tests() -> BoundedLRU[str, Download]:
+    return _downloads
 
 
 def oauth_identity_key(*, sub: str | None = None, email: str | None = None) -> str | None:

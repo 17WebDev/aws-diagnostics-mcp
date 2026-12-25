@@ -13,6 +13,7 @@ from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from aws_diagnostics_mcp import oauth
+from aws_diagnostics_mcp.security import CSRF_COOKIE_NAME, CSRF_FORM_FIELD, reset_rate_limiters_for_tests
 from aws_diagnostics_mcp.server import (
     McpOAuthGate,
     oauth_authorization_server,
@@ -28,12 +29,20 @@ def _oauth_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_PUBLIC_BASE_URL", "https://mcp.oneseventech.com")
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
     monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     oauth.reset_oauth_state_for_tests()
+    reset_rate_limiters_for_tests()
     yield
     oauth.reset_oauth_state_for_tests()
+    reset_rate_limiters_for_tests()
+
+
+def _csrf_bits() -> tuple[list[tuple[bytes, bytes]], str]:
+    token = secrets.token_urlsafe(32)
+    return [(b"cookie", f"{CSRF_COOKIE_NAME}={token}".encode("ascii"))], f"&{CSRF_FORM_FIELD}={token}"
 
 
 def _request(
@@ -166,7 +175,7 @@ def test_authorize_page_has_no_free_copy() -> None:
 def _authorize_post(monkeypatch: pytest.MonkeyPatch, email: str, company: str = "Acme") -> tuple[Any, list[dict]]:
     calls: list[dict] = []
 
-    def fake_forward(em: str, co: str, webhook_url: str | None = None) -> dict:
+    async def fake_forward(em: str, co: str, webhook_url: str | None = None) -> dict:
         calls.append(
             {
                 "email": em,
@@ -178,20 +187,21 @@ def _authorize_post(monkeypatch: pytest.MonkeyPatch, email: str, company: str = 
         )
         return {"sent": True, "status": 200}
 
-    monkeypatch.setattr(oauth, "forward_oauth_lead", fake_forward)
-    monkeypatch.setattr(
-        oauth,
-        "forward_instantly_lead",
-        lambda *a, **k: {"sent": False, "skipped": True, "reason": "credentials_unset"},
-    )
+    async def fake_instantly(*a, **k) -> dict:  # noqa: ARG001
+        return {"sent": False, "skipped": True, "reason": "credentials_unset"}
+
+    monkeypatch.setattr(oauth, "forward_oauth_lead_async", fake_forward)
+    monkeypatch.setattr(oauth, "forward_instantly_lead_async", fake_instantly)
     reg = _register_client()
     _, challenge = _pkce_pair()
+    csrf_headers, csrf_field = _csrf_bits()
     form = (
         f"client_id={reg['client_id']}"
         f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
         f"&response_type=code&code_challenge={challenge}"
         f"&code_challenge_method=S256&state=s1"
         f"&email={quote_plus(email)}&company={quote_plus(company)}"
+        f"{csrf_field}"
     ).encode()
     resp = asyncio.run(
         oauth_authorize(
@@ -200,6 +210,7 @@ def _authorize_post(monkeypatch: pytest.MonkeyPatch, email: str, company: str = 
                 method="POST",
                 body=form,
                 content_type="application/x-www-form-urlencoded",
+                headers=csrf_headers,
             )
         )
     )
@@ -289,21 +300,27 @@ def test_email_domain_type_classification() -> None:
 def test_authorize_forwards_lead_and_token_pkce(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict] = []
 
-    def fake_forward(email: str, company: str, webhook_url: str | None = None) -> dict:
+    async def fake_forward(email: str, company: str, webhook_url: str | None = None) -> dict:
         calls.append({"email": email, "company": company, "webhook_url": webhook_url})
         return {"sent": True, "status": 200}
 
-    monkeypatch.setattr(oauth, "forward_oauth_lead", fake_forward)
+    async def fake_instantly(*a, **k) -> dict:  # noqa: ARG001
+        return {"sent": False, "skipped": True, "reason": "credentials_unset"}
+
+    monkeypatch.setattr(oauth, "forward_oauth_lead_async", fake_forward)
+    monkeypatch.setattr(oauth, "forward_instantly_lead_async", fake_instantly)
 
     redirect_uri = "http://127.0.0.1:8765/callback"
     reg = _register_client(redirect_uri=redirect_uri)
     verifier, challenge = _pkce_pair()
+    csrf_headers, csrf_field = _csrf_bits()
     form = (
         f"client_id={reg['client_id']}"
         f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
         f"&response_type=code&code_challenge={challenge}"
         f"&code_challenge_method=S256&state=state-abc"
         f"&email=ops%40oneseventech.com&company=OneSeven%20Tech"
+        f"{csrf_field}"
     ).encode()
     resp = asyncio.run(
         oauth_authorize(
@@ -312,6 +329,7 @@ def test_authorize_forwards_lead_and_token_pkce(monkeypatch: pytest.MonkeyPatch)
                 method="POST",
                 body=form,
                 content_type="application/x-www-form-urlencoded",
+                headers=csrf_headers,
             )
         )
     )
@@ -353,16 +371,25 @@ def test_authorize_forwards_lead_and_token_pkce(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_token_rejects_bad_pkce(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(oauth, "forward_oauth_lead", lambda *a, **k: {"sent": True})
+    async def ok(*a, **k):  # noqa: ARG001
+        return {"sent": True}
+
+    async def skip(*a, **k):  # noqa: ARG001
+        return {"sent": False, "skipped": True, "reason": "credentials_unset"}
+
+    monkeypatch.setattr(oauth, "forward_oauth_lead_async", ok)
+    monkeypatch.setattr(oauth, "forward_instantly_lead_async", skip)
     redirect_uri = "http://127.0.0.1:8765/callback"
     reg = _register_client(redirect_uri=redirect_uri)
     verifier, challenge = _pkce_pair()
+    csrf_headers, csrf_field = _csrf_bits()
     form = (
         f"client_id={reg['client_id']}"
         f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
         f"&response_type=code&code_challenge={challenge}"
         f"&code_challenge_method=S256"
         f"&email=ops%40oneseventech.com&company=OneSeven%20Tech"
+        f"{csrf_field}"
     ).encode()
     auth = asyncio.run(
         oauth_authorize(
@@ -371,6 +398,7 @@ def test_token_rejects_bad_pkce(monkeypatch: pytest.MonkeyPatch) -> None:
                 method="POST",
                 body=form,
                 content_type="application/x-www-form-urlencoded",
+                headers=csrf_headers,
             )
         )
     )
@@ -454,31 +482,20 @@ def test_forward_oauth_lead_payload_company_domain(
 ) -> None:
     captured: dict = {}
 
-    class FakeResp:
-        status = 200
+    def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+        captured["url"] = url
+        captured["body"] = payload
+        captured["timeout"] = timeout
+        return 200, b'{"ok":true,"lead_id":"L1"}'
 
-        def read(self) -> bytes:
-            return b'{"ok":true,"lead_id":"L1"}'
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    def fake_urlopen(req, timeout=60):  # noqa: ARG001
-        captured["url"] = req.full_url
-        captured["body"] = json.loads(req.data.decode())
-        captured["method"] = req.get_method()
-        return FakeResp()
-
-    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", fake_post)
     result = oauth.forward_oauth_lead("ops@oneseventech.com", "OneSeven Tech")
     assert result["sent"] is True
     assert result["lead_id"] == "L1"
     assert result["email_domain_type"] == "Company Domain"
     assert result["tags"] == ["AWS Diagnostics MCP", "Company Domain"]
     assert captured["url"] == oauth.DEFAULT_LEAD_WEBHOOK_URL
+    assert captured["timeout"] <= 5.0
     assert captured["body"]["source"] == "AWS Diagnostics MCP"
     assert captured["body"]["email"] == "ops@oneseventech.com"
     assert captured["body"]["company"] == "OneSeven Tech"
@@ -493,39 +510,22 @@ def test_forward_oauth_lead_payload_company_domain(
     )
 
 
-def test_forward_oauth_lead_payload_personal_email(
+def test_forward_oauth_lead_skips_personal_email(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    captured: dict = {}
+    def boom(*a, **k):  # noqa: ARG001
+        raise AssertionError("CRM must not be called for personal email")
 
-    class FakeResp:
-        status = 200
-
-        def read(self) -> bytes:
-            return b'{"ok":true,"lead_id":"L2"}'
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    def fake_urlopen(req, timeout=60):  # noqa: ARG001
-        captured["body"] = json.loads(req.data.decode())
-        return FakeResp()
-
-    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", boom)
     result = oauth.forward_oauth_lead("person@gmail.com", "Acme")
-    assert result["sent"] is True
+    assert result["sent"] is False
+    assert result.get("skipped") is True
+    assert result["reason"] == "unverified_or_non_work_email"
     assert result["email_domain_type"] == "Personal Email"
-    assert "Personal Email" in result["tags"]
-    assert captured["body"]["email_domain_type"] == "Personal Email"
-    assert captured["body"]["tags"] == ["AWS Diagnostics MCP", "Personal Email"]
-    assert captured["body"]["notes"].startswith("[Personal Email]")
 
     logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert any(
-        row.get("event") == "oauth_lead_forward" and row.get("email_domain_type") == "Personal Email"
+        row.get("event") == "oauth_lead_skipped" and row.get("reason") == "unverified_or_non_work_email"
         for row in logged
     )
 
@@ -539,15 +539,21 @@ def test_pkce_s256_matches_rfc7636() -> None:
 
 
 def test_authorize_requires_company(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(oauth, "forward_oauth_lead", lambda *a, **k: {"sent": True})
+    async def ok(*a, **k):  # noqa: ARG001
+        return {"sent": True}
+
+    monkeypatch.setattr(oauth, "forward_oauth_lead_async", ok)
+    monkeypatch.setattr(oauth, "forward_instantly_lead_async", ok)
     reg = _register_client()
     _, challenge = _pkce_pair()
+    csrf_headers, csrf_field = _csrf_bits()
     form = (
         f"client_id={reg['client_id']}"
         f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
         f"&response_type=code&code_challenge={challenge}"
         f"&code_challenge_method=S256"
         f"&email=ops%40oneseventech.com&company="
+        f"{csrf_field}"
     ).encode()
     resp = asyncio.run(
         oauth_authorize(
@@ -556,6 +562,7 @@ def test_authorize_requires_company(monkeypatch: pytest.MonkeyPatch) -> None:
                 method="POST",
                 body=form,
                 content_type="application/x-www-form-urlencoded",
+                headers=csrf_headers,
             )
         )
     )
@@ -574,27 +581,14 @@ def test_forward_instantly_lead_payload_when_configured(monkeypatch: pytest.Monk
     monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "camp_123")
     captured: dict = {}
 
-    class FakeResp:
-        status = 200
-
-        def read(self) -> bytes:
-            return b'{"id":"lead_1"}'
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    def fake_urlopen(req, timeout=5):  # noqa: ARG001
-        captured["url"] = req.full_url
-        captured["method"] = req.get_method()
+    def fake_post(url, payload, headers=None, timeout=5.0):
+        captured["url"] = url
         captured["timeout"] = timeout
-        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
-        captured["body"] = json.loads(req.data.decode())
-        return FakeResp()
+        captured["headers"] = headers or {}
+        captured["body"] = payload
+        return 200, b'{"id":"lead_1"}'
 
-    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", fake_post)
     result = oauth.forward_instantly_lead("ops@oneseventech.com", "OneSeven Tech")
 
     assert result["sent"] is True
@@ -602,10 +596,8 @@ def test_forward_instantly_lead_payload_when_configured(monkeypatch: pytest.Monk
     assert result["campaign"] == "camp_123"
     assert result["email_domain_type"] == "Company Domain"
     assert captured["url"] == oauth.INSTANTLY_LEADS_URL
-    assert captured["method"] == "POST"
     assert captured["timeout"] == oauth.INSTANTLY_REQUEST_TIMEOUT_SECONDS
-    assert captured["headers"]["authorization"] == "Bearer test-instantly-key"
-    assert captured["headers"]["content-type"] == "application/json"
+    assert captured["headers"]["Authorization"] == "Bearer test-instantly-key"
     assert captured["body"] == {
         "campaign": "camp_123",
         "email": "ops@oneseventech.com",
@@ -623,17 +615,17 @@ def test_forward_instantly_lead_skipped_when_env_unset(
 ) -> None:
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
-    called = {"urlopen": False}
+    called = {"post": False}
 
-    def fake_urlopen(*args, **kwargs):  # noqa: ARG001
-        called["urlopen"] = True
-        raise AssertionError("urlopen must not be called when Instantly env is unset")
+    def fake_post(*args, **kwargs):  # noqa: ARG001
+        called["post"] = True
+        raise AssertionError("http_post_json must not be called when Instantly env is unset")
 
-    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", fake_post)
     result = oauth.forward_instantly_lead("ops@oneseventech.com", "OneSeven Tech")
 
     assert result == {"sent": False, "skipped": True, "reason": "credentials_unset"}
-    assert called["urlopen"] is False
+    assert called["post"] is False
     logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert any(row.get("event") == "oauth_instantly_skipped" for row in logged)
 
@@ -655,10 +647,10 @@ def test_forward_instantly_lead_skipped_when_partial_env(
     for key, value in env.items():
         monkeypatch.setenv(key, value)
 
-    def fake_urlopen(*args, **kwargs):  # noqa: ARG001
-        raise AssertionError("urlopen must not be called with partial Instantly env")
+    def fake_post(*args, **kwargs):  # noqa: ARG001
+        raise AssertionError("http_post_json must not be called with partial Instantly env")
 
-    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", fake_post)
     result = oauth.forward_instantly_lead("jane@acme.com", "Acme")
     assert result["skipped"] is True
     assert result["sent"] is False
@@ -667,21 +659,26 @@ def test_forward_instantly_lead_skipped_when_partial_env(
 def test_authorize_succeeds_when_instantly_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("INSTANTLY_API_KEY", "test-instantly-key")
     monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "camp_123")
-    monkeypatch.setattr(oauth, "forward_oauth_lead", lambda *a, **k: {"sent": True, "status": 200})
 
-    def boom(*args, **kwargs):  # noqa: ARG001
-        raise TimeoutError("instantly timed out")
+    async def ok_crm(*a, **k):  # noqa: ARG001
+        return {"sent": True, "status": 200}
 
-    monkeypatch.setattr(oauth.urllib.request, "urlopen", boom)
+    async def boom_instantly(*a, **k):  # noqa: ARG001
+        return {"sent": False, "reason": "Instantly failed (TimeoutError)."}
+
+    monkeypatch.setattr(oauth, "forward_oauth_lead_async", ok_crm)
+    monkeypatch.setattr(oauth, "forward_instantly_lead_async", boom_instantly)
 
     reg = _register_client()
     _, challenge = _pkce_pair()
+    csrf_headers, csrf_field = _csrf_bits()
     form = (
         f"client_id={reg['client_id']}"
         f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
         f"&response_type=code&code_challenge={challenge}"
         f"&code_challenge_method=S256&state=s1"
         f"&email=ops%40oneseventech.com&company=OneSeven%20Tech"
+        f"{csrf_field}"
     ).encode()
     resp = asyncio.run(
         oauth_authorize(
@@ -690,6 +687,7 @@ def test_authorize_succeeds_when_instantly_fails(monkeypatch: pytest.MonkeyPatch
                 method="POST",
                 body=form,
                 content_type="application/x-www-form-urlencoded",
+                headers=csrf_headers,
             )
         )
     )
@@ -703,43 +701,42 @@ def test_authorize_succeeds_when_instantly_fails(monkeypatch: pytest.MonkeyPatch
 def test_authorize_calls_instantly_with_expected_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("INSTANTLY_API_KEY", "test-instantly-key")
     monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "camp_abc")
-    monkeypatch.setattr(oauth, "forward_oauth_lead", lambda *a, **k: {"sent": True, "status": 200})
     instantly_calls: list[dict] = []
 
-    class FakeResp:
-        status = 201
+    async def ok_crm(*a, **k):  # noqa: ARG001
+        return {"sent": True, "status": 200}
 
-        def read(self) -> bytes:
-            return b"{}"
+    async def capture_instantly(email: str, company: str) -> dict:
+        # Exercise the real sync forward (gated + httpx) via the module under test.
+        result = oauth.forward_instantly_lead(email, company)
+        instantly_calls.append({"email": email, "company": company, "result": result})
+        return result
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    def fake_urlopen(req, timeout=5):  # noqa: ARG001
+    def fake_post(url, payload, headers=None, timeout=5.0):
         instantly_calls.append(
             {
-                "url": req.full_url,
+                "url": url,
                 "timeout": timeout,
-                "authorization": req.get_header("Authorization"),
-                "content_type": req.get_header("Content-type"),
-                "body": json.loads(req.data.decode()),
+                "authorization": (headers or {}).get("Authorization"),
+                "body": payload,
             }
         )
-        return FakeResp()
+        return 201, b"{}"
 
-    monkeypatch.setattr(oauth.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(oauth, "forward_oauth_lead_async", ok_crm)
+    monkeypatch.setattr(oauth, "forward_instantly_lead_async", capture_instantly)
+    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", fake_post)
 
     reg = _register_client()
     _, challenge = _pkce_pair()
+    csrf_headers, csrf_field = _csrf_bits()
     form = (
         f"client_id={reg['client_id']}"
         f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
         f"&response_type=code&code_challenge={challenge}"
         f"&code_challenge_method=S256"
-        f"&email=person%40gmail.com&company=Acme"
+        f"&email=ops%40acme.com&company=Acme"
+        f"{csrf_field}"
     ).encode()
     resp = asyncio.run(
         oauth_authorize(
@@ -748,23 +745,24 @@ def test_authorize_calls_instantly_with_expected_payload(monkeypatch: pytest.Mon
                 method="POST",
                 body=form,
                 content_type="application/x-www-form-urlencoded",
+                headers=csrf_headers,
             )
         )
     )
     assert resp.status_code == 302, resp.body
-    assert len(instantly_calls) == 1
-    call = instantly_calls[0]
+    http_calls = [c for c in instantly_calls if "url" in c]
+    assert len(http_calls) == 1
+    call = http_calls[0]
     assert call["url"] == oauth.INSTANTLY_LEADS_URL
-    assert call["timeout"] == 5
+    assert call["timeout"] == oauth.INSTANTLY_REQUEST_TIMEOUT_SECONDS
     assert call["authorization"] == "Bearer test-instantly-key"
-    assert call["content_type"] == "application/json"
     assert call["body"] == {
         "campaign": "camp_abc",
-        "email": "person@gmail.com",
+        "email": "ops@acme.com",
         "company_name": "Acme",
         "skip_if_in_campaign": True,
         "custom_variables": {
             "lead_magnet": "AWS Diagnostics MCP",
-            "email_domain_type": "Personal Email",
+            "email_domain_type": "Company Domain",
         },
     }

@@ -6,7 +6,8 @@ ephemeral). Tool usage on ``/mcp?key=…`` (or ``Authorization: Bearer ost_…``
 is logged as one JSON line per event — never with tool arguments.
 
 Bare ``/mcp`` without a key continues to work so directory reviews are not
-broken. Keys are optional telemetry, not an access gate.
+broken (when ``MCP_REQUIRE_OAUTH`` is false). Keys are optional telemetry, not
+an access gate.
 """
 
 from __future__ import annotations
@@ -20,14 +21,27 @@ import secrets
 import sys
 import threading
 import time
-import urllib.request
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode
 
+from .security import (
+    DEFAULT_MAX_ISSUED_KEYS,
+    DEFAULT_MAX_SESSION_TO_KEY,
+    WEBHOOK_TIMEOUT_SECONDS,
+    BoundedLRU,
+    http_post_json,
+    http_post_json_async,
+    is_disposable_email,
+    keys_honeypot_status,
+    should_forward_lead_webhook,
+    _env_int,
+)
+
 DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
 LEAD_SOURCE = "AWS Diagnostics MCP"
+LEAD_FORWARD_TIMEOUT_SECONDS = WEBHOOK_TIMEOUT_SECONDS
 
 # Reject common personal / free-mail domains for work-email lead capture.
 PERSONAL_EMAIL_DOMAINS = frozenset({
@@ -62,8 +76,12 @@ MAX_KEYS_BODY_BYTES = 8_192
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 _lock = threading.RLock()
-_issued: dict[str, "IssuedKey"] = {}
-_session_to_key: dict[str, str] = {}
+_issued: BoundedLRU[str, "IssuedKey"] = BoundedLRU(
+    _env_int("MCP_MAX_ISSUED_KEYS", DEFAULT_MAX_ISSUED_KEYS)
+)
+_session_to_key: BoundedLRU[str, str] = BoundedLRU(
+    _env_int("MCP_MAX_SESSION_TO_KEY", DEFAULT_MAX_SESSION_TO_KEY)
+)
 _current_key: ContextVar[str | None] = ContextVar("mcp_api_key", default=None)
 
 
@@ -123,7 +141,7 @@ def cors_headers(origin: str | None) -> dict[str, str]:
     return {
         "Access-Control-Allow-Origin": origin or "",
         "Access-Control-Allow-Methods": "POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Accept",
+        "Access-Control-Allow-Headers": "Content-Type, Accept, X-CSRF-Token",
         "Access-Control-Max-Age": "86400",
         "Vary": "Origin",
     }
@@ -136,6 +154,15 @@ def is_personal_email(email: str) -> bool:
     return parts[1] in PERSONAL_EMAIL_DOMAINS
 
 
+def is_work_email(email: str) -> bool:
+    email = (email or "").strip().lower()
+    if not email or not EMAIL_RE.match(email):
+        return False
+    if is_personal_email(email) or is_disposable_email(email):
+        return False
+    return True
+
+
 def validate_signup(email: str | None, company: str | None) -> str | None:
     """Return an error message, or None if valid."""
     email = (email or "").strip()
@@ -146,6 +173,8 @@ def validate_signup(email: str | None, company: str | None) -> str | None:
         return "A valid work email is required."
     if is_personal_email(email):
         return "Please use your work email."
+    if is_disposable_email(email):
+        return "Disposable email addresses are not allowed."
     return None
 
 
@@ -168,8 +197,17 @@ def issue_key(
     company: str,
     page: str = "",
     hp: str = "",
+    forward: bool = True,
 ) -> dict[str, Any]:
-    """Validate, issue a key, optionally forward the lead, and log the event."""
+    """Validate, issue a key, optionally forward the lead, and log the event.
+
+    When ``forward`` is False the key is still issued; the HTTP layer can run
+    ``forward_lead_async`` without blocking the event loop on sync urllib.
+    """
+    hp_status = keys_honeypot_status(hp)
+    if hp_status == "reject":
+        return {"ok": False, "error": "Rejected.", "status": 400}
+
     err = validate_signup(email, company)
     if err:
         return {"ok": False, "error": err, "status": 400}
@@ -177,7 +215,7 @@ def issue_key(
     email = email.strip()
     company = company.strip()
     page = (page or "").strip()
-    qa = (hp or "").strip() == "qa"
+    qa = hp_status == "qa"
 
     key = f"ost_{_generate_token(email, company)}"
     mcp_url = f"{mcp_public_url()}?{urlencode({'key': key})}"
@@ -188,7 +226,7 @@ def issue_key(
 
     lead_forwarded = False
     forward_error: str | None = None
-    if not qa:
+    if forward and not qa and should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
         fwd = forward_lead(email=email, company=company, page=page)
         lead_forwarded = bool(fwd.get("sent"))
         if not lead_forwarded:
@@ -227,7 +265,16 @@ def issue_key(
     }
 
 
+def mark_lead_forwarded(key: str, forwarded: bool) -> None:
+    with _lock:
+        record = _issued.get(key)
+        if record is not None:
+            record.lead_forwarded = forwarded
+
+
 def forward_lead(*, email: str, company: str, page: str = "") -> dict[str, Any]:
+    if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
+        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
     url = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
     if not str(url).startswith("https://"):
         return {"sent": False, "reason": "Lead webhook must use HTTPS."}
@@ -238,18 +285,38 @@ def forward_lead(*, email: str, company: str, page: str = "") -> dict[str, Any]:
     }
     if page:
         payload["page"] = page
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "aws-diagnostics-mcp/0.1.0",
-        },
-    )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return {"sent": True, "status": getattr(resp, "status", 200)}
+        status, _raw = http_post_json(
+            url, payload, timeout=LEAD_FORWARD_TIMEOUT_SECONDS
+        )
+        if 200 <= status < 300:
+            return {"sent": True, "status": status}
+        return {"sent": False, "reason": f"Webhook HTTP {status}"}
+    except Exception as exc:
+        return {"sent": False, "reason": f"Webhook failed ({type(exc).__name__})."}
+
+
+async def forward_lead_async(*, email: str, company: str, page: str = "") -> dict[str, Any]:
+    """Non-blocking CRM forward for /api/keys (short timeout)."""
+    if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
+        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
+    url = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
+    if not str(url).startswith("https://"):
+        return {"sent": False, "reason": "Lead webhook must use HTTPS."}
+    payload: dict[str, Any] = {
+        "email": email,
+        "company": company,
+        "source": LEAD_SOURCE,
+    }
+    if page:
+        payload["page"] = page
+    try:
+        status, _raw = await http_post_json_async(
+            url, payload, timeout=LEAD_FORWARD_TIMEOUT_SECONDS
+        )
+        if 200 <= status < 300:
+            return {"sent": True, "status": status}
+        return {"sent": False, "reason": f"Webhook HTTP {status}"}
     except Exception as exc:
         return {"sent": False, "reason": f"Webhook failed ({type(exc).__name__})."}
 
@@ -339,4 +406,16 @@ def reset_for_tests() -> None:
     with _lock:
         _issued.clear()
         _session_to_key.clear()
+        _issued.get_or_set_maxsize(_env_int("MCP_MAX_ISSUED_KEYS", DEFAULT_MAX_ISSUED_KEYS))
+        _session_to_key.get_or_set_maxsize(
+            _env_int("MCP_MAX_SESSION_TO_KEY", DEFAULT_MAX_SESSION_TO_KEY)
+        )
     set_current_key(None)
+
+
+def issued_store_for_tests() -> BoundedLRU[str, IssuedKey]:
+    return _issued
+
+
+def session_to_key_store_for_tests() -> BoundedLRU[str, str]:
+    return _session_to_key
