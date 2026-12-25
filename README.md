@@ -48,8 +48,9 @@ https://mcp.oneseventech.com/mcp
 MCP clients that support OAuth 2.1 discover metadata at
 `/.well-known/oauth-protected-resource` and complete a short Work Email + Company
 sign-in at `/oauth/authorize` (Dynamic Client Registration + PKCE). Bearer auth on
-`/mcp` is controlled by `MCP_REQUIRE_OAUTH` (default `false` so directory reviews
-keep working). For each session, call `connect_and_inventory` with a cross-account
+`/mcp` is controlled by `MCP_REQUIRE_OAUTH` (defaults to `true` in remote /
+Streamable HTTP mode; set `MCP_REQUIRE_OAUTH=false` for open directory reviews).
+For each session, call `connect_and_inventory` with a cross-account
 read-only `role_arn` and a required `external_id` (16+ characters, matching the
 role trust policy). MCP sessions are bound to the OAuth identity that created
 them so another caller cannot reuse your session or AWS role. See

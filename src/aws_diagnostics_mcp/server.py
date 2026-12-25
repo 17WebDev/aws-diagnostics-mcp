@@ -10,16 +10,18 @@ Transports:
   at ``GET /reports/<token>.pdf``. Remote mode requires each user to supply a
   cross-account read-only ``role_arn`` (unless ``demo_mode=True``).
 
-``/mcp`` remains usable without an API key or OAuth token while
-``MCP_REQUIRE_OAUTH`` is unset/false so directory reviews keep working.
-Optional ``?key=ost_…`` / ``Authorization: Bearer ost_…`` only enables usage
-logging tied to the lead form signup. When a valid OAuth Bearer token is
-present, the user's email/company is logged on every tool call.
+``/mcp`` requires a Bearer token by default in remote mode
+(``MCP_REMOTE_MODE`` / streamable-http). Set ``MCP_REQUIRE_OAUTH=false`` to
+keep directory reviews on an open ``/mcp``. Optional ``?key=ost_…`` /
+``Authorization: Bearer ost_…`` enables usage logging tied to the lead form
+signup. When a valid OAuth Bearer token is present, the user's email/company
+is logged on every tool call.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import functools
 import inspect
 import json
@@ -40,6 +42,19 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import keys, oauth, state
 from .present import present_tool_result
+from .security import (
+    CSRF_COOKIE_NAME,
+    CSRF_FORM_FIELD,
+    CSRF_HEADER_NAME,
+    HONEYPOT_FIELD,
+    MAX_OAUTH_BODY_BYTES,
+    check_signup_rate_limits,
+    client_ip_from_request,
+    honeypot_triggered,
+    is_disposable_email,
+    issue_csrf_token,
+    validate_csrf,
+)
 from .tools import (
     config_drift_checker,
     connect_and_inventory,
@@ -287,6 +302,12 @@ async def api_keys_options(request: Request) -> Response:
 async def api_keys_create(request: Request) -> Response:
     """Email-for-key lead capture used by the product page signup form."""
     origin = request.headers.get("origin")
+    # CSRF: browser POSTs must come from an allowlisted Origin (CORS credentialed form / fetch).
+    if not keys.origin_allowed(origin):
+        return JSONResponse(
+            {"ok": False, "error": "Origin not allowed."},
+            status_code=403,
+        )
     cors = keys.cors_headers(origin)
 
     content_length = request.headers.get("content-length")
@@ -331,12 +352,43 @@ async def api_keys_create(request: Request) -> Response:
             headers=cors,
         )
 
+    # Honeypot: classic ``website`` field (must be empty) plus legacy ``hp`` trap.
+    if honeypot_triggered(str(payload.get(HONEYPOT_FIELD) or "")):
+        return JSONResponse(
+            {"ok": False, "error": "Rejected."},
+            status_code=400,
+            headers=cors,
+        )
+
+    email = str(payload.get("email") or "")
+    rate_err = check_signup_rate_limits(ip=client_ip_from_request(request), email=email)
+    if rate_err:
+        return JSONResponse(
+            {"ok": False, "error": rate_err},
+            status_code=429,
+            headers={**cors, "Retry-After": "60"},
+        )
+
+    # Issue key without blocking the event loop on CRM; forward asynchronously.
     result = keys.issue_key(
-        email=str(payload.get("email") or ""),
+        email=email,
         company=str(payload.get("company") or ""),
         page=str(payload.get("page") or ""),
         hp=str(payload.get("hp") or ""),
+        forward=False,
     )
+    if result.get("ok") and not result.get("qa"):
+        fwd = await keys.forward_lead_async(
+            email=email.strip(),
+            company=str(payload.get("company") or "").strip(),
+            page=str(payload.get("page") or "").strip(),
+        )
+        lead_forwarded = bool(fwd.get("sent"))
+        result["lead_forwarded"] = lead_forwarded
+        key = result.get("key")
+        if isinstance(key, str):
+            keys.mark_lead_forwarded(key, lead_forwarded)
+
     status = int(result.pop("status", 200))
     # Do not expose internal qa flag in the public response shape.
     result.pop("qa", None)
@@ -406,8 +458,33 @@ async def oauth_register(request: Request) -> Response:
                 "Access-Control-Allow-Headers": "*",
             },
         )
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > MAX_OAUTH_BODY_BYTES:
+                return JSONResponse(
+                    {"error": "invalid_request", "error_description": "Request body too large"},
+                    status_code=413,
+                    headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+                )
+        except ValueError:
+            pass
     try:
-        body = await request.json()
+        raw = await request.body()
+    except Exception:
+        return JSONResponse(
+            {"error": "invalid_client_metadata", "error_description": "Request body must be JSON"},
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+    if len(raw) > MAX_OAUTH_BODY_BYTES:
+        return JSONResponse(
+            {"error": "invalid_request", "error_description": "Request body too large"},
+            status_code=413,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
+    try:
+        body = json.loads(raw.decode("utf-8") or "{}")
     except Exception:
         return JSONResponse(
             {"error": "invalid_client_metadata", "error_description": "Request body must be JSON"},
@@ -484,8 +561,11 @@ async def oauth_authorize(request: Request) -> Response:
     email = params.get("email") or ""
     company = params.get("company") or ""
 
+    csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
+    csrf_token = csrf_cookie if csrf_cookie else issue_csrf_token()
+
     def page(errors: list[str] | None = None, *, status_code: int = 200) -> HTMLResponse:
-        return HTMLResponse(
+        resp = HTMLResponse(
             oauth.render_authorize_page(
                 client_id=client_id,
                 redirect_uri=redirect_uri,
@@ -498,10 +578,21 @@ async def oauth_authorize(request: Request) -> Response:
                 email=email,
                 company=company,
                 errors=errors,
+                csrf_token=csrf_token,
             ),
             status_code=status_code,
             headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
         )
+        resp.set_cookie(
+            CSRF_COOKIE_NAME,
+            csrf_token,
+            httponly=True,
+            samesite="lax",
+            secure=True,
+            max_age=3600,
+            path="/oauth",
+        )
+        return resp
 
     def safe_error(message: str, *, status_code: int = 400) -> HTMLResponse:
         """Error HTML that does not reflect attacker-controlled OAuth parameters."""
@@ -529,18 +620,34 @@ async def oauth_authorize(request: Request) -> Response:
     if request.method == "GET":
         return page()
 
+    # CSRF: cookie must match hidden form field (or X-CSRF-Token for non-browser clients).
+    submitted_csrf = params.get(CSRF_FORM_FIELD) or request.headers.get(CSRF_HEADER_NAME)
+    if not validate_csrf(cookie_token=csrf_cookie, submitted_token=submitted_csrf):
+        return page(["Invalid or missing CSRF token. Reload the page and try again."], status_code=403)
+
+    if honeypot_triggered(params.get(HONEYPOT_FIELD)):
+        return page(["Rejected."], status_code=400)
+
+    rate_err = check_signup_rate_limits(ip=client_ip_from_request(request), email=email)
+    if rate_err:
+        return page([rate_err], status_code=429)
+
     errors = oauth.validate_lead_fields(email, company)
     if errors:
-        status = 400 if oauth.has_invalid_email_syntax(email) else 200
+        status = (
+            400
+            if oauth.has_invalid_email_syntax(email) or is_disposable_email(email)
+            else 200
+        )
         return page(errors, status_code=status)
 
-    # Best-effort lead forward — never block the OAuth redirect on CRM outages.
-    lead = await anyio.to_thread.run_sync(oauth.forward_oauth_lead, email, company)
+    # Non-blocking CRM + Instantly forwards (short httpx timeouts; gated for work emails).
+    lead, instantly = await asyncio.gather(
+        oauth.forward_oauth_lead_async(email, company),
+        oauth.forward_instantly_lead_async(email, company),
+    )
     if not lead.get("sent"):
         logger.info("oauth_lead_not_sent reason=%s", lead.get("reason"))
-
-    # Best-effort Instantly campaign push (skipped when env credentials unset).
-    instantly = await anyio.to_thread.run_sync(oauth.forward_instantly_lead, email, company)
     if instantly.get("skipped"):
         logger.info("oauth_instantly_skipped reason=%s", instantly.get("reason"))
     elif not instantly.get("sent"):
@@ -561,19 +668,29 @@ async def oauth_authorize(request: Request) -> Response:
     return RedirectResponse(url=location, status_code=302, headers={"Cache-Control": "no-store"})
 
 
-async def _parse_token_request(request: Request) -> dict[str, str]:
+async def _parse_token_request(request: Request) -> dict[str, str] | None:
+    """Parse token body; return ``None`` when the payload exceeds the size cap."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > MAX_OAUTH_BODY_BYTES:
+                return None
+        except ValueError:
+            pass
+    raw = await request.body()
+    if len(raw) > MAX_OAUTH_BODY_BYTES:
+        return None
     content_type = (request.headers.get("content-type") or "").lower()
     if "application/json" in content_type:
         try:
-            body = await request.json()
+            body = json.loads(raw.decode("utf-8") or "{}")
         except Exception:
             return {}
         if isinstance(body, dict):
             return {str(k): str(v) for k, v in body.items() if v is not None}
         return {}
     # Default: application/x-www-form-urlencoded (OAuth 2.1)
-    raw = (await request.body()).decode("utf-8", errors="replace")
-    parsed = parse_qs(raw, keep_blank_values=True)
+    parsed = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
     return {k: (v[0] if v else "") for k, v in parsed.items()}
 
 
@@ -591,6 +708,12 @@ async def oauth_token(request: Request) -> Response:
         )
 
     params = await _parse_token_request(request)
+    if params is None:
+        return JSONResponse(
+            {"error": "invalid_request", "error_description": "Request body too large"},
+            status_code=413,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+        )
     grant_type = (params.get("grant_type") or "").strip()
     if grant_type != "authorization_code":
         return JSONResponse(
@@ -705,8 +828,9 @@ async def _send_json_error(
 class McpOAuthGate:
     """ASGI wrapper that optionally requires a Bearer token for ``/mcp``.
 
-    - ``MCP_REQUIRE_OAUTH=false`` (default): ``/mcp`` stays open for directory
-      reviews; a valid Bearer token is still decoded so tool calls can log identity.
+    - Remote mode (``MCP_REMOTE_MODE``): ``MCP_REQUIRE_OAUTH`` defaults to true.
+    - ``MCP_REQUIRE_OAUTH=false``: ``/mcp`` stays open for directory reviews; a
+      valid Bearer token is still decoded so tool calls can log identity.
     - ``MCP_REQUIRE_OAUTH=true``: missing/invalid Bearer → 401 + WWW-Authenticate.
     - When an ``mcp-session-id`` refers to a session already bound to an OAuth
       identity, the Bearer token's identity must match or the request is rejected

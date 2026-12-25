@@ -375,11 +375,51 @@ def safe_call(errors: list[str], label: str, fn, *args, **kwargs):
     return None
 
 
+DEFAULT_MAX_PAGINATION_ITEMS = 5_000
+DEFAULT_MAX_PAGINATION_PAGES = 50
+
+
+def max_pagination_items() -> int:
+    try:
+        return max(1, int(os.environ.get("MCP_AWS_MAX_PAGINATION_ITEMS", str(DEFAULT_MAX_PAGINATION_ITEMS))))
+    except ValueError:
+        return DEFAULT_MAX_PAGINATION_ITEMS
+
+
+def max_pagination_pages() -> int:
+    try:
+        return max(1, int(os.environ.get("MCP_AWS_MAX_PAGINATION_PAGES", str(DEFAULT_MAX_PAGINATION_PAGES))))
+    except ValueError:
+        return DEFAULT_MAX_PAGINATION_PAGES
+
+
 def paginate(client, operation: str, result_key: str, **kwargs) -> list[Any]:
+    """Paginate an AWS operation with hard caps on pages and total items.
+
+    Huge accounts cannot exhaust process memory/time via unbounded pagination.
+    Caps are configurable via ``MCP_AWS_MAX_PAGINATION_ITEMS`` /
+    ``MCP_AWS_MAX_PAGINATION_PAGES``.
+    """
     paginator = client.get_paginator(operation)
     out: list[Any] = []
-    for page in paginator.paginate(**kwargs):
-        out.extend(page.get(result_key, []))
+    max_items = max_pagination_items()
+    max_pages = max_pagination_pages()
+    # boto3 PaginationConfig MaxItems stops after N items across pages.
+    pagination_config = dict(kwargs.pop("PaginationConfig", None) or {})
+    pagination_config.setdefault("MaxItems", max_items)
+    pages = 0
+    for page in paginator.paginate(PaginationConfig=pagination_config, **kwargs):
+        pages += 1
+        batch = page.get(result_key, []) or []
+        remaining = max_items - len(out)
+        if remaining <= 0:
+            break
+        if len(batch) > remaining:
+            out.extend(batch[:remaining])
+            break
+        out.extend(batch)
+        if pages >= max_pages or len(out) >= max_items:
+            break
     return out
 
 
