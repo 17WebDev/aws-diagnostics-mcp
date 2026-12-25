@@ -20,11 +20,14 @@ from starlette.testclient import TestClient
 
 from aws_diagnostics_mcp import oauth, state
 from aws_diagnostics_mcp.aws_client import (
+    ASSUME_ROLE_DURATION_SECONDS,
     MIN_EXTERNAL_ID_LENGTH,
+    READONLY_SESSION_POLICY,
     RemoteAuthError,
     connect,
     normalize_external_id,
     require_remote_external_id,
+    reset_host_account_cache_for_tests,
 )
 from aws_diagnostics_mcp.server import McpOAuthGate
 from aws_diagnostics_mcp.tools.inventory import connect_and_inventory
@@ -34,15 +37,21 @@ STRONG_EXTERNAL_ID = "customer-a-secret-id-ok"  # 22 chars
 CFN_PATH = Path(__file__).resolve().parents[1] / "iam" / "cloudformation-readonly-role.yaml"
 
 
+HOST_ACCOUNT = "999999999999"
+
+
 @pytest.fixture(autouse=True)
 def _clean_state(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.delenv("MCP_REQUIRE_OAUTH", raising=False)
+    monkeypatch.delenv("MCP_BLOCKED_AWS_ACCOUNT_IDS", raising=False)
     state.reset_sessions_for_tests()
     oauth.reset_oauth_state_for_tests()
+    reset_host_account_cache_for_tests()
     yield
     state.reset_sessions_for_tests()
     oauth.reset_oauth_state_for_tests()
+    reset_host_account_cache_for_tests()
 
 
 # --- (a) Remote mode rejects missing / short external_id --------------------
@@ -108,18 +117,30 @@ def test_connect_remote_always_passes_external_id_to_assume_role(monkeypatch: py
         "SessionToken": "token",
     }
     assume_kwargs: dict[str, Any] = {}
+    identity_calls = {"n": 0}
 
     def fake_assume_role(**kwargs):
         assume_kwargs.update(kwargs)
         return {"Credentials": fake_creds}
 
+    def fake_get_caller_identity():
+        # 1st call: host identity (before AssumeRole). 2nd: assumed role identity.
+        identity_calls["n"] += 1
+        if identity_calls["n"] == 1:
+            return {
+                "Account": HOST_ACCOUNT,
+                "Arn": f"arn:aws:iam::{HOST_ACCOUNT}:role/HostScanner",
+                "UserId": "AIDHOST",
+            }
+        return {
+            "Account": "123456789012",
+            "Arn": "arn:aws:sts::123456789012:assumed-role/OneSevenAWSDiagnosticsReadOnly/oneseven-aws-diagnostics",
+            "UserId": "AIDATEST",
+        }
+
     sts = MagicMock()
     sts.assume_role.side_effect = fake_assume_role
-    sts.get_caller_identity.return_value = {
-        "Account": "123456789012",
-        "Arn": "arn:aws:sts::123456789012:assumed-role/OneSevenAWSDiagnosticsReadOnly/oneseven-aws-diagnostics",
-        "UserId": "AIDATEST",
-    }
+    sts.get_caller_identity.side_effect = fake_get_caller_identity
 
     base_session = MagicMock()
     base_session.region_name = "us-east-1"
@@ -135,6 +156,8 @@ def test_connect_remote_always_passes_external_id_to_assume_role(monkeypatch: py
 
     assert assume_kwargs["RoleArn"] == ROLE_ARN
     assert assume_kwargs["ExternalId"] == STRONG_EXTERNAL_ID
+    assert assume_kwargs["DurationSeconds"] == ASSUME_ROLE_DURATION_SECONDS
+    assert assume_kwargs["Policy"] == READONLY_SESSION_POLICY
     assert conn.external_id == STRONG_EXTERNAL_ID
     assert conn.role_arn == ROLE_ARN
     sess = state.get_session("http:sess-a")
