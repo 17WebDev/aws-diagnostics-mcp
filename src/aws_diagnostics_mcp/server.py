@@ -500,6 +500,15 @@ async def oauth_authorize(request: Request) -> Response:
                 errors=errors,
             ),
             status_code=status_code,
+            headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
+        )
+
+    def safe_error(message: str, *, status_code: int = 400) -> HTMLResponse:
+        """Error HTML that does not reflect attacker-controlled OAuth parameters."""
+        return HTMLResponse(
+            oauth.render_authorize_error_page(message),
+            status_code=status_code,
+            headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
         )
 
     if not client_id or not redirect_uri or not code_challenge:
@@ -511,9 +520,11 @@ async def oauth_authorize(request: Request) -> Response:
 
     client = oauth.get_client(client_id)
     if client is None:
-        return page([f"Unknown client_id '{client_id}'. Register via /oauth/register first."])
+        # Do not echo client_id / other query params (reflected XSS / info leak).
+        return safe_error("Unknown or unregistered OAuth client. Register via /oauth/register first.")
     if not oauth.client_allows_redirect(client, redirect_uri):
-        return page(["redirect_uri is not registered for this client."])
+        # Do not echo redirect_uri / other query params.
+        return safe_error("redirect_uri is not registered for this client.")
 
     if request.method == "GET":
         return page()

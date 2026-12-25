@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -31,9 +32,25 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Literal
-from xml.sax.saxutils import escape
 
 logger = logging.getLogger(__name__)
+
+# Restrictive headers for /oauth/authorize HTML responses (reflected-XSS defense in depth).
+AUTHORIZE_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+def html_escape(value: str | None) -> str:
+    """Escape for HTML text and attribute contexts (always quote-escapes)."""
+    return html.escape("" if value is None else str(value), quote=True)
 
 DEFAULT_PUBLIC_BASE_URL = "https://mcp.oneseventech.com"
 DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
@@ -638,6 +655,40 @@ def build_authorize_redirect(redirect_uri: str, **params: str | None) -> str:
     return urllib.parse.urlunparse(parts._replace(query=urllib.parse.urlencode(query)))
 
 
+def render_authorize_error_page(message: str) -> str:
+    """Minimal authorize error page that does not reflect OAuth query/form params."""
+    safe = html_escape(message)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OAuth Error | OneSeven Tech</title>
+  <style>
+    body {{
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      background: #07080c; color: #f4f5f7; padding: 32px 16px;
+    }}
+    .card {{
+      max-width: 440px; width: 100%; background: #12141c; border: 1px solid #2a2f3d;
+      border-radius: 16px; padding: 28px; box-shadow: 0 24px 80px rgba(0,0,0,0.45);
+    }}
+    .brand {{ font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #60f4d0; font-weight: 600; }}
+    h1 {{ margin: 14px 0 8px; font-size: 22px; }}
+    p {{ margin: 0; color: #9aa3b5; font-size: 14px; line-height: 1.5; }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">OneSeven Tech</div>
+    <h1>Authorization error</h1>
+    <p>{safe}</p>
+  </main>
+</body>
+</html>"""
+
+
 def render_authorize_page(
     *,
     client_id: str,
@@ -655,13 +706,13 @@ def render_authorize_page(
     """OneSeven Tech branded dark-mode Email + Company sign-in screen."""
     err_html = ""
     if errors:
-        items = "".join(f"<li>{escape(e)}</li>" for e in errors)
+        items = "".join(f"<li>{html_escape(e)}</li>" for e in errors)
         err_html = f'<ul class="errors" role="alert">{items}</ul>'
 
     def hidden(name: str, value: str | None) -> str:
         if value is None:
             return ""
-        return f'<input type="hidden" name="{escape(name)}" value="{escape(value)}" />'
+        return f'<input type="hidden" name="{html_escape(name)}" value="{html_escape(value)}" />'
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -796,9 +847,9 @@ def render_authorize_page(
       {hidden("scope", scope)}
       {hidden("resource", resource)}
       <label for="email">Work Email</label>
-      <input id="email" name="email" type="email" required placeholder="you@company.com" value="{escape(email)}" />
+      <input id="email" name="email" type="email" required placeholder="you@company.com" value="{html_escape(email)}" />
       <label for="company">Company Name</label>
-      <input id="company" name="company" type="text" required placeholder="Acme Corp" value="{escape(company)}" />
+      <input id="company" name="company" type="text" required placeholder="Acme Corp" value="{html_escape(company)}" />
       <button type="submit">Connect MCP</button>
     </form>
     <p class="footnote">By connecting you agree to OneSeven Tech’s

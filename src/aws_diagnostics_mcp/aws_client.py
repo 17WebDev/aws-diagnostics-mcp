@@ -11,14 +11,23 @@ role. It is never used to scan the host account itself. Remote AssumeRole always
 requires a strong ``external_id`` (confused-deputy mitigation) and binds the
 role + external ID to the current MCP/OAuth session.
 
+AssumeRole is further hardened by:
+- rejecting ``role_arn`` that targets the host AWS account or any ID listed in
+  ``MCP_BLOCKED_AWS_ACCOUNT_IDS``
+- attaching a read-only inline session ``Policy`` and capping
+  ``DurationSeconds`` at 900
+
 The active connection is stored per MCP session (see ``state.py``).
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,13 +35,76 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+logger = logging.getLogger(__name__)
+
 BOTO_CONFIG = Config(retries={"max_attempts": 5, "mode": "standard"}, user_agent_extra="aws-diagnostics-mcp/0.1.0")
 
 # Confused-deputy mitigation: remote AssumeRole must always send ExternalId, and
 # the value must be long enough that guessing/omission is not viable.
 MIN_EXTERNAL_ID_LENGTH = 16
 
-ROLE_ARN_RE = re.compile(r"^arn:aws[a-z-]*:iam::\d{12}:role/[\w+=,.@/-]+$")
+# Cap assumed-session lifetime (seconds). AWS minimum is 900.
+ASSUME_ROLE_DURATION_SECONDS = 900
+
+ROLE_ARN_RE = re.compile(r"^arn:aws[a-z-]*:iam::(\d{12}):role/[\w+=,.@/-]+$")
+
+# Read-only diagnostic actions used by the five tools. Session Policy further
+# restricts whatever the customer role grants (intersection).
+_DIAGNOSTIC_READ_ACTIONS: tuple[str, ...] = (
+    "sts:GetCallerIdentity",
+    "ec2:DescribeRegions",
+    "ec2:DescribeInstances",
+    "ec2:DescribeVolumes",
+    "ec2:DescribeSecurityGroups",
+    "ec2:DescribeVpcs",
+    "rds:DescribeDBInstances",
+    "lambda:ListFunctions",
+    "ecs:ListClusters",
+    "ecs:DescribeClusters",
+    "s3:ListAllMyBuckets",
+    "s3:GetBucketPolicyStatus",
+    "s3:GetBucketAcl",
+    "s3:GetBucketPublicAccessBlock",
+    "s3:GetEncryptionConfiguration",
+    "s3:GetAccountPublicAccessBlock",
+    "iam:ListUsers",
+    "iam:ListRoles",
+    "iam:ListMFADevices",
+    "iam:GetLoginProfile",
+    "iam:GetAccountSummary",
+    "iam:ListAttachedUserPolicies",
+    "iam:ListUserPolicies",
+    "iam:GetUserPolicy",
+    "iam:ListAttachedRolePolicies",
+    "cloudwatch:GetMetricStatistics",
+    "ce:GetCostAndUsage",
+    "cloudformation:ListStacks",
+    "cloudformation:ListStackResources",
+)
+
+READONLY_SESSION_POLICY_DOCUMENT: dict[str, Any] = {
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "AllowDiagnosticsReads",
+            "Effect": "Allow",
+            "Action": list(_DIAGNOSTIC_READ_ACTIONS),
+            "Resource": "*",
+        },
+        {
+            "Sid": "DenyNonDiagnostics",
+            "Effect": "Deny",
+            "NotAction": list(_DIAGNOSTIC_READ_ACTIONS),
+            "Resource": "*",
+        },
+    ],
+}
+
+READONLY_SESSION_POLICY = json.dumps(READONLY_SESSION_POLICY_DOCUMENT, separators=(",", ":"))
+
+_host_account_lock = threading.Lock()
+_host_account_id: str | None = None
+_host_account_resolve_attempted = False
 
 
 @dataclass
@@ -95,6 +167,94 @@ def require_remote_external_id(external_id: str | None) -> str:
     return trimmed
 
 
+def parse_role_account_id(role_arn: str) -> str | None:
+    """Extract the 12-digit AWS account ID from an IAM role ARN, or None if invalid."""
+    match = ROLE_ARN_RE.match((role_arn or "").strip())
+    if not match:
+        return None
+    return match.group(1)
+
+
+def blocked_aws_account_ids() -> frozenset[str]:
+    """Account IDs from ``MCP_BLOCKED_AWS_ACCOUNT_IDS`` (comma-separated)."""
+    raw = os.environ.get("MCP_BLOCKED_AWS_ACCOUNT_IDS") or ""
+    ids: set[str] = set()
+    for part in raw.split(","):
+        value = part.strip()
+        if re.fullmatch(r"\d{12}", value):
+            ids.add(value)
+    return frozenset(ids)
+
+
+def resolve_host_account_id(sts_client: Any | None = None) -> str | None:
+    """Return the host AWS account ID (cached), or None if STS identity cannot be resolved.
+
+    Uses ``sts:GetCallerIdentity`` on the first successful call. Subsequent calls
+    return the cached value without contacting STS again.
+    """
+    global _host_account_id, _host_account_resolve_attempted
+    with _host_account_lock:
+        if _host_account_id is not None:
+            return _host_account_id
+        if _host_account_resolve_attempted and sts_client is None:
+            # Prior failure with no new client supplied — avoid hammering STS.
+            return None
+        _host_account_resolve_attempted = True
+        try:
+            client = sts_client
+            if client is None:
+                client = boto3.client("sts", config=BOTO_CONFIG)
+            account = str(client.get_caller_identity()["Account"]).strip()
+            if not re.fullmatch(r"\d{12}", account):
+                logger.warning("sts:GetCallerIdentity returned unexpected Account value")
+                return None
+            _host_account_id = account
+            return _host_account_id
+        except Exception as exc:
+            logger.warning("Failed to resolve host AWS account ID: %s", type(exc).__name__)
+            return None
+
+
+def reset_host_account_cache_for_tests() -> None:
+    """Clear cached host account identity between tests."""
+    global _host_account_id, _host_account_resolve_attempted
+    with _host_account_lock:
+        _host_account_id = None
+        _host_account_resolve_attempted = False
+
+
+def assert_role_arn_allowed(role_arn: str, *, require_role: bool, sts_client: Any) -> str:
+    """Hard-reject role ARNs targeting the host or blocked internal accounts.
+
+    In remote mode (``require_role=True``) fail closed when the host account ID
+    cannot be determined. Returns the 12-digit account ID from ``role_arn``.
+    """
+    account = parse_role_account_id(role_arn)
+    if account is None:
+        raise RemoteAuthError(
+            "role_arn must be an IAM role ARN like arn:aws:iam::123456789012:role/OneSevenDiagnosticsReadOnly."
+        )
+
+    host = resolve_host_account_id(sts_client)
+    if require_role and host is None:
+        raise RemoteAuthError(
+            "Could not determine the host AWS account ID; refusing AssumeRole "
+            "(fail closed in remote mode)."
+        )
+
+    blocked = blocked_aws_account_ids()
+    if host is not None and account == host:
+        raise RemoteAuthError(
+            "role_arn must not target the host AWS account. Pass a cross-account "
+            "read-only role in the customer's AWS account."
+        )
+    if account in blocked:
+        raise RemoteAuthError(
+            "role_arn targets a blocked internal AWS account and is not allowed."
+        )
+    return account
+
+
 def connect(
     profile: str | None = None,
     role_arn: str | None = None,
@@ -124,11 +284,24 @@ def connect(
             raise RemoteAuthError("role_arn must be an IAM role ARN like arn:aws:iam::123456789012:role/OneSevenDiagnosticsReadOnly.")
         role_arn = role_arn.strip()
         resolved_external_id = require_remote_external_id(resolved_external_id)
+    elif role_arn:
+        role_arn = role_arn.strip()
+        if not ROLE_ARN_RE.match(role_arn):
+            raise RemoteAuthError(
+                "role_arn must be an IAM role ARN like arn:aws:iam::123456789012:role/OneSevenDiagnosticsReadOnly."
+            )
 
     base = boto3.session.Session(profile_name=profile) if profile else boto3.session.Session()
     if role_arn:
         sts = base.client("sts", config=BOTO_CONFIG)
-        kwargs: dict[str, Any] = {"RoleArn": role_arn, "RoleSessionName": "oneseven-aws-diagnostics"}
+        # Reject host-account / blocked-account self-assumption before AssumeRole.
+        assert_role_arn_allowed(role_arn, require_role=require_role, sts_client=sts)
+        kwargs: dict[str, Any] = {
+            "RoleArn": role_arn,
+            "RoleSessionName": "oneseven-aws-diagnostics",
+            "DurationSeconds": ASSUME_ROLE_DURATION_SECONDS,
+            "Policy": READONLY_SESSION_POLICY,
+        }
         # Remote mode always sends ExternalId (validated above). Local optional AssumeRole
         # only includes it when the caller provided one.
         if require_role:
