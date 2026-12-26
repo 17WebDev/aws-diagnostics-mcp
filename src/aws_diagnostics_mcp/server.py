@@ -4,7 +4,8 @@ Transports:
 - ``stdio`` (default): local use from Claude Desktop, Cursor, etc. Unchanged.
 - ``streamable-http``: hosted remote use (e.g. Render / App Runner). Serves MCP at
   ``/mcp``, a health check at ``GET /health``, email-for-key lead capture at
-  ``POST /api/keys``, OpenAI domain verification at
+  ``POST /api/keys``, AWS Marketplace SaaS fulfillment at
+  ``GET|POST /aws-marketplace/fulfillment``, OpenAI domain verification at
   ``GET /.well-known/openai-apps-challenge``, MCP OAuth 2.1 discovery + login at
   ``/.well-known/oauth-*`` and ``/oauth/*``, and short-lived report downloads
   at ``GET /reports/<token>.pdf``. Remote mode requires each user to supply a
@@ -40,7 +41,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import keys, oauth, state
+from . import aws_marketplace, keys, oauth, state
 from .present import present_tool_result
 from .security import (
     CSRF_COOKIE_NAME,
@@ -393,6 +394,250 @@ async def api_keys_create(request: Request) -> Response:
     # Do not expose internal qa flag in the public response shape.
     result.pop("qa", None)
     return JSONResponse(result, status_code=status, headers=cors)
+
+
+async def _read_fulfillment_form(request: Request) -> dict[str, str] | None:
+    """Parse urlencoded fulfillment body; ``None`` means 413 payload too large."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > aws_marketplace.MAX_FULFILLMENT_BODY_BYTES:
+                return None
+        except ValueError:
+            pass
+    raw = await request.body()
+    if len(raw) > aws_marketplace.MAX_FULFILLMENT_BODY_BYTES:
+        return None
+    parsed = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
+    return {k: (v[0] if v else "") for k, v in parsed.items()}
+
+
+def _fulfillment_html(
+    body: str,
+    *,
+    status_code: int = 200,
+    csrf_token: str | None = None,
+) -> HTMLResponse:
+    resp = HTMLResponse(
+        body,
+        status_code=status_code,
+        headers=dict(aws_marketplace.FULFILLMENT_SECURITY_HEADERS),
+    )
+    if csrf_token:
+        resp.set_cookie(
+            CSRF_COOKIE_NAME,
+            csrf_token,
+            httponly=True,
+            samesite="lax",
+            secure=True,
+            max_age=3600,
+            path="/aws-marketplace",
+        )
+    return resp
+
+
+@mcp.custom_route("/aws-marketplace/fulfillment", methods=["GET", "POST"])
+async def aws_marketplace_fulfillment(request: Request) -> Response:
+    """AWS Marketplace SaaS fulfillment URL (ResolveCustomer + lead onboarding)."""
+    csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
+    csrf_token = csrf_cookie if csrf_cookie else issue_csrf_token()
+
+    if request.method == "GET":
+        return _fulfillment_html(aws_marketplace.render_fallback_page())
+
+    params = await _read_fulfillment_form(request)
+    if params is None:
+        return _fulfillment_html(
+            aws_marketplace.render_error_page("Request body too large."),
+            status_code=413,
+        )
+
+    marketplace_token = (params.get(aws_marketplace.MARKETPLACE_TOKEN_FIELD) or "").strip()
+    marketplace_context = (params.get(aws_marketplace.MARKETPLACE_CONTEXT_FIELD) or "").strip()
+
+    # Step 1: AWS Marketplace redirect with registration token → ResolveCustomer.
+    if marketplace_token:
+        rate_err = check_signup_rate_limits(
+            ip=client_ip_from_request(request),
+            email=f"marketplace-token:{client_ip_from_request(request)}",
+        )
+        if rate_err:
+            return _fulfillment_html(
+                aws_marketplace.render_error_page(rate_err),
+                status_code=429,
+            )
+        try:
+            customer = await asyncio.to_thread(
+                aws_marketplace.resolve_customer, marketplace_token
+            )
+        except aws_marketplace.MarketplaceTokenError as exc:
+            log_status = 429 if exc.status_code == 429 else 400
+            logger.info(
+                "marketplace_resolve_failed code=%s status=%s",
+                exc.code,
+                exc.status_code,
+            )
+            return _fulfillment_html(
+                aws_marketplace.render_error_page(exc.message),
+                status_code=exc.status_code if exc.status_code in {400, 403, 429, 502, 503} else log_status,
+            )
+        context_token = aws_marketplace.store_marketplace_context(customer)
+        aws_marketplace.log_marketplace_event(
+            {
+                "event": "marketplace_customer_resolved",
+                "CustomerIdentifier": customer.customer_identifier,
+                "CustomerAWSAccountId": customer.customer_aws_account_id,
+                "ProductCode": customer.product_code,
+            }
+        )
+        return _fulfillment_html(
+            aws_marketplace.render_onboarding_page(
+                marketplace_context=context_token,
+                csrf_token=csrf_token,
+            ),
+            csrf_token=csrf_token,
+        )
+
+    # Step 2: Onboarding form submit (signed marketplace context + lead fields).
+    if marketplace_context:
+        submitted_csrf = params.get(CSRF_FORM_FIELD) or request.headers.get(CSRF_HEADER_NAME)
+        if not validate_csrf(cookie_token=csrf_cookie, submitted_token=submitted_csrf):
+            return _fulfillment_html(
+                aws_marketplace.render_error_page(
+                    "Invalid or missing CSRF token. Reload the Marketplace fulfillment page and try again."
+                ),
+                status_code=403,
+            )
+
+        if honeypot_triggered(params.get(HONEYPOT_FIELD)):
+            return _fulfillment_html(
+                aws_marketplace.render_error_page("Rejected."),
+                status_code=400,
+            )
+
+        customer = aws_marketplace.load_marketplace_context(marketplace_context, consume=False)
+        if customer is None:
+            return _fulfillment_html(
+                aws_marketplace.render_error_page(
+                    "Your Marketplace session expired or was forged. Return to AWS Marketplace and subscribe again."
+                ),
+                status_code=403,
+            )
+
+        email = params.get("email") or ""
+        company = params.get("company") or ""
+        outreach_opt_in = aws_marketplace.outreach_opt_in_from_form(
+            params.get(aws_marketplace.OUTREACH_OPT_IN_FIELD)
+        )
+
+        rate_err = check_signup_rate_limits(ip=client_ip_from_request(request), email=email)
+        if rate_err:
+            return _fulfillment_html(
+                aws_marketplace.render_onboarding_page(
+                    marketplace_context=marketplace_context,
+                    csrf_token=csrf_token,
+                    email=email,
+                    company=company,
+                    outreach_opt_in=outreach_opt_in,
+                    errors=[rate_err],
+                ),
+                status_code=429,
+                csrf_token=csrf_token,
+            )
+
+        signup_err = keys.validate_signup(email, company)
+        if signup_err:
+            return _fulfillment_html(
+                aws_marketplace.render_onboarding_page(
+                    marketplace_context=marketplace_context,
+                    csrf_token=csrf_token,
+                    email=email,
+                    company=company,
+                    outreach_opt_in=outreach_opt_in,
+                    errors=[signup_err],
+                ),
+                status_code=400,
+                csrf_token=csrf_token,
+            )
+
+        # Consume context only after validation so retries with form errors still work.
+        customer = aws_marketplace.load_marketplace_context(marketplace_context, consume=True)
+        if customer is None:
+            return _fulfillment_html(
+                aws_marketplace.render_error_page(
+                    "Your Marketplace session expired or was already used. Return to AWS Marketplace and subscribe again."
+                ),
+                status_code=403,
+            )
+
+        result = keys.issue_key(
+            email=email,
+            company=company,
+            page="/aws-marketplace/fulfillment",
+            forward=False,
+        )
+        if not result.get("ok"):
+            return _fulfillment_html(
+                aws_marketplace.render_error_page(
+                    str(result.get("error") or "Could not issue MCP URL.")
+                ),
+                status_code=int(result.get("status") or 400),
+            )
+
+        lead, instantly = await asyncio.gather(
+            aws_marketplace.forward_marketplace_lead_async(
+                email=email.strip(),
+                company=company.strip(),
+                customer=customer,
+                outreach_opt_in=outreach_opt_in,
+            ),
+            aws_marketplace.forward_marketplace_instantly_async(
+                email=email.strip(),
+                company=company.strip(),
+                customer=customer,
+                outreach_opt_in=outreach_opt_in,
+            ),
+        )
+        lead_forwarded = bool(lead.get("sent"))
+        key = result.get("key")
+        if isinstance(key, str):
+            keys.mark_lead_forwarded(key, lead_forwarded)
+        if not lead.get("sent"):
+            logger.info("marketplace_lead_not_sent reason=%s", lead.get("reason"))
+        if instantly.get("skipped"):
+            logger.info("marketplace_instantly_skipped reason=%s", instantly.get("reason"))
+        elif not instantly.get("sent"):
+            logger.info("marketplace_instantly_not_sent reason=%s", instantly.get("reason"))
+
+        aws_marketplace.log_marketplace_event(
+            {
+                "event": "marketplace_onboarding_complete",
+                "email": email.strip().lower(),
+                "company": company.strip(),
+                "outreach_opt_in": outreach_opt_in,
+                "lead_forwarded": lead_forwarded,
+                "instantly_sent": bool(instantly.get("sent")),
+                "CustomerIdentifier": customer.customer_identifier,
+                "CustomerAWSAccountId": customer.customer_aws_account_id,
+                "ProductCode": customer.product_code,
+            }
+        )
+
+        return _fulfillment_html(
+            aws_marketplace.render_success_page(
+                mcp_url=str(result.get("mcp_url") or ""),
+                claude_instructions=str(result.get("claude_instructions") or ""),
+                email=email.strip().lower(),
+            )
+        )
+
+    # Neither Marketplace token nor onboarding context.
+    return _fulfillment_html(
+        aws_marketplace.render_error_page(
+            "Missing AWS Marketplace registration token. This page is opened automatically after you subscribe in AWS Marketplace."
+        ),
+        status_code=400,
+    )
 
 
 @mcp.custom_route("/.well-known/openai-apps-challenge", methods=["GET"])
