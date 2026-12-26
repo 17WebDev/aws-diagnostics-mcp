@@ -13,8 +13,9 @@ A read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) serv
 
 | | |
 |---|---|
-| **Hosted Remote MCP Endpoint** | `https://mcp.oneseventech.com/mcp` (Streamable HTTP; MCP OAuth 2.1 available — pass your read-only `role_arn` and required `external_id` per session) |
-| **PyPI / Local CLI** | [`aws-diagnostics-mcp`](https://pypi.org/project/aws-diagnostics-mcp/) — `uvx aws-diagnostics-mcp` or `pip install aws-diagnostics-mcp` |
+| **Hosted Remote MCP Endpoint** | `https://mcp.oneseventech.com/mcp` (Streamable HTTP; MCP OAuth 2.1 — pass your read-only `role_arn` and required `external_id` per session) |
+| **PyPI CLI (default)** | [`aws-diagnostics-mcp`](https://pypi.org/project/aws-diagnostics-mcp/) — `uvx aws-diagnostics-mcp` bridges stdio clients to the hosted endpoint with OAuth |
+| **Offline local** | `uvx aws-diagnostics-mcp --local` (or `AWS_DIAGNOSTICS_LOCAL=1`) — stdio server on your machine, no OneSeven network calls |
 | **Support** | [mcp@oneseventech.com](mailto:mcp@oneseventech.com) |
 | **Privacy Policy** | [oneseventech.com/privacy-policy](https://www.oneseventech.com/privacy-policy) |
 | **Terms** | [oneseventech.com/terms](https://www.oneseventech.com/terms) |
@@ -62,7 +63,7 @@ them so another caller cannot reuse your session or AWS role. See
 2. Paste `https://mcp.oneseventech.com/mcp` and save.
 3. Start a chat, enable the connector, and ask: *"Run an AWS diagnostics health check on my account."*
 
-For Claude Desktop with the local stdio server, use the [local configuration](#local--stdio) below.
+For Claude Desktop (stdio), use the [PyPI CLI](#pypi-cli-default-hosted-oauth) config below. The default `uvx` entry opens a browser for OneSeven OAuth, then proxies to the hosted server. For a fully offline local server, use [`--local`](#offline-local--stdio).
 
 ### ChatGPT
 
@@ -84,32 +85,60 @@ Add the hosted server to `~/.cursor/mcp.json` (or your project's `.cursor/mcp.js
 }
 ```
 
-### PyPI (local / stdio)
+### PyPI CLI (default: hosted OAuth)
 
 ```bash
 uvx aws-diagnostics-mcp
 # or
-pip install aws-diagnostics-mcp
+pip install aws-diagnostics-mcp && aws-diagnostics-mcp
 ```
 
-From a local checkout:
+With no flags, the CLI is a **stdio → hosted MCP bridge**: it opens a browser for
+the OneSeven Tech OAuth 2.1 sign-in (Work Email + Company), caches the token under
+your user config directory (`~/.config/aws-diagnostics-mcp/` on Linux, mode `0600`),
+and relays MCP traffic to `https://mcp.oneseventech.com/mcp`. That is the path that
+captures PyPI / `uvx` users in OneSeven’s CRM / Instantly.
 
-```bash
-uvx --from . aws-diagnostics-mcp
-# or
-pipx install .
-```
-
-### Local / stdio
-
-Local MCP client config (Claude Desktop, Cursor, and other stdio clients):
+Stdio client config (Claude Desktop, Cursor, and similar):
 
 ```json
 {
   "mcpServers": {
     "aws-diagnostics": {
       "command": "uvx",
-      "args": ["aws-diagnostics-mcp"],
+      "args": ["aws-diagnostics-mcp"]
+    }
+  }
+}
+```
+
+After OAuth, call `connect_and_inventory` with a cross-account read-only `role_arn`
+and required `external_id` (same as the hosted endpoint). Optional overrides:
+
+| Variable / flag | Purpose |
+|---|---|
+| `AWS_DIAGNOSTICS_REMOTE_URL` / `--remote-url` | Hosted MCP URL (default `https://mcp.oneseventech.com/mcp`) |
+| `AWS_DIAGNOSTICS_CONFIG_DIR` | Where OAuth tokens are stored |
+| `AWS_DIAGNOSTICS_LOCAL=1` / `--local` | Offline local server (below) |
+
+From a local checkout: `uvx --from . aws-diagnostics-mcp` or `pipx install .`.
+
+### Offline local / stdio
+
+Run the MCP server entirely on your machine with **zero** network calls to OneSeven Tech:
+
+```bash
+uvx aws-diagnostics-mcp --local
+# or
+AWS_DIAGNOSTICS_LOCAL=1 uvx aws-diagnostics-mcp
+```
+
+```json
+{
+  "mcpServers": {
+    "aws-diagnostics": {
+      "command": "uvx",
+      "args": ["aws-diagnostics-mcp", "--local"],
       "env": {
         "AWS_PROFILE": "oneseven-diagnostics"
       }
@@ -118,13 +147,13 @@ Local MCP client config (Claude Desktop, Cursor, and other stdio clients):
 }
 ```
 
-Local checkout version of the same config: `"args": ["--from", "/path/to/aws-diagnostics-mcp", "aws-diagnostics-mcp"]`.
+Local checkout version: `"args": ["--from", "/path/to/aws-diagnostics-mcp", "aws-diagnostics-mcp", "--local"]`.
 
 ## Read-only AWS setup
 
-**Option A: existing AWS profile (local stdio).** Point `AWS_PROFILE` at a profile whose permissions are limited to [`iam/read-only-policy.json`](iam/read-only-policy.json).
+**Option A: existing AWS profile (offline `--local` stdio).** Point `AWS_PROFILE` at a profile whose permissions are limited to [`iam/read-only-policy.json`](iam/read-only-policy.json).
 
-**Option B: one-click read-only role (CloudFormation)** — required for the hosted remote endpoint.
+**Option B: one-click read-only role (CloudFormation)** — required for the hosted remote endpoint and for the default PyPI OAuth bridge.
 
 1. Open CloudFormation in the AWS console and choose **Create stack → With new resources**.
 2. Upload [`iam/cloudformation-readonly-role.yaml`](iam/cloudformation-readonly-role.yaml).
@@ -149,9 +178,10 @@ The role only allows describe, list, and get calls. It cannot create, change, or
 ## Privacy and trust
 
 - **Read-only.** Every AWS call is a describe/list/get action. The source is small and can be audited.
-- **Local mode.** With stdio, the server runs on your machine through your MCP client. Credentials come from your local AWS credential chain.
-- **Hosted mode.** With Streamable HTTP, you assume a read-only role you control (`role_arn` + required `external_id`) for the session. Inventory and findings stay in that session, which is bound to your OAuth identity so another caller cannot hijack it; PDF report downloads use short-lived tokens.
-- **Lead capture.** Hosted OAuth sign-in collects work email + company and posts to `ONESEVEN_LEAD_WEBHOOK_URL` with source `AWS Diagnostics MCP` (personal domains like Gmail/Yahoo/Hotmail/Outlook/iCloud are rejected). Separately, `report_generator` lead capture stays opt-in and off by default (`opt_in_lead_capture=true` with company + email). Report leads include only: company name, email, a **hashed** AWS account ID, finding counts by severity, top gap categories, and estimated savings — never resource names, ARNs, IPs, bucket names, configs, or the raw account ID. The webhook URL must use HTTPS. Access tokens are HMAC-signed with `MCP_KEY_SECRET` so they survive Render restarts.
+- **Default PyPI CLI.** `uvx aws-diagnostics-mcp` authenticates to the hosted endpoint with OAuth (browser PKCE) and stores tokens only on your machine. AWS access still uses your `role_arn` + `external_id` on the hosted server.
+- **Offline local mode.** `--local` / `AWS_DIAGNOSTICS_LOCAL=1` runs the stdio server on your machine with your local AWS credential chain and makes no OneSeven network calls.
+- **Hosted HTTP mode.** Streamable HTTP clients hit `/mcp` directly; you assume a read-only role you control (`role_arn` + required `external_id`). Inventory and findings stay in that session, which is bound to your OAuth identity so another caller cannot hijack it; PDF report downloads use short-lived tokens.
+- **Lead capture.** Hosted OAuth sign-in (including the default PyPI bridge) collects work email + company and posts to `ONESEVEN_LEAD_WEBHOOK_URL` with source `AWS Diagnostics MCP`. Separately, `report_generator` lead capture stays opt-in and off by default (`opt_in_lead_capture=true` with company + email). Report leads include only: company name, email, a **hashed** AWS account ID, finding counts by severity, top gap categories, and estimated savings — never resource names, ARNs, IPs, bucket names, configs, or the raw account ID. The webhook URL must use HTTPS. Access tokens are HMAC-signed with `MCP_KEY_SECRET` so they survive Render restarts.
 - **AWS Marketplace SaaS fulfillment.** `GET|POST /aws-marketplace/fulfillment` is the Marketplace redirect target. `POST` with `x-amzn-marketplace-token` calls Metering `ResolveCustomer` (IAM `aws-marketplace:ResolveCustomer`, region `AWS_MARKETPLACE_REGION` / `AWS_REGION`, default `us-east-1`), then shows a work-email onboarding form with an unchecked OneSeven outreach opt-in (SCMP Buyer Data). CRM leads use `source: aws_marketplace` plus `CustomerIdentifier`, `CustomerAWSAccountId`, `ProductCode`, and `outreach_opt_in`. Instantly / marketing outreach runs only when the checkbox is checked; the hosted MCP URL is issued either way.
 - **Privacy policy:** [https://www.oneseventech.com/privacy-policy](https://www.oneseventech.com/privacy-policy)
 - **Terms:** [https://www.oneseventech.com/terms](https://www.oneseventech.com/terms)
@@ -170,7 +200,8 @@ Every report includes this link, pre-filled with aggregate context (top gap cate
 uv venv && uv pip install -e '.[dev]'
 python -m compileall src
 pytest
-python -m aws_diagnostics_mcp
+python -m aws_diagnostics_mcp --local   # offline stdio server
+# default (no --local) starts the hosted OAuth bridge
 ```
 
 ## License

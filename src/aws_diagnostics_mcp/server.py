@@ -1,12 +1,16 @@
 """MCP server entry point for the OneSeven Tech AWS Diagnostics MCP.
 
-Transports:
-- ``stdio`` (default): local use from Claude Desktop, Cursor, etc. Unchanged.
-- ``streamable-http``: hosted remote use (e.g. Render / App Runner). Serves MCP at
-  ``/mcp``, a health check at ``GET /health``, email-for-key lead capture at
-  ``POST /api/keys``, AWS Marketplace SaaS fulfillment at
-  ``GET|POST /aws-marketplace/fulfillment``, OpenAI domain verification at
-  ``GET /.well-known/openai-apps-challenge``, MCP OAuth 2.1 discovery + login at
+CLI modes (see ``cli.parse_args``):
+- **Default (PyPI / ``uvx``):** stdio ↔ hosted Streamable HTTP bridge to
+  ``https://mcp.oneseventech.com/mcp`` with OAuth 2.1 (browser PKCE). Override
+  the URL with ``AWS_DIAGNOSTICS_REMOTE_URL`` / ``--remote-url``.
+- **``--local`` / ``AWS_DIAGNOSTICS_LOCAL=1``:** offline local FastMCP stdio
+  server (no OneSeven network calls; local AWS credential chain).
+- **``--transport streamable-http`` / ``MCP_TRANSPORT=streamable-http``:**
+  hosted remote HTTP server (Render / Docker). Serves MCP at ``/mcp``, health
+  at ``GET /health``, email-for-key at ``POST /api/keys``, AWS Marketplace
+  fulfillment at ``GET|POST /aws-marketplace/fulfillment``, OpenAI domain
+  verification at ``GET /.well-known/openai-apps-challenge``, MCP OAuth 2.1 at
   ``/.well-known/oauth-*`` and ``/oauth/*``, and short-lived report downloads
   at ``GET /reports/<token>.pdf``. Remote mode requires each user to supply a
   cross-account read-only ``role_arn`` (unless ``demo_mode=True``).
@@ -21,13 +25,13 @@ is logged on every tool call.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import functools
 import inspect
 import json
 import logging
 import os
+import sys
 import time
 from collections.abc import Callable
 from typing import Any
@@ -1173,45 +1177,65 @@ def streamable_http_app():
     return McpOAuthGate(mcp.streamable_http_app())
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(prog="aws-diagnostics-mcp", description="OneSeven Tech AWS Diagnostics MCP server")
-    parser.add_argument(
-        "--transport", choices=["stdio", "streamable-http"],
-        default=os.environ.get("MCP_TRANSPORT", "stdio"),
-        help="stdio (default, local) or streamable-http (hosted remote)",
-    )
-    parser.add_argument("--host", default=os.environ.get("MCP_HOST", "0.0.0.0"), help="Bind host for streamable-http")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")), help="Port for streamable-http")
-    args = parser.parse_args()
+def _run_http_server(*, host: str, port: int) -> None:
+    """Run the hosted Streamable HTTP server (Render / Docker path)."""
+    os.environ["MCP_REMOTE_MODE"] = "1"
+    # Re-resolve after setting remote mode: FastMCP was constructed at import
+    # time (often before CLI flags), and session manager reads this once.
+    mcp.settings.transport_security = transport_security_settings()
+    mcp.settings.host = host
+    mcp.settings.port = port
+    mcp.settings.streamable_http_path = "/mcp"
+    # Use our gated ASGI app so MCP_REQUIRE_OAUTH can enforce Bearer auth
+    # (FastMCP's built-in auth always requires tokens; we keep the gate optional).
+    import uvicorn
 
-    if args.transport == "streamable-http":
-        os.environ["MCP_REMOTE_MODE"] = "1"
-        # Re-resolve after setting remote mode: FastMCP was constructed at import
-        # time (often before CLI flags), and session manager reads this once.
-        mcp.settings.transport_security = transport_security_settings()
-        mcp.settings.host = args.host
-        mcp.settings.port = args.port
-        mcp.settings.streamable_http_path = "/mcp"
-        # Use our gated ASGI app so MCP_REQUIRE_OAUTH can enforce Bearer auth
-        # (FastMCP's built-in auth always requires tokens; we keep the gate optional).
-        import uvicorn
+    async def _run() -> None:
+        config = uvicorn.Config(
+            streamable_http_app(),
+            host=mcp.settings.host,
+            port=mcp.settings.port,
+            log_level=mcp.settings.log_level.lower(),
+        )
+        server = uvicorn.Server(config)
+        await server.serve()
 
-        async def _run() -> None:
-            config = uvicorn.Config(
-                streamable_http_app(),
-                host=mcp.settings.host,
-                port=mcp.settings.port,
-                log_level=mcp.settings.log_level.lower(),
-            )
-            server = uvicorn.Server(config)
-            await server.serve()
+    anyio.run(_run)
 
-        anyio.run(_run)
-    else:
-        # stdio stays local unless explicitly forced into remote rules.
-        if not _env_flag("MCP_REMOTE_MODE"):
-            os.environ.pop("MCP_REMOTE_MODE", None)
-        mcp.run()
+
+def _run_local_stdio() -> None:
+    """Run the offline local FastMCP stdio server."""
+    # stdio stays local unless explicitly forced into remote rules.
+    if not _env_flag("MCP_REMOTE_MODE"):
+        os.environ.pop("MCP_REMOTE_MODE", None)
+    mcp.run()
+
+
+def _run_hosted_bridge(remote_url: str) -> None:
+    """Proxy local stdio MCP clients to the hosted OAuth-protected endpoint."""
+    from .hosted_bridge import BridgeError, run_hosted_bridge
+
+    try:
+        anyio.run(run_hosted_bridge, remote_url)
+    except BridgeError as exc:
+        print(f"aws-diagnostics-mcp: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from exc
+
+
+def main(argv: list[str] | None = None) -> None:
+    from .cli import RunMode, parse_args
+
+    config = parse_args(argv)
+
+    if config.mode == RunMode.HTTP_SERVER:
+        _run_http_server(host=config.host, port=config.port)
+        return
+
+    if config.mode == RunMode.LOCAL:
+        _run_local_stdio()
+        return
+
+    _run_hosted_bridge(config.remote_url)
 
 
 if __name__ == "__main__":
