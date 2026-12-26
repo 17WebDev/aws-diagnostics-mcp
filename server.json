@@ -3,7 +3,7 @@
   "name": "io.github.17WebDev/aws-diagnostics-mcp",
   "title": "OneSeven AWS Diagnostics",
   "description": "Read-only AWS security, cost, and architecture diagnostics MCP server by OneSeven Tech",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "websiteUrl": "https://oneseventech.com",
   "repository": {
     "url": "https://github.com/17WebDev/aws-diagnostics-mcp",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "aws-diagnostics-mcp",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

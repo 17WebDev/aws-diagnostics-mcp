@@ -37,7 +37,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 logger = logging.getLogger(__name__)
 
-BOTO_CONFIG = Config(retries={"max_attempts": 5, "mode": "standard"}, user_agent_extra="aws-diagnostics-mcp/0.1.1")
+BOTO_CONFIG = Config(retries={"max_attempts": 5, "mode": "standard"}, user_agent_extra="aws-diagnostics-mcp/0.1.2")
 
 # Confused-deputy mitigation: remote AssumeRole must always send ExternalId, and
 # the value must be long enough that guessing/omission is not viable.
