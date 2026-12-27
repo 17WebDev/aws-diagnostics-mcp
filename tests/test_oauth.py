@@ -175,12 +175,15 @@ def test_authorize_page_has_no_free_copy() -> None:
 def _authorize_post(monkeypatch: pytest.MonkeyPatch, email: str, company: str = "Acme") -> tuple[Any, list[dict]]:
     calls: list[dict] = []
 
-    async def fake_forward(em: str, co: str, webhook_url: str | None = None) -> dict:
+    async def fake_forward(
+        em: str, co: str, webhook_url: str | None = None, *, attribution=None
+    ) -> dict:
         calls.append(
             {
                 "email": em,
                 "company": co,
                 "webhook_url": webhook_url,
+                "attribution": attribution,
                 "email_domain_type": oauth.email_domain_type(em),
                 "tags": oauth.lead_tags_for_email(em),
             }
@@ -300,8 +303,17 @@ def test_email_domain_type_classification() -> None:
 def test_authorize_forwards_lead_and_token_pkce(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict] = []
 
-    async def fake_forward(email: str, company: str, webhook_url: str | None = None) -> dict:
-        calls.append({"email": email, "company": company, "webhook_url": webhook_url})
+    async def fake_forward(
+        email: str, company: str, webhook_url: str | None = None, *, attribution=None
+    ) -> dict:
+        calls.append(
+            {
+                "email": email,
+                "company": company,
+                "webhook_url": webhook_url,
+                "attribution": attribution,
+            }
+        )
         return {"sent": True, "status": 200}
 
     async def fake_instantly(*a, **k) -> dict:  # noqa: ARG001
@@ -340,9 +352,12 @@ def test_authorize_forwards_lead_and_token_pkce(monkeypatch: pytest.MonkeyPatch)
     qs = parse_qs(parsed.query)
     assert qs["state"] == ["state-abc"]
     assert qs["code"][0]
-    assert calls == [
-        {"email": "ops@oneseventech.com", "company": "OneSeven Tech", "webhook_url": None}
-    ]
+    assert len(calls) == 1
+    assert calls[0]["email"] == "ops@oneseventech.com"
+    assert calls[0]["company"] == "OneSeven Tech"
+    assert calls[0]["webhook_url"] is None
+    assert calls[0]["attribution"] is not None
+    assert calls[0]["attribution"].client_name == "Pytest MCP Client"
 
     token_body = (
         f"grant_type=authorization_code&code={qs['code'][0]}"
