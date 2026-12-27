@@ -352,8 +352,10 @@ def test_authorize_disposable_email_rejected(monkeypatch: pytest.MonkeyPatch) ->
 def test_authorize_personal_email_skips_crm_and_instantly(monkeypatch: pytest.MonkeyPatch) -> None:
     results: list[dict] = []
 
-    async def crm(email: str, company: str, webhook_url: str | None = None):  # noqa: ARG001
-        out = oauth.forward_oauth_lead(email, company)
+    async def crm(
+        email: str, company: str, webhook_url: str | None = None, *, attribution=None
+    ):  # noqa: ARG001
+        out = oauth.forward_oauth_lead(email, company, attribution=attribution)
         results.append(out)
         return out
 
@@ -499,7 +501,9 @@ def test_forward_oauth_lead_uses_short_timeout(monkeypatch: pytest.MonkeyPatch) 
 def test_authorize_uses_async_forwards_not_threadpool(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[str] = []
 
-    async def crm(email: str, company: str, webhook_url: str | None = None):  # noqa: ARG001
+    async def crm(
+        email: str, company: str, webhook_url: str | None = None, *, attribution=None
+    ):  # noqa: ARG001
         seen.append("crm-async")
         return {"sent": True, "status": 200}
 

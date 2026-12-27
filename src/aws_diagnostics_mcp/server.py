@@ -46,6 +46,11 @@ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, R
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import aws_marketplace, keys, oauth, state
+from .attribution import (
+    collect_attribution,
+    headers_from_request,
+    request_landing_url,
+)
 from .present import present_tool_result
 from .security import (
     CSRF_COOKIE_NAME,
@@ -374,11 +379,18 @@ async def api_keys_create(request: Request) -> Response:
             headers={**cors, "Retry-After": "60"},
         )
 
+    attribution = collect_attribution(
+        headers=headers_from_request(request),
+        query=dict(request.query_params),
+        body=payload,
+    )
+    page = attribution.page or str(payload.get("page") or "").strip()
+
     # Issue key without blocking the event loop on CRM; forward asynchronously.
     result = keys.issue_key(
         email=email,
         company=str(payload.get("company") or ""),
-        page=str(payload.get("page") or ""),
+        page=page,
         hp=str(payload.get("hp") or ""),
         forward=False,
     )
@@ -386,7 +398,8 @@ async def api_keys_create(request: Request) -> Response:
         fwd = await keys.forward_lead_async(
             email=email.strip(),
             company=str(payload.get("company") or "").strip(),
-            page=str(payload.get("page") or "").strip(),
+            page=page,
+            attribution=attribution,
         )
         lead_forwarded = bool(fwd.get("sent"))
         result["lead_forwarded"] = lead_forwarded
@@ -795,9 +808,11 @@ async def oauth_authorize(request: Request) -> Response:
     """Branded Email + Company sign-in; issues a short-lived auth code."""
     if request.method == "GET":
         params = _authorize_params_from_mapping(request.query_params)
+        form_params: dict[str, str] = {}
     else:
         form = await request.form()
         params = _authorize_params_from_mapping(form)
+        form_params = params
 
     client_id = (params.get("client_id") or "").strip()
     redirect_uri = (params.get("redirect_uri") or "").strip()
@@ -812,6 +827,36 @@ async def oauth_authorize(request: Request) -> Response:
 
     csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
     csrf_token = csrf_cookie if csrf_cookie else issue_csrf_token()
+
+    # Resolve client early so attribution can include registered client_name.
+    client = oauth.get_client(client_id) if client_id else None
+    client_name = str((client or {}).get("client_name") or "") if client else ""
+
+    req_headers = headers_from_request(request)
+    if request.method == "GET":
+        landing = request_landing_url(
+            scheme=request.url.scheme,
+            host=request.headers.get("host") or request.url.netloc,
+            path=request.url.path,
+            query=dict(request.query_params),
+        )
+        attribution = collect_attribution(
+            headers=req_headers,
+            query=dict(request.query_params),
+            landing_url=landing,
+            client_id=client_id or None,
+            client_name=client_name or None,
+            prefer_form=False,
+        )
+    else:
+        attribution = collect_attribution(
+            headers=req_headers,
+            form=form_params,
+            query={},
+            client_id=client_id or None,
+            client_name=client_name or None,
+            prefer_form=True,
+        )
 
     def page(errors: list[str] | None = None, *, status_code: int = 200) -> HTMLResponse:
         resp = HTMLResponse(
@@ -828,6 +873,7 @@ async def oauth_authorize(request: Request) -> Response:
                 company=company,
                 errors=errors,
                 csrf_token=csrf_token,
+                attribution=attribution,
             ),
             status_code=status_code,
             headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
@@ -858,7 +904,6 @@ async def oauth_authorize(request: Request) -> Response:
     if code_challenge_method.upper() != "S256":
         return page(["code_challenge_method must be S256."])
 
-    client = oauth.get_client(client_id)
     if client is None:
         # Do not echo client_id / other query params (reflected XSS / info leak).
         return safe_error("Unknown or unregistered OAuth client. Register via /oauth/register first.")
@@ -892,7 +937,7 @@ async def oauth_authorize(request: Request) -> Response:
 
     # Non-blocking CRM + Instantly forwards (short httpx timeouts; gated for work emails).
     lead, instantly = await asyncio.gather(
-        oauth.forward_oauth_lead_async(email, company),
+        oauth.forward_oauth_lead_async(email, company, attribution=attribution),
         oauth.forward_instantly_lead_async(email, company),
     )
     if not lead.get("sent"):

@@ -165,7 +165,12 @@ def test_successful_key_issuance_forwards_lead_and_returns_mcp_url(
     assert "Settings -> Connectors" in body["claude_instructions"]
     assert body["key"] in body["claude_instructions"]
     assert body["lead_forwarded"] is True
-    assert forwarded == [{"email": "platform@acme.io", "company": "Acme Corp", "page": "/mcp/aws-diagnostics"}]
+    assert len(forwarded) == 1
+    assert forwarded[0]["email"] == "platform@acme.io"
+    assert forwarded[0]["company"] == "Acme Corp"
+    assert forwarded[0]["page"] == "/mcp/aws-diagnostics"
+    assert "attribution" in forwarded[0]
+
     logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip().startswith("{")]
     assert any(
         e.get("event") == "mcp_key_issued"

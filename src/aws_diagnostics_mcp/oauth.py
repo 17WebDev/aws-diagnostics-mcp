@@ -32,6 +32,12 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from .attribution import (
+    LeadAttribution,
+    attribution_form_fields,
+    attribution_source_page,
+    merge_notes,
+)
 from .security import (
     DEFAULT_MAX_AUTH_CODES,
     DEFAULT_MAX_CLIENTS,
@@ -517,20 +523,30 @@ def claims_from_authorization_header(authorization: str | None) -> AccessTokenCl
     return verify_access_token(token)
 
 
-def oauth_lead_payload(email: str, company: str) -> dict[str, Any]:
+def oauth_lead_payload(
+    email: str,
+    company: str,
+    *,
+    attribution: LeadAttribution | None = None,
+) -> dict[str, Any]:
     """JSON body POSTed to ONESEVEN_LEAD_WEBHOOK_URL for OAuth sign-in leads."""
     email = normalize_email(email)
     company = company.strip()
     domain_type = email_domain_type(email)
     tags = lead_tags_for_email(email)
-    return {
+    base_notes = f"[{domain_type}] MCP OAuth 2.1 sign-in (Email + Company)."
+    payload: dict[str, Any] = {
         "email": email,
         "company": company,
         "source": OAUTH_LEAD_SOURCE,
         "email_domain_type": domain_type,
         "tags": tags,
-        "notes": f"[{domain_type}] MCP OAuth 2.1 sign-in (Email + Company).",
+        "notes": merge_notes(base_notes, attribution) if attribution else base_notes,
     }
+    source_page = attribution_source_page(attribution) if attribution else ""
+    if source_page:
+        payload["page"] = source_page
+    return payload
 
 
 def log_oauth_event(payload: dict[str, Any]) -> None:
@@ -539,14 +555,21 @@ def log_oauth_event(payload: dict[str, Any]) -> None:
     print(line, file=sys.stdout, flush=True)
 
 
-def _oauth_lead_skip_result(email: str, company: str, reason: str) -> dict[str, Any]:
-    payload = oauth_lead_payload(email, company)
+def _oauth_lead_skip_result(
+    email: str,
+    company: str,
+    reason: str,
+    *,
+    attribution: LeadAttribution | None = None,
+) -> dict[str, Any]:
+    payload = oauth_lead_payload(email, company, attribution=attribution)
     return {
         "sent": False,
         "skipped": True,
         "reason": reason,
         "email_domain_type": payload["email_domain_type"],
         "tags": list(payload["tags"]),
+        "payload": payload,
     }
 
 
@@ -574,7 +597,13 @@ def _parse_oauth_lead_response(
     return result
 
 
-def forward_oauth_lead(email: str, company: str, webhook_url: str | None = None) -> dict[str, Any]:
+def forward_oauth_lead(
+    email: str,
+    company: str,
+    webhook_url: str | None = None,
+    *,
+    attribution: LeadAttribution | None = None,
+) -> dict[str, Any]:
     """POST the OAuth sign-in lead to the OneSeven CRM webhook (sync, short timeout)."""
     if not lead_webhook_allowed(email):
         log_oauth_event(
@@ -584,11 +613,13 @@ def forward_oauth_lead(email: str, company: str, webhook_url: str | None = None)
                 "email": normalize_email(email),
             }
         )
-        return _oauth_lead_skip_result(email, company, "unverified_or_non_work_email")
+        return _oauth_lead_skip_result(
+            email, company, "unverified_or_non_work_email", attribution=attribution
+        )
     url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
     if not url.startswith("https://"):
         return {"sent": False, "reason": "Lead webhook must use HTTPS."}
-    payload = oauth_lead_payload(email, company)
+    payload = oauth_lead_payload(email, company, attribution=attribution)
     log_oauth_event(
         {
             "event": "oauth_lead_forward",
@@ -596,13 +627,17 @@ def forward_oauth_lead(email: str, company: str, webhook_url: str | None = None)
             "company": payload["company"],
             "email_domain_type": payload["email_domain_type"],
             "tags": payload["tags"],
+            "page": payload.get("page"),
+            "attribution": attribution_notes_log(attribution),
         }
     )
     try:
         status, raw = http_post_json(
             url, payload, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS
         )
-        return _parse_oauth_lead_response(payload, status, raw)
+        result = _parse_oauth_lead_response(payload, status, raw)
+        result["payload"] = payload
+        return result
     except Exception as exc:
         logger.warning("OAuth lead webhook failed: %s", type(exc).__name__)
         return {
@@ -610,11 +645,16 @@ def forward_oauth_lead(email: str, company: str, webhook_url: str | None = None)
             "reason": f"Webhook failed ({type(exc).__name__}).",
             "email_domain_type": payload["email_domain_type"],
             "tags": list(payload["tags"]),
+            "payload": payload,
         }
 
 
 async def forward_oauth_lead_async(
-    email: str, company: str, webhook_url: str | None = None
+    email: str,
+    company: str,
+    webhook_url: str | None = None,
+    *,
+    attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
     """Non-blocking CRM lead forward (httpx.AsyncClient, short timeout)."""
     if not lead_webhook_allowed(email):
@@ -625,11 +665,13 @@ async def forward_oauth_lead_async(
                 "email": normalize_email(email),
             }
         )
-        return _oauth_lead_skip_result(email, company, "unverified_or_non_work_email")
+        return _oauth_lead_skip_result(
+            email, company, "unverified_or_non_work_email", attribution=attribution
+        )
     url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
     if not url.startswith("https://"):
         return {"sent": False, "reason": "Lead webhook must use HTTPS."}
-    payload = oauth_lead_payload(email, company)
+    payload = oauth_lead_payload(email, company, attribution=attribution)
     log_oauth_event(
         {
             "event": "oauth_lead_forward",
@@ -637,13 +679,17 @@ async def forward_oauth_lead_async(
             "company": payload["company"],
             "email_domain_type": payload["email_domain_type"],
             "tags": payload["tags"],
+            "page": payload.get("page"),
+            "attribution": attribution_notes_log(attribution),
         }
     )
     try:
         status, raw = await http_post_json_async(
             url, payload, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS
         )
-        return _parse_oauth_lead_response(payload, status, raw)
+        result = _parse_oauth_lead_response(payload, status, raw)
+        result["payload"] = payload
+        return result
     except Exception as exc:
         logger.warning("OAuth lead webhook failed: %s", type(exc).__name__)
         return {
@@ -651,7 +697,32 @@ async def forward_oauth_lead_async(
             "reason": f"Webhook failed ({type(exc).__name__}).",
             "email_domain_type": payload["email_domain_type"],
             "tags": list(payload["tags"]),
+            "payload": payload,
         }
+
+
+def attribution_notes_log(attribution: LeadAttribution | None) -> dict[str, str] | None:
+    """Compact attribution dict for structured logs (no secrets)."""
+    if attribution is None or not attribution.has_any():
+        return None
+    out: dict[str, str] = {}
+    for key in (
+        "referrer",
+        "landing_page",
+        "user_agent",
+        "client_id",
+        "client_name",
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_content",
+        "utm_term",
+        "page",
+    ):
+        value = getattr(attribution, key)
+        if value:
+            out[key] = value
+    return out or None
 
 
 def instantly_credentials() -> tuple[str, str] | None:
@@ -877,6 +948,7 @@ def render_authorize_page(
     company: str = "",
     errors: list[str] | None = None,
     csrf_token: str = "",
+    attribution: LeadAttribution | None = None,
 ) -> str:
     """OneSeven Tech branded dark-mode Email + Company sign-in screen."""
     err_html = ""
@@ -885,7 +957,7 @@ def render_authorize_page(
         err_html = f'<ul class="errors" role="alert">{items}</ul>'
 
     def hidden(name: str, value: str | None) -> str:
-        if value is None:
+        if value is None or value == "":
             return ""
         return f'<input type="hidden" name="{html_escape(name)}" value="{html_escape(value)}" />'
 
@@ -897,6 +969,9 @@ def render_authorize_page(
         f'tabindex="-1" autocomplete="off" value="" />'
         f"</div>"
     )
+
+    attr_fields = attribution_form_fields(attribution) if attribution else {}
+    attribution_html = "".join(hidden(name, value) for name, value in attr_fields.items())
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1031,6 +1106,7 @@ def render_authorize_page(
       {hidden("scope", scope)}
       {hidden("resource", resource)}
       {hidden(CSRF_FORM_FIELD, csrf_token or None)}
+      {attribution_html}
       {honeypot_html}
       <label for="email">Work Email</label>
       <input id="email" name="email" type="email" required placeholder="you@company.com" value="{html_escape(email)}" />

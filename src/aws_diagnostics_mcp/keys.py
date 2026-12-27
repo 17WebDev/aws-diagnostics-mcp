@@ -26,6 +26,11 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode
 
+from .attribution import (
+    LeadAttribution,
+    attribution_source_page,
+    merge_notes,
+)
 from .security import (
     DEFAULT_MAX_ISSUED_KEYS,
     DEFAULT_MAX_SESSION_TO_KEY,
@@ -272,53 +277,87 @@ def mark_lead_forwarded(key: str, forwarded: bool) -> None:
             record.lead_forwarded = forwarded
 
 
-def forward_lead(*, email: str, company: str, page: str = "") -> dict[str, Any]:
-    if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
-        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
-    url = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
-    if not str(url).startswith("https://"):
-        return {"sent": False, "reason": "Lead webhook must use HTTPS."}
+def email_key_lead_payload(
+    *,
+    email: str,
+    company: str,
+    page: str = "",
+    attribution: LeadAttribution | None = None,
+) -> dict[str, Any]:
+    """JSON body POSTed to ONESEVEN_LEAD_WEBHOOK_URL for email-for-key leads."""
     payload: dict[str, Any] = {
         "email": email,
         "company": company,
         "source": LEAD_SOURCE,
     }
-    if page:
-        payload["page"] = page
+    source_page = page or (attribution_source_page(attribution) if attribution else "")
+    if source_page:
+        payload["page"] = source_page
+    notes = merge_notes("", attribution) if attribution else ""
+    if notes:
+        payload["notes"] = notes
+    return payload
+
+
+def forward_lead(
+    *,
+    email: str,
+    company: str,
+    page: str = "",
+    attribution: LeadAttribution | None = None,
+) -> dict[str, Any]:
+    if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
+        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
+    url = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
+    if not str(url).startswith("https://"):
+        return {"sent": False, "reason": "Lead webhook must use HTTPS."}
+    payload = email_key_lead_payload(
+        email=email, company=company, page=page, attribution=attribution
+    )
     try:
         status, _raw = http_post_json(
             url, payload, timeout=LEAD_FORWARD_TIMEOUT_SECONDS
         )
         if 200 <= status < 300:
-            return {"sent": True, "status": status}
-        return {"sent": False, "reason": f"Webhook HTTP {status}"}
+            return {"sent": True, "status": status, "payload": payload}
+        return {"sent": False, "reason": f"Webhook HTTP {status}", "payload": payload}
     except Exception as exc:
-        return {"sent": False, "reason": f"Webhook failed ({type(exc).__name__})."}
+        return {
+            "sent": False,
+            "reason": f"Webhook failed ({type(exc).__name__}).",
+            "payload": payload,
+        }
 
 
-async def forward_lead_async(*, email: str, company: str, page: str = "") -> dict[str, Any]:
+async def forward_lead_async(
+    *,
+    email: str,
+    company: str,
+    page: str = "",
+    attribution: LeadAttribution | None = None,
+) -> dict[str, Any]:
     """Non-blocking CRM forward for /api/keys (short timeout)."""
     if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
         return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
     url = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
     if not str(url).startswith("https://"):
         return {"sent": False, "reason": "Lead webhook must use HTTPS."}
-    payload: dict[str, Any] = {
-        "email": email,
-        "company": company,
-        "source": LEAD_SOURCE,
-    }
-    if page:
-        payload["page"] = page
+    payload = email_key_lead_payload(
+        email=email, company=company, page=page, attribution=attribution
+    )
     try:
         status, _raw = await http_post_json_async(
             url, payload, timeout=LEAD_FORWARD_TIMEOUT_SECONDS
         )
         if 200 <= status < 300:
-            return {"sent": True, "status": status}
-        return {"sent": False, "reason": f"Webhook HTTP {status}"}
+            return {"sent": True, "status": status, "payload": payload}
+        return {"sent": False, "reason": f"Webhook HTTP {status}", "payload": payload}
     except Exception as exc:
-        return {"sent": False, "reason": f"Webhook failed ({type(exc).__name__})."}
+        return {
+            "sent": False,
+            "reason": f"Webhook failed ({type(exc).__name__}).",
+            "payload": payload,
+        }
 
 
 def get_key(key: str | None) -> IssuedKey | None:
