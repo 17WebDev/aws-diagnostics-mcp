@@ -463,6 +463,34 @@
       '<div class="section-label">Findings</div>' + findingsTable(data.findings);
   }
 
+  function renderMigration(data) {
+    if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
+    var k = data.kpis || {};
+    var boxes =
+      '<div class="kpi-grid">' +
+        kpiBox("Readiness score", esc(num(k.readiness_score)) + "/100", { accent: true }) +
+        kpiBox("Band", esc(k.readiness_band || "n/a")) +
+        kpiBox("Legacy EC2", esc(num(k.legacy_ec2_instances))) +
+        kpiBox("Outdated RDS", esc(num(k.outdated_rds_instances))) +
+      "</div>";
+    return header("Cloud Migration Readiness", "Legacy blockers and modernization") + boxes +
+      '<div class="section-label">Findings</div>' + findingsTable(data.findings);
+  }
+
+  function renderFinops(data) {
+    if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
+    var k = data.kpis || {};
+    var boxes =
+      '<div class="kpi-grid">' +
+        kpiBox("Est. monthly savings", esc(money(k.estimated_monthly_savings_usd)), { green: true }) +
+        kpiBox("Idle EIPs / old snaps", esc(num(k.idle_elastic_ips)) + " / " + esc(num(k.old_snapshots))) +
+        kpiBox("Idle load balancers", esc(num(k.idle_load_balancers))) +
+        kpiBox("RI / SP coverage", esc(pct(k.reservation_coverage_pct)) + " / " + esc(pct(k.savings_plans_coverage_pct)), { accent: true }) +
+      "</div>";
+    return header("Cloud Cost / FinOps Audit", "Waste, rightsizing, and commitments") + boxes +
+      '<div class="section-label">Findings</div>' + findingsTable(data.findings);
+  }
+
   function renderReport(data) {
     if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
     var sev = data.severity_counts || {};
@@ -554,6 +582,8 @@
       case "cost": html = renderCost(payload); break;
       case "security": html = renderSecurity(payload); break;
       case "drift": html = renderDrift(payload); break;
+      case "migration": html = renderMigration(payload); break;
+      case "finops": html = renderFinops(payload); break;
       case "report": html = renderReport(payload); break;
       default:
         html = '<div class="error">Unsupported dashboard kind: ' + esc(payload.kind || "unknown") + "</div>";

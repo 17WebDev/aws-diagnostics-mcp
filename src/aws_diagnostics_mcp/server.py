@@ -69,6 +69,8 @@ from .tools import (
     config_drift_checker,
     connect_and_inventory,
     cost_analyzer,
+    finops_cost_auditor,
+    migration_readiness_assessor,
     report_generator,
     security_scanner,
 )
@@ -83,6 +85,8 @@ TOOL_TITLES: dict[str, str] = {
     "cost_analyzer": "Analyze AWS Costs & Waste",
     "security_scanner": "Scan AWS Security Posture",
     "config_drift_checker": "Check AWS Config Drift",
+    "migration_readiness_assessor": "Assess Cloud Migration Readiness",
+    "finops_cost_auditor": "Audit Cloud Cost & FinOps",
     "report_generator": "Generate AWS Diagnostics Report",
 }
 
@@ -91,6 +95,8 @@ TOOL_KINDS: dict[str, str] = {
     "cost_analyzer": "cost",
     "security_scanner": "security",
     "config_drift_checker": "drift",
+    "migration_readiness_assessor": "migration",
+    "finops_cost_auditor": "finops",
     "report_generator": "report",
 }
 
@@ -259,7 +265,8 @@ mcp = FastMCP(
     instructions=(
         "Read-only AWS diagnostics by OneSeven Tech. Run the tools in order: "
         "connect_and_inventory, cost_analyzer, security_scanner, config_drift_checker, "
-        "report_generator. Never send lead data unless the user explicitly opts in."
+        "migration_readiness_assessor, finops_cost_auditor, report_generator. "
+        "Never send lead data unless the user explicitly opts in."
     ),
     stateless_http=False,
     transport_security=transport_security_settings(),
@@ -279,7 +286,15 @@ def dashboard_app() -> str:
     return load_dashboard_html()
 
 
-for _fn in (connect_and_inventory, cost_analyzer, security_scanner, config_drift_checker, report_generator):
+for _fn in (
+    connect_and_inventory,
+    cost_analyzer,
+    security_scanner,
+    config_drift_checker,
+    migration_readiness_assessor,
+    finops_cost_auditor,
+    report_generator,
+):
     _title = TOOL_TITLES[_fn.__name__]
     mcp.tool(
         title=_title,

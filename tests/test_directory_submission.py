@@ -17,6 +17,8 @@ EXPECTED_TITLES = {
     "cost_analyzer": "Analyze AWS Costs & Waste",
     "security_scanner": "Scan AWS Security Posture",
     "config_drift_checker": "Check AWS Config Drift",
+    "migration_readiness_assessor": "Assess Cloud Migration Readiness",
+    "finops_cost_auditor": "Audit Cloud Cost & FinOps",
     "report_generator": "Generate AWS Diagnostics Report",
 }
 

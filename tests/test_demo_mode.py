@@ -1,4 +1,4 @@
-"""Tests for demo_mode across all five diagnostic tools."""
+"""Tests for demo_mode across all seven diagnostic tools."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from aws_diagnostics_mcp.tools import (
     config_drift_checker,
     connect_and_inventory,
     cost_analyzer,
+    finops_cost_auditor,
+    migration_readiness_assessor,
     report_generator,
     security_scanner,
 )
@@ -79,6 +81,32 @@ def test_config_drift_checker_demo_findings() -> None:
     assert result["cloudformation_stacks"] >= 1
     assert any("python3.8" in f["title"] for f in result["findings"])
     assert all(DEMO_LABEL in f["title"] for f in result["findings"])
+    assert "migration_readiness_assessor" in result["next_step"]
+
+
+def test_migration_readiness_assessor_demo_findings() -> None:
+    connect_and_inventory(demo_mode=True)
+    result = migration_readiness_assessor(
+        workload_context={"on_prem_blockers": ["Mainframe COBOL batch"]},
+    )
+    assert result["demo_mode"] is True
+    assert result["findings_count"] >= 4
+    assert result["readiness_score"] is not None
+    assert any("Mainframe" in f["title"] for f in result["findings"])
+    assert all(DEMO_LABEL in f["title"] for f in result["findings"])
+    assert "finops_cost_auditor" in result["next_step"]
+
+
+def test_finops_cost_auditor_demo_findings() -> None:
+    connect_and_inventory(demo_mode=True)
+    result = finops_cost_auditor()
+    assert result["demo_mode"] is True
+    assert result["findings_count"] >= 5
+    assert result["estimated_monthly_savings_usd"] > 0
+    assert result["waste"]["idle_elastic_ips"] >= 1
+    assert result["commitment_discounts"]["savings_plans_coverage_pct"] == 22.0
+    assert all(DEMO_LABEL in f["title"] for f in result["findings"])
+    assert "report_generator" in result["next_step"]
 
 
 def test_full_demo_pipeline_report_markdown_json_pdf(tmp_path: Path) -> None:
@@ -86,7 +114,10 @@ def test_full_demo_pipeline_report_markdown_json_pdf(tmp_path: Path) -> None:
     cost = cost_analyzer()
     sec = security_scanner()
     drift = config_drift_checker()
+    migration = migration_readiness_assessor()
+    finops = finops_cost_auditor()
     assert inv["demo_mode"] and cost["demo_mode"] and sec["demo_mode"] and drift["demo_mode"]
+    assert migration["demo_mode"] and finops["demo_mode"]
 
     out_dir = tmp_path / "reports"
     report = report_generator(output_dir=str(out_dir), formats=["json", "markdown", "pdf"], return_pdf_base64=True)
@@ -110,6 +141,8 @@ def test_full_demo_pipeline_report_markdown_json_pdf(tmp_path: Path) -> None:
     assert saved["account_hash"] == DEMO_ACCOUNT_HASH
     assert saved["book_a_fix_url"].startswith("https://www.oneseventech.com/call")
     assert len(saved["findings"]) >= 10
+    assert "migration_readiness_assessor" in saved["tools_run"]
+    assert "finops_cost_auditor" in saved["tools_run"]
 
     md_path = Path(report["files"]["markdown"])
     md_full = md_path.read_text()
@@ -131,6 +164,8 @@ def test_non_demo_tools_still_require_inventory() -> None:
     assert cost_analyzer()["error"] == "Run connect_and_inventory first."
     assert security_scanner()["error"] == "Run connect_and_inventory first."
     assert config_drift_checker()["error"] == "Run connect_and_inventory first."
+    assert migration_readiness_assessor()["error"] == "Run connect_and_inventory first."
+    assert finops_cost_auditor()["error"] == "Run connect_and_inventory first."
     assert report_generator()["error"].startswith("Run connect_and_inventory")
 
 

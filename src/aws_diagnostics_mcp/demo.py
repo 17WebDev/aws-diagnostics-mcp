@@ -411,3 +411,219 @@ def demo_drift_result() -> ToolResult:
         "untagged_resources": 3,
     }
     return result
+
+
+def demo_migration_result(workload_context: dict[str, Any] | None = None) -> ToolResult:
+    context = workload_context if isinstance(workload_context, dict) else {}
+    result = ToolResult(tool="migration_readiness_assessor")
+    result.findings = [
+        Finding(
+            id="demo-mig-ec2-legacy-i-0demolegacy4444",
+            tool="migration_readiness_assessor",
+            category="legacy_compute",
+            severity=Severity.HIGH,
+            title=f"{DEMO_LABEL} Legacy EC2 instance family m3.large on i-0demolegacy4444",
+            detail="Previous-generation instance families often lack Nitro features (sample).",
+            resource="i-0demolegacy4444",
+            region="us-east-1",
+            recommendation="Plan a migration to current-generation families or containerize onto ECS/Fargate.",
+        ),
+        Finding(
+            id="demo-mig-rds-outdated-demo-prod-postgres",
+            tool="migration_readiness_assessor",
+            category="legacy_database",
+            severity=Severity.HIGH,
+            title=f"{DEMO_LABEL} Outdated RDS engine postgres 12.14 on demo-prod-postgres",
+            detail="Older database engines increase migration risk (sample).",
+            resource="demo-prod-postgres",
+            region="us-east-1",
+            recommendation="Upgrade in place or migrate to Aurora / a supported major version before cutover.",
+        ),
+        Finding(
+            id="demo-mig-uncontainerized-workloads",
+            tool="migration_readiness_assessor",
+            category="modernization_opportunity",
+            severity=Severity.MEDIUM,
+            title=f"{DEMO_LABEL} VM-centric footprint with limited container signals",
+            detail="Sample account shows EC2-heavy workloads that are candidates for ECS/Fargate.",
+            recommendation="Identify 12-factor candidates for container or serverless migration waves.",
+        ),
+        Finding(
+            id="demo-mig-vpc-default-only",
+            tool="migration_readiness_assessor",
+            category="network_readiness",
+            severity=Severity.MEDIUM,
+            title=f"{DEMO_LABEL} Landing-zone networking needs review",
+            detail="Ensure private subnets and controlled egress exist before cutover (sample).",
+            recommendation="Stand up a landing zone (custom VPC, private subnets, NAT/TGW) before cutover.",
+        ),
+    ]
+    for blocker in context.get("on_prem_blockers") or []:
+        result.findings.append(
+            Finding(
+                id=f"demo-mig-onprem-{abs(hash(str(blocker))) % 10_000_000}",
+                tool="migration_readiness_assessor",
+                category="on_prem_blocker",
+                severity=Severity.HIGH,
+                title=f"{DEMO_LABEL} On-prem / legacy blocker: {str(blocker)[:120]}",
+                detail="Caller-supplied workload context (sample).",
+                recommendation="Track this blocker in the migration wave plan and validate exit criteria.",
+            )
+        )
+    result.summary = {
+        "demo_mode": True,
+        "findings_count": len(result.findings),
+        "readiness_score": 58,
+        "readiness_band": "needs_work",
+        "legacy_ec2_instances": 1,
+        "outdated_rds_instances": 1,
+        "outdated_lambda_functions": 1,
+        "running_ec2_instances": 2,
+        "container_signals": 8,
+        "custom_vpcs": 1,
+        "workload_context_provided": bool(context),
+        "workload_context": context,
+        "blockers": [f.model_dump(mode="json") for f in result.findings if f.severity == Severity.HIGH][:10],
+        "modernization_opportunities": [
+            f.model_dump(mode="json")
+            for f in result.findings
+            if f.category in {"modernization_opportunity", "legacy_compute", "legacy_database"}
+        ][:10],
+    }
+    return result
+
+
+def demo_finops_result() -> ToolResult:
+    result = ToolResult(tool="finops_cost_auditor")
+    result.findings = [
+        Finding(
+            id="demo-finops-eip-idle-us-east-1-eipalloc-0demo",
+            tool="finops_cost_auditor",
+            category="cost_waste",
+            severity=Severity.LOW,
+            title=f"{DEMO_LABEL} Unassociated Elastic IP 203.0.113.10",
+            detail="Idle Elastic IPs incur hourly charges (sample).",
+            resource="eipalloc-0demo",
+            region="us-east-1",
+            estimated_monthly_savings_usd=3.65,
+            recommendation="Release unused Elastic IPs or associate them with active resources.",
+        ),
+        Finding(
+            id="demo-finops-snap-old-snap-0demoaged0001",
+            tool="finops_cost_auditor",
+            category="cost_waste",
+            severity=Severity.LOW,
+            title=f"{DEMO_LABEL} Old EBS snapshot snap-0demoaged0001 (180 days, 200 GB)",
+            detail="Snapshot older than 90 days still incurs storage charges (sample).",
+            resource="snap-0demoaged0001",
+            region="us-east-1",
+            estimated_monthly_savings_usd=10.0,
+            recommendation="Verify retention needs, then delete or lifecycle-expire aged snapshots.",
+        ),
+        Finding(
+            id="demo-finops-elb-idle-us-east-1-demo-legacy-elb",
+            tool="finops_cost_auditor",
+            category="cost_waste",
+            severity=Severity.MEDIUM,
+            title=f"{DEMO_LABEL} Idle classic load balancer demo-legacy-elb",
+            detail="No registered instances; classic ELB hourly charges still apply (sample).",
+            resource="demo-legacy-elb",
+            region="us-east-1",
+            estimated_monthly_savings_usd=16.0,
+            recommendation="Delete unused classic load balancers or migrate remaining traffic to ALB/NLB.",
+        ),
+        Finding(
+            id="demo-finops-ec2-underutilized-i-0demoidle3333333",
+            tool="finops_cost_auditor",
+            category="rightsizing",
+            severity=Severity.MEDIUM,
+            title=f"{DEMO_LABEL} Underutilized EC2 i-0demoidle3333333 (c5.2xlarge)",
+            detail="Average CPU 1.8% over the last 14 days (sample).",
+            resource="i-0demoidle3333333",
+            region="us-west-2",
+            estimated_monthly_savings_usd=124.1,
+            recommendation="Downsize, schedule, or move to Spot / Graviton / serverless where appropriate.",
+        ),
+        Finding(
+            id="demo-finops-sp-low-coverage",
+            tool="finops_cost_auditor",
+            category="commitment_discounts",
+            severity=Severity.MEDIUM,
+            title=f"{DEMO_LABEL} Savings Plans coverage only 22.0%",
+            detail="Eligible compute spend is largely outside Savings Plans (sample).",
+            recommendation="Purchase Compute Savings Plans sized to baseline usage after rightsizing.",
+        ),
+        Finding(
+            id="demo-finops-no-budgets",
+            tool="finops_cost_auditor",
+            category="finops_governance",
+            severity=Severity.MEDIUM,
+            title=f"{DEMO_LABEL} No AWS Budgets configured",
+            detail="Without budgets, spend spikes are easy to miss (sample).",
+            recommendation="Create cost and anomaly-oriented budgets with email/SNS alerts.",
+        ),
+        Finding(
+            id="demo-finops-tagging-gaps",
+            tool="finops_cost_auditor",
+            category="finops_governance",
+            severity=Severity.LOW,
+            title=f"{DEMO_LABEL} 3 resources missing cost-allocation tags",
+            detail="i-0demodef22222222; vol-0demoorphan0001; demo-prod-postgres (sample).",
+            recommendation="Require Owner/Environment/CostCenter/Project/Application tags for showback.",
+        ),
+    ]
+    monthly = round(sum(f.estimated_monthly_savings_usd for f in result.findings), 2)
+    prioritized = sorted(
+        [f for f in result.findings if f.estimated_monthly_savings_usd > 0],
+        key=lambda f: (-f.estimated_monthly_savings_usd, f.severity.value),
+    )
+    result.summary = {
+        "demo_mode": True,
+        "findings_count": len(result.findings),
+        "estimated_monthly_savings_usd": monthly,
+        "estimated_annual_savings_usd": round(monthly * 12, 2),
+        "savings_note": f"{DEMO_LABEL} Estimates use approximate on-demand list prices; sample data only.",
+        "waste": {
+            "unattached_ebs": 1,
+            "idle_elastic_ips": 1,
+            "old_snapshots": 1,
+            "idle_load_balancers": 1,
+            "stopped_instances": 1,
+            "underutilized_instances": 1,
+        },
+        "rightsizing_opportunities": [
+            {
+                "resource": "i-0demoidle3333333",
+                "region": "us-west-2",
+                "current_type": "c5.2xlarge",
+                "signal": "low_cpu",
+                "avg_cpu_pct": 1.8,
+                "source": "cloudwatch",
+            }
+        ],
+        "commitment_discounts": {
+            "reservation_coverage_pct": 18.0,
+            "reservation_utilization_pct": 92.0,
+            "savings_plans_coverage_pct": 22.0,
+            "savings_plans_utilization_pct": 88.0,
+        },
+        "governance": {
+            "budgets_configured": 0,
+            "untagged_resources": 3,
+            "cost_allocation_tag_gaps": 3,
+        },
+        "prioritized_savings": [
+            {
+                "priority": n,
+                "title": f.title,
+                "category": f.category,
+                "severity": f.severity.value,
+                "estimated_monthly_savings_usd": f.estimated_monthly_savings_usd,
+                "recommendation": f.recommendation,
+                "resource": f.resource,
+                "region": f.region,
+            }
+            for n, f in enumerate(prioritized[:15], start=1)
+        ],
+    }
+    return result

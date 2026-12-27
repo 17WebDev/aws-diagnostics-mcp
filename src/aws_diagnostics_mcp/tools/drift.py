@@ -46,7 +46,7 @@ def config_drift_checker() -> dict[str, Any]:
             **result.summary,
             "findings": [f.model_dump(mode="json") for f in result.findings],
             "errors": result.errors,
-            "next_step": "Run report_generator.",
+            "next_step": "Run migration_readiness_assessor.",
         }
     conn = get_connection()
     inv = state.INVENTORY
@@ -150,5 +150,5 @@ def config_drift_checker() -> dict[str, Any]:
         **result.summary,
         "findings": [f.model_dump(mode="json") for f in findings],
         "errors": errs,
-        "next_step": "Run report_generator.",
+        "next_step": "Run migration_readiness_assessor.",
     }

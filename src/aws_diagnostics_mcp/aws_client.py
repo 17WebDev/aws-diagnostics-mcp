@@ -48,8 +48,9 @@ ASSUME_ROLE_DURATION_SECONDS = 900
 
 ROLE_ARN_RE = re.compile(r"^arn:aws[a-z-]*:iam::(\d{12}):role/[\w+=,.@/-]+$")
 
-# Read-only diagnostic actions used by the five tools. Session Policy further
+# Read-only diagnostic actions used by the seven tools. Session Policy further
 # restricts whatever the customer role grants (intersection).
+# Keep the serialized policy under the STS AssumeRole Policy size limit (2048).
 _DIAGNOSTIC_READ_ACTIONS: tuple[str, ...] = (
     "sts:GetCallerIdentity",
     "ec2:DescribeRegions",
@@ -57,6 +58,8 @@ _DIAGNOSTIC_READ_ACTIONS: tuple[str, ...] = (
     "ec2:DescribeVolumes",
     "ec2:DescribeSecurityGroups",
     "ec2:DescribeVpcs",
+    "ec2:DescribeAddresses",
+    "ec2:DescribeSnapshots",
     "rds:DescribeDBInstances",
     "lambda:ListFunctions",
     "ecs:ListClusters",
@@ -77,7 +80,10 @@ _DIAGNOSTIC_READ_ACTIONS: tuple[str, ...] = (
     "iam:GetUserPolicy",
     "iam:ListAttachedRolePolicies",
     "cloudwatch:GetMetricStatistics",
-    "ce:GetCostAndUsage",
+    "ce:Get*",
+    "elasticloadbalancing:DescribeLoadBalancers",
+    "budgets:DescribeBudgets",
+    "compute-optimizer:Get*",
     "cloudformation:ListStacks",
     "cloudformation:ListStackResources",
 )

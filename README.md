@@ -22,7 +22,7 @@ A read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) serv
 
 ## Tools
 
-Run the five read-only tools in order:
+Run the seven read-only tools in order:
 
 | # | Tool | Title | What it does |
 |---|------|-------|--------------|
@@ -30,7 +30,9 @@ Run the five read-only tools in order:
 | 2 | `cost_analyzer` | Analyze AWS Costs & Waste | Flags idle/stopped EC2, unattached EBS volumes, oversized RDS, and Cost Explorer spend trends. Estimates monthly and annual savings. |
 | 3 | `security_scanner` | Scan AWS Security Posture | Flags public S3 buckets, account-level S3 public access settings, overly permissive IAM policies, missing MFA on root/console users, `0.0.0.0/0` security groups, public RDS, and unencrypted EBS/RDS/S3. |
 | 4 | `config_drift_checker` | Check AWS Config Drift | Flags CloudFormation stacks that have drifted or failed, EC2/RDS resources not managed by CloudFormation, resources missing Owner/Environment tags, and outdated Lambda runtimes and RDS engine versions. |
-| 5 | `report_generator` | Generate AWS Diagnostics Report | Compiles findings by severity, estimated savings, and a prioritized remediation roadmap into JSON, Markdown, and PDF. Adds the OneSeven Tech **Review Your Findings** link. |
+| 5 | `migration_readiness_assessor` | Assess Cloud Migration Readiness | Read-only migration readiness score covering legacy EC2 families, outdated RDS/Lambda runtimes, uncontainerized workloads, IAM/VPC readiness, and modernization opportunities. Accepts optional `workload_context` (on-prem blockers, legacy apps, compliance constraints). |
+| 6 | `finops_cost_auditor` | Audit Cloud Cost & FinOps | Deeper FinOps audit complementary to `cost_analyzer`: unattached EBS, idle Elastic IPs, old snapshots, idle load balancers, rightsizing, Savings Plans/RI coverage, budgets, and cost-allocation tagging gaps. Gracefully degrades when CE/Compute Optimizer/Budgets permissions are missing. |
+| 7 | `report_generator` | Generate AWS Diagnostics Report | Compiles findings by severity, estimated savings, and a prioritized remediation roadmap into JSON, Markdown, and PDF. Adds the OneSeven Tech **Review Your Findings** link. |
 
 Each tool returns a styled dashboard card in clients that support MCP Apps, with a Markdown fallback for text-only clients.
 

@@ -217,6 +217,51 @@ def _drift_structured(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _migration_structured(data: dict[str, Any]) -> dict[str, Any]:
+    findings = _cap_findings(data.get("findings"))
+    return {
+        "kind": "migration",
+        "error": data.get("error"),
+        "kpis": {
+            "readiness_score": data.get("readiness_score"),
+            "readiness_band": data.get("readiness_band"),
+            "findings_count": data.get("findings_count", len(findings)),
+            "legacy_ec2_instances": data.get("legacy_ec2_instances"),
+            "outdated_rds_instances": data.get("outdated_rds_instances"),
+            "custom_vpcs": data.get("custom_vpcs"),
+        },
+        "findings": findings,
+        "errors": (data.get("errors") or [])[:20],
+        "next_step": data.get("next_step"),
+    }
+
+
+def _finops_structured(data: dict[str, Any]) -> dict[str, Any]:
+    findings = _cap_findings(data.get("findings"))
+    waste = data.get("waste") if isinstance(data.get("waste"), dict) else {}
+    commitment = data.get("commitment_discounts") if isinstance(data.get("commitment_discounts"), dict) else {}
+    return {
+        "kind": "finops",
+        "error": data.get("error"),
+        "kpis": {
+            "findings_count": data.get("findings_count", len(findings)),
+            "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
+            "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
+            "idle_elastic_ips": waste.get("idle_elastic_ips"),
+            "old_snapshots": waste.get("old_snapshots"),
+            "idle_load_balancers": waste.get("idle_load_balancers"),
+            "reservation_coverage_pct": commitment.get("reservation_coverage_pct"),
+            "savings_plans_coverage_pct": commitment.get("savings_plans_coverage_pct"),
+        },
+        "waste": waste,
+        "commitment_discounts": commitment,
+        "prioritized_savings": (data.get("prioritized_savings") or [])[:15],
+        "findings": findings,
+        "errors": (data.get("errors") or [])[:20],
+        "next_step": data.get("next_step"),
+    }
+
+
 def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
     findings = _cap_findings(data.get("findings") or data.get("top_findings"))
     severity = data.get("severity_counts") or _count_by_severity(findings)
@@ -254,6 +299,8 @@ _BUILDERS = {
     "cost": _cost_structured,
     "security": _security_structured,
     "drift": _drift_structured,
+    "migration": _migration_structured,
+    "finops": _finops_structured,
     "report": _report_structured,
 }
 
@@ -374,6 +421,62 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             f"CloudFormation stacks: **{_fmt_int(data.get('cloudformation_stacks'))}** · "
             f"Unmanaged EC2/RDS: **{_fmt_int(data.get('unmanaged_ec2_rds'))}** · "
             f"Untagged resources: **{_fmt_int(data.get('untagged_resources'))}**",
+            "",
+            "| Severity | Finding | Region |",
+            "|---|---|---|",
+        ]
+        for f in findings:
+            lines.append(
+                f"| {_escape_md(str(f.get('severity', '')).title())} | "
+                f"{_escape_md(f.get('title'))} | {_escape_md(f.get('region') or '—')} |"
+            )
+        if not findings:
+            lines.append("| — | No findings | — |")
+        if data.get("next_step"):
+            lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
+        return "\n".join(lines)
+
+    if kind == "migration":
+        findings = _cap_findings(data.get("findings"))
+        lines = [
+            "## Cloud Migration Readiness",
+            "",
+            f"Readiness score: **{_fmt_int(data.get('readiness_score'))}/100** "
+            f"({_escape_md(data.get('readiness_band') or 'n/a')})  ",
+            f"Findings: **{_fmt_int(data.get('findings_count', len(findings)))}** · "
+            f"Legacy EC2: **{_fmt_int(data.get('legacy_ec2_instances'))}** · "
+            f"Outdated RDS: **{_fmt_int(data.get('outdated_rds_instances'))}** · "
+            f"Custom VPCs: **{_fmt_int(data.get('custom_vpcs'))}**",
+            "",
+            "| Severity | Finding | Region |",
+            "|---|---|---|",
+        ]
+        for f in findings:
+            lines.append(
+                f"| {_escape_md(str(f.get('severity', '')).title())} | "
+                f"{_escape_md(f.get('title'))} | {_escape_md(f.get('region') or '—')} |"
+            )
+        if not findings:
+            lines.append("| — | No findings | — |")
+        if data.get("next_step"):
+            lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
+        return "\n".join(lines)
+
+    if kind == "finops":
+        findings = _cap_findings(data.get("findings"))
+        waste = data.get("waste") if isinstance(data.get("waste"), dict) else {}
+        commitment = data.get("commitment_discounts") if isinstance(data.get("commitment_discounts"), dict) else {}
+        lines = [
+            "## Cloud Cost / FinOps Audit",
+            "",
+            f"Estimated savings: **{_fmt_usd(data.get('estimated_monthly_savings_usd'))}/mo** "
+            f"(**{_fmt_usd(data.get('estimated_annual_savings_usd'))}/yr**)  ",
+            f"Waste signals — unattached EBS: **{_fmt_int(waste.get('unattached_ebs'))}** · "
+            f"idle EIPs: **{_fmt_int(waste.get('idle_elastic_ips'))}** · "
+            f"old snapshots: **{_fmt_int(waste.get('old_snapshots'))}** · "
+            f"idle LBs: **{_fmt_int(waste.get('idle_load_balancers'))}**  ",
+            f"RI coverage: **{_fmt_pct(commitment.get('reservation_coverage_pct'))}** · "
+            f"SP coverage: **{_fmt_pct(commitment.get('savings_plans_coverage_pct'))}**",
             "",
             "| Severity | Finding | Region |",
             "|---|---|---|",

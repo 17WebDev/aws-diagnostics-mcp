@@ -1,0 +1,563 @@
+"""Tool 6: finops_cost_auditor.
+
+Deeper read-only FinOps / cloud cost audit that complements ``cost_analyzer``.
+Covers cloud cost waste, idle/oversized rightsizing signals, Savings Plans & RI
+coverage, prioritized savings estimates, and FinOps governance checks.
+Missing Cost Explorer / Compute Optimizer / Budgets permissions degrade
+gracefully into ``errors`` without crashing.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+from .. import state
+from ..aws_client import get_connection, paginate, safe_call
+from ..models import Finding, Severity, ToolResult
+
+# Approximate monthly on-demand cost (USD) — directional only.
+EC2_MONTHLY = {
+    "t3.micro": 7.6, "t3.small": 15.2, "t3.medium": 30.4, "t3.large": 60.7, "t3.xlarge": 121.5,
+    "m5.large": 70.1, "m5.xlarge": 140.2, "m5.2xlarge": 280.3, "m5.4xlarge": 560.6,
+    "c5.large": 62.1, "c5.xlarge": 124.1, "c5.2xlarge": 248.2,
+    "r5.large": 91.98, "r5.xlarge": 183.96, "r5.2xlarge": 367.92,
+}
+EBS_GB_MONTHLY = {"gp2": 0.10, "gp3": 0.08, "io1": 0.125, "io2": 0.125, "st1": 0.045, "sc1": 0.015, "standard": 0.05}
+SNAPSHOT_GB_MONTHLY = 0.05
+EIP_MONTHLY = 3.65
+IDLE_LB_MONTHLY = 16.0
+OLD_SNAPSHOT_DAYS = 90
+STOPPED_DAYS_THRESHOLD = 7
+COST_ALLOCATION_TAGS = ("Owner", "Environment", "CostCenter", "Project", "Application")
+
+
+def _avg_cpu(conn, region: str, namespace: str, dim_name: str, dim_value: str, days: int = 14) -> float | None:
+    cw = conn.client("cloudwatch", region)
+    end = datetime.now(timezone.utc)
+    resp = cw.get_metric_statistics(
+        Namespace=namespace,
+        MetricName="CPUUtilization",
+        Dimensions=[{"Name": dim_name, "Value": dim_value}],
+        StartTime=end - timedelta(days=days),
+        EndTime=end,
+        Period=86400,
+        Statistics=["Average"],
+    )
+    pts = resp.get("Datapoints", [])
+    if not pts:
+        return None
+    return sum(p["Average"] for p in pts) / len(pts)
+
+
+def _missing_cost_tags(tags: dict[str, str]) -> list[str]:
+    lower = {k.lower() for k in tags}
+    return [t for t in COST_ALLOCATION_TAGS if t.lower() not in lower]
+
+
+def _parse_time(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        text = str(value).replace("Z", "+00:00")
+        dt = datetime.fromisoformat(text)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def finops_cost_auditor(
+    idle_cpu_threshold: float = 5.0,
+    old_snapshot_days: int = OLD_SNAPSHOT_DAYS,
+) -> dict[str, Any]:
+    """Run a deeper FinOps cost audit (read-only), complementary to cost_analyzer.
+
+    Flags unattached EBS, idle Elastic IPs, old snapshots, idle load balancers,
+    stopped/underutilized instances, Compute Optimizer rightsizing (when
+    permitted), Savings Plans / RI coverage gaps, and FinOps governance gaps
+    (tagging / budgets).
+    """
+    if not state.INVENTORY:
+        return {"error": "Run connect_and_inventory first."}
+    if state.is_demo_mode():
+        from ..demo import demo_finops_result
+
+        result = demo_finops_result()
+        state.save_result(result)
+        return {
+            **result.summary,
+            "findings": [f.model_dump(mode="json") for f in result.findings],
+            "errors": result.errors,
+            "next_step": "Run report_generator.",
+        }
+
+    conn = get_connection()
+    inv = state.INVENTORY
+    result = ToolResult(tool="finops_cost_auditor")
+    errs = result.errors
+    findings = result.findings
+    now = datetime.now(timezone.utc)
+    regions = inv.get("regions_scanned") or []
+
+    waste: dict[str, Any] = {
+        "unattached_ebs": 0,
+        "idle_elastic_ips": 0,
+        "old_snapshots": 0,
+        "idle_load_balancers": 0,
+        "stopped_instances": 0,
+        "underutilized_instances": 0,
+    }
+    rightsizing: list[dict[str, Any]] = []
+    commitment: dict[str, Any] = {
+        "reservation_coverage_pct": None,
+        "reservation_utilization_pct": None,
+        "savings_plans_coverage_pct": None,
+        "savings_plans_utilization_pct": None,
+    }
+    governance: dict[str, Any] = {
+        "budgets_configured": None,
+        "untagged_resources": 0,
+        "cost_allocation_tag_gaps": 0,
+    }
+
+    # --- Waste from inventory: unattached EBS + stopped / idle EC2 ----------
+    for v in inv.get("ebs_volumes") or []:
+        if v.get("state") == "available":
+            monthly = (v.get("size_gb") or 0) * EBS_GB_MONTHLY.get(v.get("type", "gp3"), 0.08)
+            waste["unattached_ebs"] += 1
+            findings.append(Finding(
+                id=f"finops-ebs-unattached-{v['id']}",
+                tool="finops_cost_auditor",
+                category="cost_waste",
+                severity=Severity.LOW,
+                title=f"Unattached EBS volume {v['id']} ({v.get('size_gb')} GB {v.get('type')})",
+                detail="Volume is not attached but still billed (FinOps waste).",
+                resource=v["id"],
+                region=v.get("region"),
+                estimated_monthly_savings_usd=round(monthly, 2),
+                recommendation="Snapshot if needed, then delete the unattached volume.",
+            ))
+
+    for i in inv.get("ec2_instances") or []:
+        price = EC2_MONTHLY.get(i.get("type", ""), 0.0)
+        if i.get("state") == "stopped":
+            launched = _parse_time(i.get("launch_time"))
+            age_days = (now - launched).days if launched else None
+            if age_days is None or age_days >= STOPPED_DAYS_THRESHOLD:
+                waste["stopped_instances"] += 1
+                findings.append(Finding(
+                    id=f"finops-ec2-stopped-{i['id']}",
+                    tool="finops_cost_auditor",
+                    category="idle_compute",
+                    severity=Severity.LOW,
+                    title=f"Stopped EC2 instance {i['id']}",
+                    detail="Stopped instances still incur EBS charges and may be forgotten.",
+                    resource=i["id"],
+                    region=i.get("region"),
+                    recommendation="Snapshot and terminate instances that are no longer needed.",
+                ))
+        elif i.get("state") == "running":
+            cpu = safe_call(
+                errs, f"{i['region']} cloudwatch:GetMetricStatistics",
+                _avg_cpu, conn, i["region"], "AWS/EC2", "InstanceId", i["id"],
+            )
+            if cpu is not None and cpu < idle_cpu_threshold:
+                waste["underutilized_instances"] += 1
+                findings.append(Finding(
+                    id=f"finops-ec2-underutilized-{i['id']}",
+                    tool="finops_cost_auditor",
+                    category="rightsizing",
+                    severity=Severity.MEDIUM,
+                    title=f"Underutilized EC2 {i['id']} ({i.get('type')})",
+                    detail=f"Average CPU {cpu:.1f}% over the last 14 days.",
+                    resource=i["id"],
+                    region=i.get("region"),
+                    estimated_monthly_savings_usd=round(price * 0.5, 2) if price else 0.0,
+                    recommendation="Downsize, schedule, or move to Spot / Graviton / serverless where appropriate.",
+                ))
+                rightsizing.append({
+                    "resource": i["id"],
+                    "region": i.get("region"),
+                    "current_type": i.get("type"),
+                    "signal": "low_cpu",
+                    "avg_cpu_pct": round(cpu, 2),
+                    "source": "cloudwatch",
+                })
+
+    # --- Live region scans: EIPs, snapshots, load balancers -----------------
+    for region in regions:
+        ec2 = conn.client("ec2", region)
+        addresses = safe_call(
+            errs, f"{region} ec2:DescribeAddresses",
+            ec2.describe_addresses,
+        )
+        for addr in (addresses or {}).get("Addresses", []) or []:
+            if not addr.get("AssociationId") and not addr.get("InstanceId"):
+                waste["idle_elastic_ips"] += 1
+                alloc = addr.get("AllocationId") or addr.get("PublicIp") or "unknown"
+                findings.append(Finding(
+                    id=f"finops-eip-idle-{region}-{alloc}",
+                    tool="finops_cost_auditor",
+                    category="cost_waste",
+                    severity=Severity.LOW,
+                    title=f"Unassociated Elastic IP {addr.get('PublicIp') or alloc}",
+                    detail="Idle Elastic IPs incur hourly charges.",
+                    resource=str(alloc),
+                    region=region,
+                    estimated_monthly_savings_usd=EIP_MONTHLY,
+                    recommendation="Release unused Elastic IPs or associate them with active resources.",
+                ))
+
+        snaps = safe_call(
+            errs, f"{region} ec2:DescribeSnapshots",
+            paginate, ec2, "describe_snapshots", "Snapshots", OwnerIds=["self"],
+        ) or []
+        for snap in snaps:
+            start = _parse_time(snap.get("StartTime"))
+            if start is None:
+                continue
+            age = (now - start).days
+            if age < old_snapshot_days:
+                continue
+            size = float(snap.get("VolumeSize") or 0)
+            monthly = round(size * SNAPSHOT_GB_MONTHLY, 2)
+            waste["old_snapshots"] += 1
+            sid = snap.get("SnapshotId") or "unknown"
+            findings.append(Finding(
+                id=f"finops-snap-old-{sid}",
+                tool="finops_cost_auditor",
+                category="cost_waste",
+                severity=Severity.LOW,
+                title=f"Old EBS snapshot {sid} ({age} days, {int(size)} GB)",
+                detail=f"Snapshot older than {old_snapshot_days} days still incurs storage charges.",
+                resource=sid,
+                region=region,
+                estimated_monthly_savings_usd=monthly,
+                recommendation="Verify retention needs, then delete or lifecycle-expire aged snapshots.",
+            ))
+
+        # Classic ELB
+        elb = conn.client("elb", region)
+        classic = safe_call(
+            errs, f"{region} elasticloadbalancing:DescribeLoadBalancers",
+            elb.describe_load_balancers,
+        )
+        for lb in (classic or {}).get("LoadBalancerDescriptions", []) or []:
+            name = lb.get("LoadBalancerName") or "unknown"
+            instances = lb.get("Instances") or []
+            if instances:
+                continue
+            waste["idle_load_balancers"] += 1
+            findings.append(Finding(
+                id=f"finops-elb-idle-{region}-{name}",
+                tool="finops_cost_auditor",
+                category="cost_waste",
+                severity=Severity.MEDIUM,
+                title=f"Idle classic load balancer {name}",
+                detail="No registered instances; classic ELB hourly charges still apply.",
+                resource=name,
+                region=region,
+                estimated_monthly_savings_usd=IDLE_LB_MONTHLY,
+                recommendation="Delete unused classic load balancers or migrate remaining traffic to ALB/NLB.",
+            ))
+
+        # ALB / NLB — idle when CloudWatch shows no requests/flows over 14 days.
+        elbv2 = conn.client("elbv2", region)
+        lbs = safe_call(
+            errs, f"{region} elasticloadbalancing:DescribeLoadBalancers",
+            paginate, elbv2, "describe_load_balancers", "LoadBalancers",
+        ) or []
+        cw = conn.client("cloudwatch", region)
+        for lb in lbs:
+            lb_arn = lb.get("LoadBalancerArn") or ""
+            lb_name = lb.get("LoadBalancerName") or lb_arn.split("/")[-1] or "unknown"
+            # CloudWatch dimension is e.g. app/name/id (strip "loadbalancer/" prefix).
+            dim_value = "/".join(lb_arn.split(":")[-1].split("/")[1:]) if lb_arn else ""
+            if not dim_value:
+                continue
+            is_alb = lb.get("Type") == "application"
+            metric = safe_call(
+                errs, f"{region} cloudwatch:GetMetricStatistics",
+                cw.get_metric_statistics,
+                Namespace="AWS/ApplicationELB" if is_alb else "AWS/NetworkELB",
+                MetricName="RequestCount" if is_alb else "ActiveFlowCount",
+                Dimensions=[{"Name": "LoadBalancer", "Value": dim_value}],
+                StartTime=now - timedelta(days=14),
+                EndTime=now,
+                Period=86400,
+                Statistics=["Sum"],
+            )
+            pts = (metric or {}).get("Datapoints", []) if isinstance(metric, dict) else []
+            if not pts:
+                continue
+            total = sum(float(p.get("Sum") or 0) for p in pts)
+            if total == 0:
+                waste["idle_load_balancers"] += 1
+                findings.append(Finding(
+                    id=f"finops-elbv2-idle-{region}-{lb_name}",
+                    tool="finops_cost_auditor",
+                    category="cost_waste",
+                    severity=Severity.MEDIUM,
+                    title=f"Idle load balancer {lb_name}",
+                    detail="No requests/flows observed over the last 14 days.",
+                    resource=lb_name,
+                    region=region,
+                    estimated_monthly_savings_usd=IDLE_LB_MONTHLY,
+                    recommendation="Remove unused load balancers or consolidate listeners onto shared ALBs.",
+                ))
+
+    # --- Compute Optimizer rightsizing (optional) ---------------------------
+    co = conn.client("compute-optimizer", "us-east-1")
+    co_resp = safe_call(
+        errs, "compute-optimizer:GetEC2InstanceRecommendations",
+        co.get_ec2_instance_recommendations,
+        maxResults=50,
+    )
+    for rec in (co_resp or {}).get("instanceRecommendations", []) or []:
+        finding_code = (rec.get("finding") or "").upper()
+        if finding_code not in {"OVER_PROVISIONED", "UNDER_PROVISIONED"}:
+            continue
+        current = ((rec.get("currentInstanceType")) or "unknown")
+        options = rec.get("recommendationOptions") or []
+        recommended = (options[0].get("instanceType") if options else None) or "n/a"
+        savings = 0.0
+        if options:
+            sav = (options[0].get("savingsOpportunity") or {}).get("estimatedMonthlySavings") or {}
+            try:
+                savings = float(sav.get("value") or 0)
+            except (TypeError, ValueError):
+                savings = 0.0
+        instance_arn = rec.get("instanceArn") or ""
+        instance_id = instance_arn.split("/")[-1] if "/" in instance_arn else instance_arn
+        region = None
+        if ":instance/" in instance_arn:
+            # arn:aws:ec2:region:acct:instance/i-...
+            parts = instance_arn.split(":")
+            region = parts[3] if len(parts) > 3 else None
+        rightsizing.append({
+            "resource": instance_id,
+            "region": region,
+            "current_type": current,
+            "recommended_type": recommended,
+            "finding": finding_code,
+            "source": "compute_optimizer",
+            "estimated_monthly_savings_usd": round(savings, 2),
+        })
+        findings.append(Finding(
+            id=f"finops-co-{instance_id or abs(hash(instance_arn)) % 10_000_000}",
+            tool="finops_cost_auditor",
+            category="rightsizing",
+            severity=Severity.MEDIUM if finding_code == "OVER_PROVISIONED" else Severity.LOW,
+            title=f"Compute Optimizer: {finding_code.replace('_', ' ').title()} {instance_id or current}",
+            detail=f"Current {current} → recommended {recommended}.",
+            resource=instance_id or current,
+            region=region,
+            estimated_monthly_savings_usd=round(savings, 2),
+            recommendation="Validate performance, then apply the rightsizing recommendation in a change window.",
+        ))
+
+    # --- Savings Plans & RI coverage (Cost Explorer) ------------------------
+    ce = conn.client("ce", "us-east-1")
+    today = date.today()
+    start = (today - timedelta(days=30)).isoformat()
+    end = today.isoformat()
+
+    ri_cov = safe_call(
+        errs, "ce:GetReservationCoverage",
+        ce.get_reservation_coverage,
+        TimePeriod={"Start": start, "End": end},
+    )
+    if ri_cov:
+        total = (ri_cov.get("Total") or {})
+        pct = ((total.get("CoverageHours") or {}).get("CoverageHoursPercentage"))
+        try:
+            commitment["reservation_coverage_pct"] = round(float(pct), 1) if pct is not None else None
+        except (TypeError, ValueError):
+            commitment["reservation_coverage_pct"] = None
+
+    ri_util = safe_call(
+        errs, "ce:GetReservationUtilization",
+        ce.get_reservation_utilization,
+        TimePeriod={"Start": start, "End": end},
+    )
+    if ri_util:
+        total = ri_util.get("Total") or {}
+        pct = total.get("UtilizationPercentage")
+        try:
+            commitment["reservation_utilization_pct"] = round(float(pct), 1) if pct is not None else None
+        except (TypeError, ValueError):
+            commitment["reservation_utilization_pct"] = None
+
+    sp_cov = safe_call(
+        errs, "ce:GetSavingsPlansCoverage",
+        ce.get_savings_plans_coverage,
+        TimePeriod={"Start": start, "End": end},
+    )
+    if sp_cov:
+        # API returns Coverage across time periods; average when present.
+        periods = sp_cov.get("SavingsPlansCoverages") or []
+        pcts: list[float] = []
+        for p in periods:
+            attr = (p.get("Coverage") or {}).get("CoveragePercentage")
+            try:
+                if attr is not None:
+                    pcts.append(float(attr))
+            except (TypeError, ValueError):
+                continue
+        if pcts:
+            commitment["savings_plans_coverage_pct"] = round(sum(pcts) / len(pcts), 1)
+
+    sp_util = safe_call(
+        errs, "ce:GetSavingsPlansUtilization",
+        ce.get_savings_plans_utilization,
+        TimePeriod={"Start": start, "End": end},
+    )
+    if sp_util:
+        total = (sp_util.get("Total") or {}).get("Utilization") or {}
+        pct = total.get("UtilizationPercentage")
+        try:
+            commitment["savings_plans_utilization_pct"] = round(float(pct), 1) if pct is not None else None
+        except (TypeError, ValueError):
+            commitment["savings_plans_utilization_pct"] = None
+
+    if commitment["reservation_coverage_pct"] is not None and commitment["reservation_coverage_pct"] < 40:
+        findings.append(Finding(
+            id="finops-ri-low-coverage",
+            tool="finops_cost_auditor",
+            category="commitment_discounts",
+            severity=Severity.MEDIUM,
+            title=f"Reserved Instance coverage only {commitment['reservation_coverage_pct']}%",
+            detail="Low RI coverage often leaves steady-state compute on expensive on-demand rates.",
+            recommendation="Review RI recommendations for stable workloads or prefer Compute Savings Plans.",
+        ))
+    if commitment["reservation_utilization_pct"] is not None and commitment["reservation_utilization_pct"] < 80:
+        findings.append(Finding(
+            id="finops-ri-low-utilization",
+            tool="finops_cost_auditor",
+            category="commitment_discounts",
+            severity=Severity.MEDIUM,
+            title=f"Reserved Instance utilization only {commitment['reservation_utilization_pct']}%",
+            detail="Under-utilized RIs waste committed spend.",
+            recommendation="Modify/exchange RIs or shift matching workloads onto reserved capacity.",
+        ))
+    if commitment["savings_plans_coverage_pct"] is not None and commitment["savings_plans_coverage_pct"] < 40:
+        findings.append(Finding(
+            id="finops-sp-low-coverage",
+            tool="finops_cost_auditor",
+            category="commitment_discounts",
+            severity=Severity.MEDIUM,
+            title=f"Savings Plans coverage only {commitment['savings_plans_coverage_pct']}%",
+            detail="Eligible compute spend is largely outside Savings Plans.",
+            recommendation="Purchase Compute Savings Plans sized to baseline usage after rightsizing.",
+        ))
+    if commitment["savings_plans_utilization_pct"] is not None and commitment["savings_plans_utilization_pct"] < 80:
+        findings.append(Finding(
+            id="finops-sp-low-utilization",
+            tool="finops_cost_auditor",
+            category="commitment_discounts",
+            severity=Severity.LOW,
+            title=f"Savings Plans utilization only {commitment['savings_plans_utilization_pct']}%",
+            detail="Committed SP spend is not fully utilized.",
+            recommendation="Reduce commitment or broaden eligible usage before the next renewal.",
+        ))
+    if (
+        commitment["reservation_coverage_pct"] is None
+        and commitment["savings_plans_coverage_pct"] is None
+        and any("ce:Get" in e for e in errs)
+    ):
+        findings.append(Finding(
+            id="finops-ce-commitment-unavailable",
+            tool="finops_cost_auditor",
+            category="commitment_discounts",
+            severity=Severity.INFO,
+            title="Savings Plans / RI coverage data unavailable",
+            detail="Cost Explorer commitment APIs were not accessible; waste and rightsizing checks still ran.",
+            recommendation="Grant ce:GetReservation* and ce:GetSavingsPlans* (or ce:Get*) on the read-only role.",
+        ))
+
+    # --- FinOps governance: budgets + tagging -------------------------------
+    budgets = conn.client("budgets", "us-east-1")
+    account_id = getattr(conn, "account_id", None)
+    budget_resp = None
+    if account_id:
+        budget_resp = safe_call(
+            errs, "budgets:DescribeBudgets",
+            budgets.describe_budgets,
+            AccountId=account_id,
+        )
+    else:
+        errs.append("budgets:DescribeBudgets: skipped (account id unavailable)")
+    budget_list = (budget_resp or {}).get("Budgets") or []
+    governance["budgets_configured"] = len(budget_list) if budget_resp is not None else None
+    if budget_resp is not None and not budget_list:
+        findings.append(Finding(
+            id="finops-no-budgets",
+            tool="finops_cost_auditor",
+            category="finops_governance",
+            severity=Severity.MEDIUM,
+            title="No AWS Budgets configured",
+            detail="Without budgets, spend spikes are easy to miss.",
+            recommendation="Create cost and anomaly-oriented budgets with email/SNS alerts.",
+        ))
+
+    untagged = []
+    for kind, key in (("ec2_instances", "id"), ("ebs_volumes", "id"), ("rds_instances", "id")):
+        for r in inv.get(kind) or []:
+            missing = _missing_cost_tags(r.get("tags") or {})
+            if len(missing) >= 3:
+                untagged.append(f"{r[key]} (missing {', '.join(missing[:3])})")
+    governance["untagged_resources"] = len(untagged)
+    governance["cost_allocation_tag_gaps"] = len(untagged)
+    if untagged:
+        findings.append(Finding(
+            id="finops-tagging-gaps",
+            tool="finops_cost_auditor",
+            category="finops_governance",
+            severity=Severity.LOW,
+            title=f"{len(untagged)} resources missing cost-allocation tags",
+            detail="; ".join(untagged[:20]),
+            recommendation="Require Owner/Environment/CostCenter/Project/Application tags for showback.",
+        ))
+
+    monthly_savings = round(sum(f.estimated_monthly_savings_usd for f in findings), 2)
+    prioritized = sorted(
+        [f for f in findings if f.estimated_monthly_savings_usd > 0],
+        key=lambda f: (-f.estimated_monthly_savings_usd, f.severity.value),
+    )
+    prioritized_savings = [
+        {
+            "priority": n,
+            "title": f.title,
+            "category": f.category,
+            "severity": f.severity.value,
+            "estimated_monthly_savings_usd": f.estimated_monthly_savings_usd,
+            "recommendation": f.recommendation,
+            "resource": f.resource,
+            "region": f.region,
+        }
+        for n, f in enumerate(prioritized[:15], start=1)
+    ]
+
+    result.summary = {
+        "findings_count": len(findings),
+        "estimated_monthly_savings_usd": monthly_savings,
+        "estimated_annual_savings_usd": round(monthly_savings * 12, 2),
+        "savings_note": (
+            "Estimates use approximate on-demand list prices and Compute Optimizer figures when available; "
+            "directional only, complementary to cost_analyzer."
+        ),
+        "waste": waste,
+        "rightsizing_opportunities": rightsizing[:25],
+        "commitment_discounts": commitment,
+        "governance": governance,
+        "prioritized_savings": prioritized_savings,
+    }
+    state.save_result(result)
+    return {
+        **result.summary,
+        "findings": [f.model_dump(mode="json") for f in findings],
+        "errors": errs,
+        "next_step": "Run report_generator.",
+    }
