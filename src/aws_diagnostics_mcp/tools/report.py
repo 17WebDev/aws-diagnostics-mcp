@@ -131,6 +131,16 @@ def to_markdown(rep: dict[str, Any], link: str) -> str:
             notice += " Error list shortened."
         lines += [f"**Note:** {notice}", ""]
 
+    spend = rep.get("spend") if isinstance(rep.get("spend"), dict) else {}
+    if spend.get("record_type_fallback"):
+        lines += [
+            "**Note:** Spend is grouped by service only (record-type breakdown "
+            "unavailable); refunds and credits may not be separated.",
+            "",
+        ]
+    elif not (spend.get("months") or []) and "cost_analyzer" in (rep.get("tools_run") or []):
+        lines += ["**Note:** Spend data unavailable.", ""]
+
     for f in rep["findings"]:
         loc = f" ({sanitize_finding_text(f['region'])})" if f.get("region") else ""
         lines.append(

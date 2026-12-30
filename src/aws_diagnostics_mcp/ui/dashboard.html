@@ -330,7 +330,9 @@
   }
 
   function fallbackSpendNotice(data) {
-    if (!data || !data.record_type_fallback) return "";
+    if (!data) return "";
+    var spend = data.spend || {};
+    if (!data.record_type_fallback && !spend.record_type_fallback) return "";
     return (
       '<div class="notice">Spend is grouped by service only (record-type breakdown ' +
       "unavailable); refunds and credits may not be separated.</div>"
@@ -439,7 +441,8 @@
 
   function renderInventory(data) {
     // Fail-outright: show the cleaned error, never an empty inventory table.
-    if (data.connected === false || (data.error && !data.counts)) {
+    // Wrapper exceptions set connected: null with counts: {} — still show the error.
+    if (data.connected === false || data.error) {
       return '<div class="error">' + escText(data.error || "Connection failed.") + "</div>";
     }
     var scanned = data.regions_scanned || [];
@@ -469,23 +472,28 @@
   function renderCost(data) {
     if (data.error) return '<div class="error">' + escText(data.error) + "</div>";
     var k = data.kpis || {};
-    var latestPeak = esc(money(k.latest_gross_usd)) +
+    var months = data.months || [];
+    // CE missing → show unavailable (not $0.00). Real zero months still format as $0.00.
+    var spendAvailable = months.length > 0;
+    function spendMoney(n) {
+      return spendAvailable ? money(n) : "unavailable";
+    }
+    var latestPeak = esc(spendMoney(k.latest_gross_usd)) +
       '<span class="muted" style="display:block;font-size:11px;font-weight:600;margin-top:4px">Peak ' +
-      esc(money(k.peak_gross_usd)) + "</span>";
+      esc(spendMoney(k.peak_gross_usd)) + "</span>";
     var boxes =
       '<div class="kpi-grid">' +
         kpiBox("Latest / peak gross", latestPeak) +
-        kpiBox("Refunds & credits", esc(money(k.refunds_and_credits_usd)), { green: true }) +
-        kpiBox("Net spend", esc(money(k.net_spend_usd)), { accent: true }) +
-        kpiBox("MoM net spend", esc(pct(k.mom_net_change_pct)), { accent: true }) +
+        kpiBox("Refunds & credits", esc(spendMoney(k.refunds_and_credits_usd)), { green: true }) +
+        kpiBox("Net spend", esc(spendMoney(k.net_spend_usd)), { accent: true }) +
+        kpiBox("MoM net spend", esc(spendAvailable ? pct(k.mom_net_change_pct) : "unavailable"), { accent: true }) +
       "</div>";
 
-    var months = data.months || [];
     var table = '<div class="section-label">Monthly spend</div><table><thead><tr>' +
       "<th>Month</th><th>Gross charges</th><th>Refunds &amp; credits</th><th>Net spend</th>" +
       "</tr></thead><tbody>";
     if (!months.length) {
-      table += '<tr><td colspan="4" class="muted">No Cost Explorer data.</td></tr>';
+      table += '<tr><td colspan="4" class="muted">Spend data unavailable.</td></tr>';
     }
     for (var i = 0; i < months.length; i++) {
       var m = months[i] || {};
@@ -587,6 +595,7 @@
 
     return header("AWS Diagnostics Report", "Prioritized findings and remediation") +
       incompleteNotice(data) +
+      fallbackSpendNotice(data) +
       boxes + bar +
       '<div class="section-label">Top prioritized findings</div>' +
       findingsTable(data.findings, { incomplete: incomplete }) +

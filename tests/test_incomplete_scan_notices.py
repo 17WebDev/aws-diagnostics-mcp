@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import subprocess
@@ -10,6 +11,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from botocore.exceptions import ParamValidationError
 
 from aws_diagnostics_mcp import present, state
 from aws_diagnostics_mcp.models import Finding, Severity, ToolResult
@@ -230,7 +232,13 @@ def test_cost_table_parses_with_notices_and_fallback(monkeypatch: pytest.MonkeyP
     table_i = md2.index("| Month |")
     assert note_i < table_i
     rows2 = _md_table_rows(md2)
-    assert rows2 == ["| — | — | — | — |"]
+    assert rows2 == ["| — | unavailable | unavailable | unavailable |"]
+    assert "Latest gross: **unavailable**" in md2
+    assert "$0.00" not in md2.split("Estimated savings")[0]
+    sc2 = present.build_structured_content("cost", empty)
+    assert isinstance(sc2["kpis"]["latest_gross_usd"], (int, float))
+    assert sc2["kpis"]["latest_gross_usd"] == 0.0
+    assert sc2["months"] == []
 
 
 def test_cost_both_ce_queries_fail_marks_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -258,6 +266,38 @@ def test_cost_both_ce_queries_fail_marks_incomplete(monkeypatch: pytest.MonkeyPa
     assert len(out.get("errors") or []) >= 1
     md = present.markdown_for("cost", {**out, "errors_total": len(out.get("errors") or [])})
     assert "could not be completed" in md
+    assert "Latest gross: **unavailable**" in md
+    assert "Net spend: **unavailable**" in md
+    # Structured numeric types unchanged even when display says unavailable.
+    sc = present.build_structured_content("cost", {**out, "errors_total": len(out.get("errors") or [])})
+    assert isinstance(sc["kpis"]["net_spend_usd"], (int, float))
+    assert sc["months"] == []
+    dash = _dashboard_call("renderCost", sc)
+    assert "unavailable" in dash
+    assert "Spend data unavailable" in dash
+    # Spend KPI boxes must not fake a $0.00 total when CE failed.
+    assert re.search(r'class="value[^"]*">\$0\.00<', dash) is None
+    # Real $0.00 month still formats as money.
+    zero = {
+        "spend": {
+            "months": [
+                {
+                    "month": "2026-01-01",
+                    "gross_usd": 0.0,
+                    "refunds_and_credits_usd": 0.0,
+                    "net_usd": 0.0,
+                }
+            ]
+        },
+        "findings": [],
+        "errors": [],
+        "errors_total": 0,
+        "estimated_monthly_savings_usd": 0,
+        "estimated_annual_savings_usd": 0,
+    }
+    md_zero = present.markdown_for("cost", zero)
+    assert "Latest gross: **$0.00**" in md_zero
+    assert "unavailable" not in md_zero
 
 
 # --- report formats ----------------------------------------------------------
@@ -476,3 +516,141 @@ def test_dashboard_all_checks_denied() -> None:
     assert "30 errors" in html
     assert "Error list shortened" in html
     assert "No findings." not in html
+
+
+def test_inventory_wrapper_param_validation_shows_error_on_dashboard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exception path returns connected=null + counts={} — dashboard must still show the error."""
+    from aws_diagnostics_mcp import server
+
+    monkeypatch.setattr(server, "is_local_runtime", lambda: False)
+
+    def boom_connect_and_inventory(**_kwargs):
+        raise ParamValidationError(report="Invalid role ARN: arn:aws:iam::123456789012:role/x")
+
+    boom_connect_and_inventory.__name__ = "connect_and_inventory"
+    wrapped = server._bind_session(boom_connect_and_inventory)
+    result = asyncio.run(wrapped())
+    assert getattr(result, "isError", None) is True
+    sc = result.structuredContent or {}
+    assert sc.get("error")
+    assert sc.get("connected") is not True
+    assert sc.get("counts") == {}
+    html = _dashboard_call("renderInventory", sc)
+    assert 'class="error"' in html
+    assert "kpi-grid" not in html
+    assert "ParamValidationError" in html or UNTRUSTED_MARKER in html
+    # Markdown path also surfaces the cleaned error (not an empty inventory table).
+    md = present.markdown_for("inventory", {
+        "error": sc["error"],
+        "errors": sc.get("errors") or [sc["error"]],
+        "connected": sc.get("connected"),
+        "counts": sc.get("counts") or {},
+    })
+    assert "Connection failed" in md
+    assert "Resource | Count" not in md
+
+
+def test_report_fallback_and_unavailable_spend_wording(tmp_path: Path) -> None:
+    state.set_current_session("local-stdio")
+    state.RESULTS.clear()
+    state.INVENTORY.clear()
+    state.INVENTORY.update({"account_hash": "abc", "counts": {}})
+
+    # CE fallback: breakdown limited in present summary, MD report, PDF, dashboard.
+    tr = ToolResult(tool="cost_analyzer")
+    tr.summary = {
+        "spend": {
+            "months": [
+                {
+                    "month": "2026-01-01",
+                    "gross_usd": 10.0,
+                    "refunds_and_credits_usd": 0.0,
+                    "net_usd": 10.0,
+                    "total_usd": 10.0,
+                    "top_services": {"Amazon Elastic Compute Cloud - Compute": 10.0},
+                }
+            ],
+            "record_type_fallback": True,
+        },
+        "estimated_monthly_savings_usd": 0,
+        "estimated_annual_savings_usd": 0,
+    }
+    state.save_result(tr)
+    rep = report.build_report()
+    assert rep["spend"].get("record_type_fallback") is True
+    md = report.to_markdown(rep, "https://example.com/call")
+    assert "record-type breakdown unavailable" in md
+    assert "refunds and credits may not be separated" in md
+    present_md = present.markdown_for("report", rep)
+    assert "record-type breakdown unavailable" in present_md
+    sc = present.build_structured_content("report", rep)
+    assert sc["spend"]["record_type_fallback"] is True
+    dash = _dashboard_call("renderReport", sc)
+    assert "record-type breakdown unavailable" in dash
+    pdf_path = tmp_path / "fallback.pdf"
+    build_pdf(rep, "https://example.com/call", pdf_path)
+    from pypdf import PdfReader
+
+    pdf_text = "\n".join(p.extract_text() or "" for p in PdfReader(str(pdf_path)).pages)
+    assert "record-type breakdown unavailable" in pdf_text or "service only" in pdf_text.lower()
+    assert "Gross charges are separated from refunds and credits" not in pdf_text
+
+
+def test_pdf_phase_empty_message_incomplete_vs_clean(tmp_path: Path) -> None:
+    state.set_current_session("local-stdio")
+    state.RESULTS.clear()
+    state.INVENTORY.clear()
+    state.INVENTORY.update({"account_hash": "abc", "counts": {}})
+    from pypdf import PdfReader
+
+    # Clean account — keep "No findings in this phase."
+    state.save_result(ToolResult(tool="security_scanner"))
+    clean = report.build_report()
+    clean_pdf = tmp_path / "phase-clean.pdf"
+    build_pdf(clean, "https://example.com/call", clean_pdf)
+    clean_text = "\n".join(p.extract_text() or "" for p in PdfReader(str(clean_pdf)).pages)
+    assert "No findings in this phase" in clean_text
+    assert "may be incomplete" not in clean_text
+
+    # Incomplete with no findings — empty phases say checks may be incomplete.
+    state.RESULTS.clear()
+    tr = ToolResult(tool="security_scanner")
+    for i in range(3):
+        tr.errors.append(sanitize_error_text(f"AccessDenied-{i}"))
+    state.save_result(tr)
+    incomplete = report.build_report()
+    assert incomplete["errors_total"] == 3
+    inc_pdf = tmp_path / "phase-incomplete.pdf"
+    build_pdf(incomplete, "https://example.com/call", inc_pdf)
+    inc_text = "\n".join(p.extract_text() or "" for p in PdfReader(str(inc_pdf)).pages)
+    assert "Checks for this phase may be incomplete" in inc_text
+    assert "No findings in this phase" not in inc_text
+
+
+def test_report_spend_unavailable_when_ce_failed(tmp_path: Path) -> None:
+    state.set_current_session("local-stdio")
+    state.RESULTS.clear()
+    state.INVENTORY.clear()
+    state.INVENTORY.update({"account_hash": "abc", "counts": {}})
+    tr = ToolResult(tool="cost_analyzer")
+    tr.errors.append(sanitize_error_text("ce:GetCostAndUsage: AccessDenied"))
+    tr.summary = {
+        "spend": {},
+        "estimated_monthly_savings_usd": 0,
+        "estimated_annual_savings_usd": 0,
+    }
+    state.save_result(tr)
+    rep = report.build_report()
+    md = report.to_markdown(rep, "https://example.com/call")
+    assert "Spend data unavailable" in md
+    present_md = present.markdown_for("report", rep)
+    assert "Spend data unavailable" in present_md
+    pdf_path = tmp_path / "no-spend.pdf"
+    build_pdf(rep, "https://example.com/call", pdf_path)
+    from pypdf import PdfReader
+
+    pdf_text = "\n".join(p.extract_text() or "" for p in PdfReader(str(pdf_path)).pages)
+    assert "unavailable" in pdf_text.lower()
+    assert "$0.00" not in pdf_text.split("Estimated savings")[0] if "Estimated savings" in pdf_text else True

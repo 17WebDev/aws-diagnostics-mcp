@@ -308,6 +308,8 @@ def _make_flowables():
         def __init__(self, phase: dict[str, Any]):
             super().__init__()
             self.phase = phase
+            # Optional override when the scan was incomplete (empty phases ≠ clean).
+            self.empty_message = phase.get("empty_message")
 
         def _layout(self, width):
             rows = []
@@ -754,18 +756,23 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     ])
 
     months = _spend_months(rep)
+    spend_meta = rep.get("spend") if isinstance(rep.get("spend"), dict) else {}
+    record_type_fallback = bool(spend_meta.get("record_type_fallback"))
     latest = months[-1] if months else None
     if latest:
         net = latest.get("net_usd", latest.get("total_usd"))
         spend_val = _money(net, 2)
         adj = latest.get("refunds_and_credits_usd")
         ml = _month_label(latest.get("month", ""))
-        if adj:
+        if record_type_fallback:
+            # SERVICE-only fallback — do not claim gross vs refunds/credits separation.
+            spend_sub = f"{ml} net AWS spend (service-only breakdown)"
+        elif adj:
             spend_sub = f"{ml} net: {_money(latest.get('gross_usd'), 0)} gross, {_money(adj, 0)} refunds/credits"
         else:
             spend_sub = f"{ml} net AWS spend"
     else:
-        spend_val, spend_sub = "n/a", "Cost Explorer data not included"
+        spend_val, spend_sub = "unavailable", "Cost Explorer spend data unavailable"
     monthly_sav = rep.get("estimated_monthly_savings_usd") or 0.0
     sav_sub = (f"{_money(rep.get('estimated_annual_savings_usd') or 0, 0)} per year"
                if monthly_sav else "No priced savings identified")
@@ -820,9 +827,25 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
 
     if months:
         t, has_breakdown = _spend_table(months)
-        note = ("Gross charges are separated from refunds and credits, so one-off refunds do not distort service spend."
-                if has_breakdown else "Spend as reported by AWS Cost Explorer.")
+        if record_type_fallback:
+            note = (
+                "Spend is grouped by service only (record-type breakdown unavailable); "
+                "refunds and credits may not be separated."
+            )
+        elif has_breakdown:
+            note = (
+                "Gross charges are separated from refunds and credits, so one-off refunds "
+                "do not distort service spend."
+            )
+        else:
+            note = "Spend as reported by AWS Cost Explorer."
         story.append(KeepTogether([fl["SectionTitle"]("AWS spend overview", note), Spacer(1, 8), t]))
+        story.append(Spacer(1, 24))
+    elif "cost_analyzer" in (rep.get("tools_run") or []):
+        story.append(fl["SectionTitle"](
+            "AWS spend overview",
+            "Spend data unavailable — Cost Explorer queries could not be completed.",
+        ))
         story.append(Spacer(1, 24))
 
     story.append(CondPageBreak(170))
@@ -837,6 +860,8 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                                     "Sequenced by risk: contain critical exposures first, then close highs, then hygiene."))
     story.append(Spacer(1, 10))
     for ph in _phases(findings):
+        if incomplete and not ph.get("groups"):
+            ph = {**ph, "empty_message": "Checks for this phase may be incomplete."}
         story.append(fl["PhaseCard"](ph))
         story.append(Spacer(1, 10))
     story.append(Spacer(1, 12))

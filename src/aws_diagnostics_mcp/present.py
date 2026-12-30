@@ -364,14 +364,21 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
     if kind == "cost":
         spend = data.get("spend") if isinstance(data.get("spend"), dict) else {}
         kpis = _cost_kpis(spend)
+        months = _spend_months(spend)
+        # Missing CE months → display "unavailable" (structured KPI numbers stay numeric).
+        spend_available = bool(months)
+
+        def _spend_usd(value: Any) -> str:
+            return _fmt_usd(value) if spend_available else "unavailable"
+
         lines = [
             "## AWS Cost Analysis",
             "",
-            f"Latest gross: **{_fmt_usd(kpis['latest_gross_usd'])}** · "
-            f"Peak gross: **{_fmt_usd(kpis['peak_gross_usd'])}**  ",
-            f"Refunds & credits: **{_fmt_usd(kpis['refunds_and_credits_usd'])}** · "
-            f"Net spend: **{_fmt_usd(kpis['net_spend_usd'])}**  ",
-            f"MoM net change: **{_fmt_pct(kpis['mom_net_change_pct'])}**",
+            f"Latest gross: **{_spend_usd(kpis['latest_gross_usd'])}** · "
+            f"Peak gross: **{_spend_usd(kpis['peak_gross_usd'])}**  ",
+            f"Refunds & credits: **{_spend_usd(kpis['refunds_and_credits_usd'])}** · "
+            f"Net spend: **{_spend_usd(kpis['net_spend_usd'])}**  ",
+            f"MoM net change: **{_fmt_pct(kpis['mom_net_change_pct']) if spend_available else 'unavailable'}**",
             "",
             f"Estimated savings: **{_fmt_usd(data.get('estimated_monthly_savings_usd'))}/mo** "
             f"(**{_fmt_usd(data.get('estimated_annual_savings_usd'))}/yr**)",
@@ -391,14 +398,14 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             "| Month | Gross charges | Refunds & credits | Net spend |",
             "|---|---|---|---|",
         ]
-        for m in _spend_months(spend):
+        for m in months:
             lines.append(
                 f"| {_escape_md(m.get('month'))} | {_fmt_usd(m.get('gross_usd'))} | "
                 f"{_fmt_usd(m.get('refunds_and_credits_usd'))} | "
                 f"**{_fmt_usd(m.get('net_usd'))}** |"
             )
-        if not _spend_months(spend):
-            lines.append("| — | — | — | — |")
+        if not months:
+            lines.append("| — | unavailable | unavailable | unavailable |")
         findings = _cap_findings(data.get("findings"))
         if findings:
             lines += ["", "### Findings", ""]
@@ -477,6 +484,7 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
         total = sum(int(severity.get(k) or 0) for k in ("critical", "high", "medium", "low", "info"))
         cta = data.get("cta") if isinstance(data.get("cta"), dict) else {}
         cta_url = cta.get("url") or REVIEW_FINDINGS_URL
+        spend = data.get("spend") if isinstance(data.get("spend"), dict) else {}
         lines = [
             "## AWS Diagnostics Report",
             "",
@@ -493,6 +501,14 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
         notice = _incomplete_scan_message(data)
         if notice:
             lines += [f"**Note:** {notice}", ""]
+        if spend.get("record_type_fallback") or data.get("record_type_fallback"):
+            lines += [
+                "**Note:** Spend is grouped by service only (record-type breakdown "
+                "unavailable); refunds and credits may not be separated.",
+                "",
+            ]
+        elif not _spend_months(spend) and "cost_analyzer" in (data.get("tools_run") or []):
+            lines += ["**Note:** Spend data unavailable.", ""]
         lines += [
             "| Severity | Finding | Region |",
             "|---|---|---|",
