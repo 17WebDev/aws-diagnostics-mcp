@@ -118,6 +118,19 @@ def to_markdown(rep: dict[str, Any], link: str) -> str:
         "## Findings",
         "",
     ]
+    err_total = rep.get("errors_total")
+    if not isinstance(err_total, int) or err_total < 0:
+        err_total = len(rep.get("errors") or [])
+    err_truncated = bool(rep.get("errors_truncated")) or (
+        isinstance(rep.get("errors"), list) and err_total > len(rep.get("errors") or [])
+    )
+    if err_total > 0:
+        unit = "error" if err_total == 1 else "errors"
+        notice = f"Some checks could not be completed ({err_total} {unit})."
+        if err_truncated:
+            notice += " Error list shortened."
+        lines += [f"**Note:** {notice}", ""]
+
     for f in rep["findings"]:
         loc = f" ({sanitize_finding_text(f['region'])})" if f.get("region") else ""
         lines.append(
@@ -129,7 +142,14 @@ def to_markdown(rep: dict[str, Any], link: str) -> str:
         if f.get("recommendation"):
             lines.append(f"  - Fix: {sanitize_finding_text(f['recommendation'])}")
     if not rep["findings"]:
-        lines.append("No findings recorded.")
+        if err_total > 0:
+            unit = "error" if err_total == 1 else "errors"
+            lines.append(
+                f"Scan incomplete — some checks could not be completed ({err_total} {unit}). "
+                "Do not treat this as a clean account."
+            )
+        else:
+            lines.append("No findings recorded.")
     lines += ["", "## Prioritized remediation roadmap", ""]
     for r in rep["remediation_roadmap"]:
         lines.append(

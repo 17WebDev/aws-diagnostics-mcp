@@ -299,18 +299,41 @@
   }
 
   function errorCount(data) {
-    var errs = data && data.errors;
+    if (!data) return 0;
+    if (typeof data.errors_total === "number" && data.errors_total >= 0) {
+      return data.errors_total;
+    }
+    var errs = data.errors;
     return Array.isArray(errs) ? errs.length : 0;
+  }
+
+  function errorsTruncated(data) {
+    if (!data) return false;
+    if (data.errors_truncated) return true;
+    var errs = data.errors;
+    var listed = Array.isArray(errs) ? errs.length : 0;
+    return errorCount(data) > listed;
   }
 
   function incompleteNotice(data) {
     var n = errorCount(data);
     if (!n) return "";
-    return (
-      '<div class="notice">Some checks could not be completed (' +
+    var msg =
+      "Some checks could not be completed (" +
       esc(String(n)) +
       (n === 1 ? " error" : " errors") +
-      ").</div>"
+      ").";
+    if (errorsTruncated(data)) {
+      msg += " Error list shortened.";
+    }
+    return '<div class="notice">' + msg + "</div>";
+  }
+
+  function fallbackSpendNotice(data) {
+    if (!data || !data.record_type_fallback) return "";
+    return (
+      '<div class="notice">Spend is grouped by service only (record-type breakdown ' +
+      "unavailable); refunds and credits may not be separated.</div>"
     );
   }
 
@@ -415,7 +438,8 @@
   }
 
   function renderInventory(data) {
-    if (data.connected === false || data.error) {
+    // Fail-outright: show the cleaned error, never an empty inventory table.
+    if (data.connected === false || (data.error && !data.counts)) {
       return '<div class="error">' + escText(data.error || "Connection failed.") + "</div>";
     }
     var scanned = data.regions_scanned || [];
@@ -438,7 +462,8 @@
     var sub =
       "Account " + esc(data.account_hash || "n/a") +
       " · " + esc(data.principal_type || "n/a");
-    return header("AWS Inventory", sub) + chips + '<div class="kpi-grid">' + boxes + "</div>";
+    return header("AWS Inventory", sub) + incompleteNotice(data) + chips +
+      '<div class="kpi-grid">' + boxes + "</div>";
   }
 
   function renderCost(data) {
@@ -474,7 +499,7 @@
     }
     table += "</tbody></table>";
     return header("AWS Cost Analysis", "Gross, credits, and net spend") +
-      incompleteNotice(data) + boxes + table;
+      incompleteNotice(data) + fallbackSpendNotice(data) + boxes + table;
   }
 
   function renderSecurity(data) {
@@ -690,6 +715,25 @@
     ro.observe(root);
   }
   window.addEventListener("load", reportSize);
+
+  // Node/unit-test hook — exposes real dashboard helpers without changing UI behavior.
+  try {
+    (typeof globalThis !== "undefined" ? globalThis : window).__AWS_DIAG_DASHBOARD__ = {
+      esc: esc,
+      unescapeMd: unescapeMd,
+      escText: escText,
+      errorCount: errorCount,
+      errorsTruncated: errorsTruncated,
+      incompleteNotice: incompleteNotice,
+      fallbackSpendNotice: fallbackSpendNotice,
+      findingsTable: findingsTable,
+      renderInventory: renderInventory,
+      renderCost: renderCost,
+      renderSecurity: renderSecurity,
+      renderDrift: renderDrift,
+      renderReport: renderReport
+    };
+  } catch (_) {}
 })();
   </script>
 </body>

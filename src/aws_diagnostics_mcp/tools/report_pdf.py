@@ -372,7 +372,8 @@ def _make_flowables():
             if not self.rows:
                 c.setFillColor(_hex(MUTED))
                 c.setFont(F["r"], 8.5)
-                c.drawString(20, y - 12, "No findings in this phase.")
+                empty = getattr(self, "empty_message", None) or "No findings in this phase."
+                c.drawString(20, y - 12, empty)
                 return
             for idx, (g, a_lines, e_lines) in enumerate(self.rows, start=1):
                 y -= 11
@@ -460,7 +461,29 @@ def _make_flowables():
             "Pill": Pill, "PhaseCard": PhaseCard, "CTABox": CTABox}
 
 
-def _findings_table(findings: list[dict[str, Any]], fl: dict[str, Any]):
+def _error_total(rep: dict[str, Any]) -> int:
+    total = rep.get("errors_total")
+    if isinstance(total, int) and total >= 0:
+        return total
+    errs = rep.get("errors")
+    return len(errs) if isinstance(errs, list) else 0
+
+
+def _incomplete_scan_plain(rep: dict[str, Any]) -> str | None:
+    n = _error_total(rep)
+    if n <= 0:
+        return None
+    unit = "error" if n == 1 else "errors"
+    msg = f"Some checks could not be completed ({n} {unit})."
+    truncated = bool(rep.get("errors_truncated")) or (
+        isinstance(rep.get("errors"), list) and n > len(rep.get("errors") or [])
+    )
+    if truncated:
+        msg += " Error list shortened."
+    return msg
+
+
+def _findings_table(findings: list[dict[str, Any]], fl: dict[str, Any], rep: dict[str, Any] | None = None):
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.platypus import Paragraph, Table, TableStyle
 
@@ -486,7 +509,14 @@ def _findings_table(findings: list[dict[str, Any]], fl: dict[str, Any]):
         ("BOTTOMPADDING", (0, 1), (-1, -1), 6),
     ]
     if not findings:
-        rows.append([Paragraph("No findings recorded.", cell), "", "", ""])
+        empty_msg = "No findings recorded."
+        notice = _incomplete_scan_plain(rep or {})
+        if notice:
+            empty_msg = (
+                f"Scan incomplete — {notice[0].lower() + notice[1:]} "
+                "Do not treat this as a clean account."
+            )
+        rows.append([Paragraph(format_untrusted_for_html(empty_msg), cell), "", "", ""])
         style.append(("SPAN", (0, 1), (-1, 1)))
     zebra = 0
     for sev in SEV_ORDER:
@@ -760,9 +790,19 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     cats = rep.get("top_gap_categories") or []
     crit = [f for f in findings if f.get("severity") == "critical"]
     bits = []
+    incomplete = _incomplete_scan_plain(rep)
     if total:
         bits.append(f"The read-only scan identified <b>{total} findings</b>, including "
                     f"<b>{counts.get('critical', 0)} critical</b> and <b>{counts.get('high', 0)} high</b> severity issues.")
+        if incomplete:
+            bits.append(format_untrusted_for_html(incomplete))
+    elif incomplete:
+        bits.append(
+            format_untrusted_for_html(
+                f"Scan incomplete — {incomplete[0].lower() + incomplete[1:]} "
+                "Do not treat this as a clean account."
+            )
+        )
     else:
         bits.append("The read-only scan identified no findings.")
     if crit:
@@ -789,7 +829,7 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     story.append(fl["SectionTitle"]("Findings by severity",
                                     "Every finding from the scan, grouped by severity, with the recommended fix."))
     story.append(Spacer(1, 8))
-    story.append(_findings_table(findings, fl))
+    story.append(_findings_table(findings, fl, rep))
     story.append(Spacer(1, 26))
 
     story.append(CondPageBreak(220))
