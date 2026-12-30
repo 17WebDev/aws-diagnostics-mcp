@@ -57,6 +57,7 @@ from .attribution import (
 )
 from .present import present_tool_result
 from .privacy_log import (
+    LIFESPAN_FAILED_TYPES,
     access_log_route,
     email_domain_type_for_log,
     install_hosted_logging_privacy,
@@ -1474,10 +1475,7 @@ class PrivacyExceptionMiddleware:
 
             async def _lifespan_send(message: Any) -> None:
                 msg_type = message.get("type") if isinstance(message, dict) else None
-                if msg_type in (
-                    "lifespan.startup.failed",
-                    "lifespan.shutdown.failed",
-                ):
+                if msg_type in LIFESPAN_FAILED_TYPES:
                     phase = "startup" if "startup" in str(msg_type) else "shutdown"
                     raw = ""
                     try:

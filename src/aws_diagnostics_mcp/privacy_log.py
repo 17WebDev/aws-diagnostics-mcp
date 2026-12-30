@@ -87,7 +87,7 @@ _MCP_REQ_PATH_RE = re.compile(
 _TRACEBACK_FILE_RE = re.compile(
     r'^\s*File "(?P<path>[^"]+)", line (?P<line>\d+)(?:, in (?P<func>\S+))?'
 )
-_LIFESPAN_FAILED_TYPES = frozenset(
+LIFESPAN_FAILED_TYPES = frozenset(
     {"lifespan.startup.failed", "lifespan.shutdown.failed"}
 )
 
