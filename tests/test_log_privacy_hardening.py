@@ -7,16 +7,12 @@ Never runs ``tests/test_oauth_browser_csp.py``. Dummy local CRM only.
 from __future__ import annotations
 
 import logging
-import traceback
 from collections import namedtuple
 from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
 from starlette.applications import Starlette
-from starlette.responses import PlainTextResponse
-from starlette.routing import Route
-from starlette.testclient import TestClient
 
 from aws_diagnostics_mcp import privacy_log as privacy_log_mod
 from aws_diagnostics_mcp.privacy_log import (
