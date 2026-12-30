@@ -206,22 +206,12 @@ def test_handler_gets_redacted_copy_preserves_namedtuple_filter_errors_surface()
     finally:
         root.removeHandler(handler2)
 
-    # Fail-closed: redaction errors must not emit the original sensitive text.
-    redact = privacy_log_mod.redact_log_record
-    bad = logging.LogRecord(
-        name="t",
-        level=logging.ERROR,
-        pathname=__file__,
-        lineno=1,
-        msg=f"secret {CANARY_EMAIL} {CANARY_KEY}",
-        args=(),
-        exc_info=None,
+    # Fail-closed: traceback-shaped dumps must not keep canaries / raw Traceback.
+    tb = (
+        "Traceback (most recent call last):\n  File \"x.py\", line 1, in z\n"
+        f"RuntimeError: email={CANARY_EMAIL} company={CANARY_COMPANY} "
+        f"token={CANARY_KEY}"
     )
-    # Force an internal failure path by breaking msg into a non-str mid-flight is
-    # hard; instead assert redact_log_record never leaves canaries when given a
-    # traceback-shaped dump.
-    tb = "Traceback (most recent call last):\n  File \"x.py\", line 1, in z\n" \
-         f"RuntimeError: email={CANARY_EMAIL} company={CANARY_COMPANY} token={CANARY_KEY}"
     dump = logging.LogRecord(
         name="uvicorn.error",
         level=logging.ERROR,
@@ -231,7 +221,7 @@ def test_handler_gets_redacted_copy_preserves_namedtuple_filter_errors_surface()
         args=(),
         exc_info=None,
     )
-    redact(dump)
+    privacy_log_mod.redact_log_record(dump)
     out = dump.getMessage()
     assert CANARY_EMAIL not in out
     assert CANARY_KEY not in out
