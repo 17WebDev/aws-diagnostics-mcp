@@ -9,7 +9,7 @@ from botocore.exceptions import ClientError
 from .. import state
 from ..aws_client import get_connection, safe_call
 from ..models import Finding, Severity, ToolResult
-from ..untrusted import sanitize_untrusted
+from ..untrusted import sanitize_id_component, sanitize_untrusted
 
 SENSITIVE_PORTS = {22, 3389, 3306, 5432, 1433, 6379, 27017, 9200}
 
@@ -132,7 +132,7 @@ def security_scanner() -> dict[str, Any]:
         public, why = _bucket_is_public(s3, b["name"], errs)
         if public:
             findings.append(Finding(
-                id=f"sec-s3-public-{b['name']}", tool="security_scanner", category="public_storage",
+                id=f"sec-s3-public-{sanitize_id_component(b['name'])}", tool="security_scanner", category="public_storage",
                 severity=Severity.CRITICAL, title=f"Public S3 bucket {b_name}",
                 detail=sanitize_untrusted(why) if why else "",
                 resource=b_name, recommendation="Enable Block Public Access and review the bucket policy and ACLs.",
@@ -143,7 +143,7 @@ def security_scanner() -> dict[str, Any]:
             code = exc.response.get("Error", {}).get("Code")
             if code == "ServerSideEncryptionConfigurationNotFoundError":
                 findings.append(Finding(
-                    id=f"sec-s3-unencrypted-{b['name']}", tool="security_scanner", category="unencrypted_storage",
+                    id=f"sec-s3-unencrypted-{sanitize_id_component(b['name'])}", tool="security_scanner", category="unencrypted_storage",
                     severity=Severity.LOW, title=f"S3 bucket {b_name} has no default encryption configured",
                     resource=b_name, recommendation="Enable default SSE-S3 or SSE-KMS encryption.",
                 ))
@@ -160,7 +160,7 @@ def security_scanner() -> dict[str, Any]:
             sev = Severity.CRITICAL if (ports & {22, 3389}) or all_traffic else (Severity.HIGH if ports else Severity.MEDIUM)
             port_desc = "all traffic" if all_traffic else (f"ports {sorted(ports)}" if ports else f"port {perm.get('FromPort')}-{perm.get('ToPort')}")
             findings.append(Finding(
-                id=f"sec-sg-open-{sg['region']}-{sg['id']}-{perm.get('FromPort', 'all')}", tool="security_scanner",
+                id=f"sec-sg-open-{sg['region']}-{sanitize_id_component(sg['id'])}-{perm.get('FromPort', 'all')}", tool="security_scanner",
                 category="network_exposure", severity=sev,
                 title=f"Security group {sg_id} ({sg_name}) open to 0.0.0.0/0 on {port_desc}",
                 resource=sg_id, region=sg["region"],
@@ -188,7 +188,7 @@ def security_scanner() -> dict[str, Any]:
                 login = False
         if mfa is not None and not mfa.get("MFADevices") and login:
             findings.append(Finding(
-                id=f"sec-iam-user-mfa-{u['name']}", tool="security_scanner", category="identity",
+                id=f"sec-iam-user-mfa-{sanitize_id_component(u['name'])}", tool="security_scanner", category="identity",
                 severity=Severity.HIGH, title=f"IAM user {u_name} has console access without MFA",
                 resource=u_name, recommendation="Require MFA for all console users.",
             ))
@@ -196,7 +196,7 @@ def security_scanner() -> dict[str, Any]:
         for p in (attached or {}).get("AttachedPolicies", []):
             if p.get("PolicyArn", "").endswith(":policy/AdministratorAccess"):
                 findings.append(Finding(
-                    id=f"sec-iam-admin-user-{u['name']}", tool="security_scanner", category="identity",
+                    id=f"sec-iam-admin-user-{sanitize_id_component(u['name'])}", tool="security_scanner", category="identity",
                     severity=Severity.HIGH, title=f"IAM user {u_name} has AdministratorAccess attached",
                     resource=u_name, recommendation="Replace with least-privilege roles assumed via federation.",
                 ))
@@ -205,7 +205,7 @@ def security_scanner() -> dict[str, Any]:
             if _policy_is_admin((doc or {}).get("PolicyDocument")):
                 p_label = sanitize_untrusted(pname)
                 findings.append(Finding(
-                    id=f"sec-iam-wildcard-user-{u['name']}-{pname}", tool="security_scanner", category="identity",
+                    id=f"sec-iam-wildcard-user-{sanitize_id_component(u['name'])}-{sanitize_id_component(pname)}", tool="security_scanner", category="identity",
                     severity=Severity.HIGH, title=f"IAM user {u_name} inline policy {p_label} allows * on *",
                     resource=u_name, recommendation="Scope the policy to the specific actions and resources needed.",
                 ))
@@ -217,7 +217,7 @@ def security_scanner() -> dict[str, Any]:
         for p in (attached or {}).get("AttachedPolicies", []):
             if p.get("PolicyArn", "").endswith(":policy/AdministratorAccess"):
                 findings.append(Finding(
-                    id=f"sec-iam-admin-role-{r['name']}", tool="security_scanner", category="identity",
+                    id=f"sec-iam-admin-role-{sanitize_id_component(r['name'])}", tool="security_scanner", category="identity",
                     severity=Severity.MEDIUM, title=f"IAM role {r_name} has AdministratorAccess attached",
                     resource=r_name, recommendation="Scope the role to least privilege.",
                 ))
@@ -227,7 +227,7 @@ def security_scanner() -> dict[str, Any]:
         if v.get("encrypted") is False:
             v_id = sanitize_untrusted(v["id"])
             findings.append(Finding(
-                id=f"sec-ebs-unencrypted-{v['id']}", tool="security_scanner", category="unencrypted_storage",
+                id=f"sec-ebs-unencrypted-{sanitize_id_component(v['id'])}", tool="security_scanner", category="unencrypted_storage",
                 severity=Severity.MEDIUM, title=f"Unencrypted EBS volume {v_id}", resource=v_id, region=v["region"],
                 recommendation="Enable EBS encryption by default and migrate the volume to an encrypted copy.",
             ))
@@ -235,13 +235,13 @@ def security_scanner() -> dict[str, Any]:
         db_id = sanitize_untrusted(db["id"])
         if db.get("encrypted") is False:
             findings.append(Finding(
-                id=f"sec-rds-unencrypted-{db['id']}", tool="security_scanner", category="unencrypted_storage",
+                id=f"sec-rds-unencrypted-{sanitize_id_component(db['id'])}", tool="security_scanner", category="unencrypted_storage",
                 severity=Severity.HIGH, title=f"Unencrypted RDS instance {db_id}", resource=db_id, region=db["region"],
                 recommendation="Restore from an encrypted snapshot into a new encrypted instance.",
             ))
         if db.get("public"):
             findings.append(Finding(
-                id=f"sec-rds-public-{db['id']}", tool="security_scanner", category="network_exposure",
+                id=f"sec-rds-public-{sanitize_id_component(db['id'])}", tool="security_scanner", category="network_exposure",
                 severity=Severity.HIGH, title=f"RDS instance {db_id} is publicly accessible", resource=db_id, region=db["region"],
                 recommendation="Disable public accessibility and reach the database through private networking.",
             ))

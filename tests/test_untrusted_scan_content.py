@@ -13,6 +13,8 @@ from aws_diagnostics_mcp.tools import cost, drift, report, security
 from aws_diagnostics_mcp.untrusted import (
     UNTRUSTED_MARKER,
     UNTRUSTED_MAX_LEN,
+    sanitize_finding_fields,
+    sanitize_id_component,
     sanitize_untrusted,
 )
 
@@ -58,8 +60,103 @@ def test_sanitize_untrusted_marks_caps_and_strips() -> None:
     assert "](https://" not in md or "\\]" in md or "\\(" in md
     assert UNTRUSTED_MARKER in md
 
-    # Already marked — no double wrap
+    # Second pass over our own output stays single-marked and stable
     assert sanitize_untrusted(out) == out
+
+
+def test_attacker_untrusted_marker_prefix_still_cleaned_and_capped() -> None:
+    """Names that imitate or nest the marker must not skip cleaning/capping."""
+    # Prefix alone must not bypass length cap on the payload that follows.
+    long_payload = "B" * 400
+    forged = f"{UNTRUSTED_MARKER}{long_payload}"
+    out = sanitize_untrusted(forged)
+    assert out.startswith(UNTRUSTED_MARKER)
+    # Only one marker prefix
+    assert out[len(UNTRUSTED_MARKER) :].startswith(UNTRUSTED_MARKER) is False
+    assert len(out) <= len(UNTRUSTED_MARKER) + UNTRUSTED_MAX_LEN
+
+    # Markdown / HTML / bidi inside a forged marker still get neutralized
+    forged_md = f"{UNTRUSTED_MARKER}{PAYLOADS['md_link']}<script>x</script>\u202e"
+    cleaned = sanitize_untrusted(forged_md)
+    assert cleaned.startswith(UNTRUSTED_MARKER)
+    assert "\u202e" not in cleaned
+    assert "<script>" not in cleaned.lower() or "\\<" in cleaned
+    assert "](https://" not in cleaned or "\\]" in cleaned or "\\(" in cleaned
+
+    # Nested / closed markers peeled before cleaning (must not look "already processed")
+    nested = f"{UNTRUSTED_MARKER}{UNTRUSTED_MARKER}name|break"
+    nested_out = sanitize_untrusted(nested)
+    assert nested_out.count(UNTRUSTED_MARKER) == 1
+    assert nested_out == sanitize_untrusted("name|break")
+    assert "\\|" in nested_out
+
+    # Double application remains sensible — including names with breakout chars
+    once = sanitize_untrusted("my-bucket")
+    twice = sanitize_untrusted(once)
+    assert once == twice == f"{UNTRUSTED_MARKER}my-bucket"
+    pipe_once = sanitize_untrusted("a|b[c](d)")
+    pipe_twice = sanitize_untrusted(pipe_once)
+    assert pipe_once == pipe_twice
+    assert pipe_once.startswith(UNTRUSTED_MARKER)
+    assert pipe_once.count(UNTRUSTED_MARKER) == 1
+
+
+def test_finding_ids_scrub_raw_resource_names() -> None:
+    """Finding.id must not carry raw attacker-controlled names into report JSON."""
+    evil = PAYLOADS["html_script"] + PAYLOADS["hidden_unicode"]
+    raw = {
+        "id": f"sec-s3-public-{evil}",
+        "title": f"Public S3 bucket {evil}",
+        "resource": evil,
+        "severity": "critical",
+        "category": "public_storage",
+        "recommendation": "fix",
+    }
+    scrubbed = sanitize_finding_fields(raw)
+    assert isinstance(scrubbed["id"], str)
+    assert "<script>" not in scrubbed["id"].lower()
+    assert "\u202e" not in scrubbed["id"]
+    assert "\u200b" not in scrubbed["id"]
+    # Stable for the same input
+    assert scrubbed["id"] == sanitize_finding_fields(raw)["id"]
+    # Resource still marked; id stays a plain scrubbed string (type unchanged)
+    assert scrubbed["resource"].startswith(UNTRUSTED_MARKER)
+
+    # Component helper is deterministic and strips injection
+    a = sanitize_id_component(evil)
+    b = sanitize_id_component(evil)
+    assert a == b
+    assert "<script>" not in a.lower()
+    assert "\u202e" not in a
+
+    # Report builder path includes scrubbed ids
+    state.set_current_session("local-stdio")
+    state.RESULTS.clear()
+    state.INVENTORY.clear()
+    state.INVENTORY["account_hash"] = "test"
+    tr = ToolResult(tool="connect_and_inventory")
+    tr.summary = {"connected": True, "counts": {}}
+    state.save_result(tr)
+    sec = ToolResult(tool="security_scanner")
+    sec.findings.append(
+        Finding(
+            id=f"sec-s3-public-{evil}",
+            tool="security_scanner",
+            category="public_storage",
+            severity=Severity.CRITICAL,
+            title=f"Public S3 bucket {evil}",
+            resource=evil,
+        )
+    )
+    state.save_result(sec)
+    state.save_result(ToolResult(tool="cost_analyzer", summary={"spend": {}}, findings=[]))
+    state.save_result(ToolResult(tool="config_drift_checker", summary={}, findings=[]))
+    rep = report.build_report()
+    assert rep["findings"]
+    for f in rep["findings"]:
+        assert isinstance(f["id"], str)
+        assert "<script>" not in f["id"].lower()
+        assert "\u202e" not in f["id"]
 
 
 def test_clean_control_name_stays_readable() -> None:
@@ -189,11 +286,17 @@ def test_security_scanner_sanitizes_all_named_sources(monkeypatch: pytest.Monkey
 
     titles = " ".join(f.get("title", "") for f in findings)
     resources = " ".join(str(f.get("resource") or "") for f in findings)
+    ids = " ".join(str(f.get("id") or "") for f in findings)
     blob = titles + " " + resources
     assert UNTRUSTED_MARKER in blob
     assert "<script>" not in titles.lower()
     assert "\u202e" not in blob
     assert "![alt](" not in titles or "\\!" in titles or "\\[" in titles
+    # Finding ids are stable strings without raw resource-name injection
+    assert findings and all(isinstance(f.get("id"), str) for f in findings)
+    assert "\u202e" not in ids
+    assert "\u200b" not in ids
+    assert "<script>" not in ids.lower()
 
     # Presentation layer also marks structuredContent
     presented = present.present_tool_result("security", out)
@@ -205,6 +308,8 @@ def test_security_scanner_sanitizes_all_named_sources(monkeypatch: pytest.Monkey
         assert str(f["resource"]).startswith(UNTRUSTED_MARKER)
         _assert_safe_text(str(f.get("title") or ""))
         _assert_safe_text(str(f["resource"]), require_marker=True)
+        # structuredContent intentionally omits id; scrubbing is for report JSON / raw findings
+        assert "id" not in f
     # SG / bucket / IAM titles that embed attacker-controlled names must be marked
     assert any(UNTRUSTED_MARKER in (f.get("title") or "") for f in named)
     md = presented.content[0].text

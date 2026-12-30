@@ -7,6 +7,7 @@ token subject and cannot read or use another sign-in's MCP session.
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 from starlette.applications import Starlette
@@ -66,7 +67,12 @@ def test_same_email_separate_token_cannot_reuse_session() -> None:
     attacker_token, attacker_claims = _token("victim@example.com")  # same email, new sign-in
     assert victim_claims.sub != attacker_claims.sub
 
-    state.bind_or_verify_oauth(key, sub=victim_claims.sub, email=victim_claims.email)
+    state.bind_or_verify_oauth(
+        key,
+        sub=victim_claims.sub,
+        email=victim_claims.email,
+        token_fp=victim_claims.token_fp,
+    )
     state.set_current_session(key)
     state.INVENTORY["secret_bucket"] = "victim-private-bucket"
     result = ToolResult(tool="security_scanner")
@@ -118,7 +124,7 @@ def test_same_email_separate_token_cannot_reuse_session() -> None:
 
     sess = state.peek_session(key)
     assert sess is not None
-    assert sess.oauth_sub == victim_claims.sub
+    assert sess.oauth_sub == victim_claims.token_fp
     assert sess.inventory.get("secret_bucket") == "victim-private-bucket"
 
 
@@ -135,7 +141,7 @@ def test_original_client_keeps_working_across_requests() -> None:
             assert resp.status_code == 200
     sess = state.peek_session(f"http:{sid}")
     assert sess is not None
-    assert sess.oauth_sub == claims.sub
+    assert sess.oauth_sub == claims.token_fp
 
 
 def test_api_key_binds_to_key_not_email_and_existing_key_keeps_working() -> None:
@@ -201,7 +207,12 @@ def test_tool_wrapper_rejects_same_email_different_token() -> None:
     key = "http:wrap-same-email"
     victim_token, victim_claims = _token("victim@example.com")
     attacker_token, _ = _token("victim@example.com")
-    state.bind_or_verify_oauth(key, sub=victim_claims.sub, email=victim_claims.email)
+    state.bind_or_verify_oauth(
+        key,
+        sub=victim_claims.sub,
+        email=victim_claims.email,
+        token_fp=victim_claims.token_fp,
+    )
 
     called = {"n": 0}
 
@@ -251,6 +262,77 @@ def test_tool_wrapper_rejects_same_email_different_token() -> None:
 
 def test_oauth_identity_key_ignores_email_alone() -> None:
     assert state.oauth_identity_key(sub=None, email="victim@example.com") is None
+    assert state.oauth_identity_key(sub="victim@example.com", email="victim@example.com") is None
     assert state.oauth_identity_key(sub="tok_abc", email="victim@example.com") == "tok_abc"
+    assert (
+        state.oauth_identity_key(
+            sub="victim@example.com",
+            email="victim@example.com",
+            token_fp="atp_deadbeef",
+        )
+        == "atp_deadbeef"
+    )
     assert state.api_key_identity("ost_abc") == "apikey:ost_abc"
     assert state.api_key_identity(None) is None
+
+
+def test_two_legacy_email_sub_tokens_cannot_share_session() -> None:
+    """Pre-fix tokens (sub=email) remain valid but must not share sessions."""
+    sid = "mcp-sid-legacy"
+    key = f"http:{sid}"
+    # Distinct iat so payloads (and signatures) differ while sub stays the email.
+    # Keep both within the access-token TTL so verify_access_token accepts them.
+    now = int(time.time())
+    t1, c1 = oauth.issue_legacy_email_sub_token_for_tests(
+        email="victim@example.com",
+        company="Acme",
+        client_id="test-client",
+        iat=now - 60,
+    )
+    t2, c2 = oauth.issue_legacy_email_sub_token_for_tests(
+        email="victim@example.com",
+        company="Acme",
+        client_id="test-client",
+        iat=now - 30,
+    )
+    assert c1.sub == c2.sub == "victim@example.com"
+    assert c1.token_fp != c2.token_fp
+    assert oauth.verify_access_token(t1).token_fp == c1.token_fp
+
+    with TestClient(_gated_ok_app()) as client:
+        ok = client.post(
+            "/mcp",
+            content=b"{}",
+            headers={"Authorization": f"Bearer {t1}", "mcp-session-id": sid},
+        )
+        assert ok.status_code == 200
+
+        # Same legacy token keeps working for its owner
+        again = client.post(
+            "/mcp",
+            content=b"{}",
+            headers={"Authorization": f"Bearer {t1}", "mcp-session-id": sid},
+        )
+        assert again.status_code == 200
+
+        # Different legacy token, same email → 403
+        other = client.post(
+            "/mcp",
+            content=b"{}",
+            headers={"Authorization": f"Bearer {t2}", "mcp-session-id": sid},
+        )
+        assert other.status_code == 403
+
+        # New-format token for same email also cannot join
+        new_tok, _ = _token("victim@example.com")
+        mixed = client.post(
+            "/mcp",
+            content=b"{}",
+            headers={"Authorization": f"Bearer {new_tok}", "mcp-session-id": sid},
+        )
+        assert mixed.status_code == 403
+
+    sess = state.peek_session(key)
+    assert sess is not None
+    assert sess.oauth_sub == c1.token_fp
+    assert sess.oauth_sub.startswith("atp_")

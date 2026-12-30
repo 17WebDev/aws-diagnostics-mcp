@@ -281,11 +281,11 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
         claims = _oauth_claims_from_ctx(ctx)
         _log_oauth_identity(claims)
 
-        # Prefer OAuth token subject (unique per sign-in). Else bind to the
-        # specific ost_ API key — never to email alone — so a second signup
-        # that only typed the same address cannot reuse this session.
+        # Prefer per-token fingerprint (covers legacy email-sub tokens). Else
+        # bind to the specific ost_ API key — never to email alone.
         bind_sub = claims.sub if claims else state.api_key_identity(keys.current_key())
         bind_email = claims.email if claims else None
+        bind_fp = claims.token_fp if claims else None
         if bind_email is None and keys.current_key():
             record = keys.get_key(keys.current_key())
             bind_email = record.email if record else None
@@ -295,6 +295,7 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
                 session_key,
                 sub=bind_sub,
                 email=bind_email,
+                token_fp=bind_fp,
             )
         except state.SessionAccessDenied as exc:
             # Fail closed: never run tools against another caller's session/role.
@@ -1408,9 +1409,8 @@ class McpOAuthGate:
             )
             return
 
-        # Resolve caller identity: OAuth sub (unique per sign-in) or issued ost_ API key.
-        # Query-string ?key= and Bearer ost_… are both accepted for key identity.
-        # Only keys present in the issued store bind a session (unknown ost_ strings do not).
+        # Resolve caller identity: token fingerprint (all OAuth tokens, including
+        # legacy email-sub) or issued ost_ API key. Never email alone.
         api_key = keys.extract_key_from_request(_GateKeyRequest(scope))
         issued = keys.get_key(api_key) if api_key else None
         if issued is None:
@@ -1418,14 +1418,17 @@ class McpOAuthGate:
         key_sub = state.api_key_identity(api_key) if api_key else None
         caller_sub = claims.sub if claims else key_sub
         caller_email = claims.email if claims else (issued.email if issued else None)
+        caller_fp = claims.token_fp if claims else None
+        caller_identity = state.oauth_identity_key(
+            sub=caller_sub, email=caller_email, token_fp=caller_fp
+        )
 
         # Cross-customer session lock: reject hijacked mcp-session-id reuse.
         sid = (headers.get("mcp-session-id") or "").strip()
         if sid:
             sess = state.peek_session(f"http:{sid}")
             if sess is not None and sess.oauth_sub:
-                caller = state.oauth_identity_key(sub=caller_sub, email=caller_email)
-                if caller is None:
+                if caller_identity is None:
                     www = oauth.www_authenticate_header()
                     await _send_json_error(
                         send,
@@ -1437,7 +1440,7 @@ class McpOAuthGate:
                         extra_headers=[(b"www-authenticate", www.encode("latin-1"))],
                     )
                     return
-                if caller != sess.oauth_sub:
+                if caller_identity != sess.oauth_sub:
                     await _send_json_error(
                         send,
                         status=403,
@@ -1455,12 +1458,13 @@ class McpOAuthGate:
                 scope["state"]["oauth_claims"] = claims
 
         # Bind identity early on authenticated requests (OAuth or issued API key).
-        if sid and caller_sub:
+        if sid and caller_identity:
             try:
                 state.bind_or_verify_oauth(
                     f"http:{sid}",
                     sub=caller_sub,
                     email=caller_email,
+                    token_fp=caller_fp,
                 )
             except state.SessionAccessDenied:
                 await _send_json_error(

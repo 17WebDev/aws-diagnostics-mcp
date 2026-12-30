@@ -13,7 +13,7 @@ from typing import Any
 from .. import state
 from ..aws_client import get_connection, paginate, safe_call
 from ..models import Finding, Severity, ToolResult
-from ..untrusted import sanitize_untrusted
+from ..untrusted import sanitize_id_component, sanitize_untrusted
 
 REQUIRED_TAGS = ("Owner", "Environment")
 
@@ -73,7 +73,7 @@ def config_drift_checker() -> dict[str, Any]:
             stack_summary.append({"region": region, "name": stack_name, "status": status, "drift": drift_status})
             if drift_status == "DRIFTED":
                 findings.append(Finding(
-                    id=f"drift-cfn-{region}-{st.get('StackName')}", tool="config_drift_checker", category="config_drift",
+                    id=f"drift-cfn-{region}-{sanitize_id_component(st.get('StackName'))}", tool="config_drift_checker", category="config_drift",
                     severity=Severity.MEDIUM, title=f"CloudFormation stack {stack_name} has drifted",
                     detail="One or more stack resources differ from the template (likely manual console changes).",
                     resource=stack_name, region=region,
@@ -81,7 +81,7 @@ def config_drift_checker() -> dict[str, Any]:
                 ))
             if status.endswith("_FAILED") or status == "ROLLBACK_COMPLETE":
                 findings.append(Finding(
-                    id=f"drift-cfn-failed-{region}-{st.get('StackName')}", tool="config_drift_checker", category="config_drift",
+                    id=f"drift-cfn-failed-{region}-{sanitize_id_component(st.get('StackName'))}", tool="config_drift_checker", category="config_drift",
                     severity=Severity.LOW, title=f"CloudFormation stack {stack_name} is in {sanitize_untrusted(status)}",
                     resource=stack_name, region=region,
                     recommendation="Fix or remove the failed stack.",
@@ -131,7 +131,7 @@ def config_drift_checker() -> dict[str, Any]:
         if rt in OUTDATED_LAMBDA_RUNTIMES:
             fn_name = sanitize_untrusted(fn["name"])
             findings.append(Finding(
-                id=f"drift-lambda-runtime-{fn['region']}-{fn['name']}", tool="config_drift_checker", category="outdated_runtime",
+                id=f"drift-lambda-runtime-{fn['region']}-{sanitize_id_component(fn['name'])}", tool="config_drift_checker", category="outdated_runtime",
                 severity=Severity.MEDIUM, title=f"Lambda {fn_name} uses outdated runtime {sanitize_untrusted(rt)}",
                 resource=fn_name, region=fn["region"],
                 recommendation="Upgrade to a supported runtime and re-test.",
@@ -142,7 +142,7 @@ def config_drift_checker() -> dict[str, Any]:
         if prefixes and ver.startswith(prefixes):
             db_id = sanitize_untrusted(db["id"])
             findings.append(Finding(
-                id=f"drift-rds-version-{db['id']}", tool="config_drift_checker",
+                id=f"drift-rds-version-{sanitize_id_component(db['id'])}", tool="config_drift_checker",
                 category="outdated_runtime", severity=Severity.MEDIUM,
                 title=f"RDS {db_id} runs outdated {sanitize_untrusted(db.get('engine'))} {sanitize_untrusted(ver)}",
                 resource=db_id, region=db["region"],
