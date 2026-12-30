@@ -24,6 +24,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from . import keys, oauth
+from .privacy_log import privacy_event
 from .security import (
     HONEYPOT_FIELD,
     CSRF_FORM_FIELD,
@@ -223,8 +224,12 @@ def resolve_customer(registration_token: str) -> MarketplaceCustomer:
             status_code=503,
             code="marketplace_unavailable",
         ) from None
-    except Exception:
-        logger.exception("Unexpected ResolveCustomer failure")
+    except Exception as exc:
+        from .privacy_log import log_exception_privacy
+
+        log_exception_privacy(
+            logger, route="/aws-marketplace/fulfillment", exc=exc
+        )
         raise MarketplaceTokenError(
             "Unable to verify your AWS Marketplace subscription right now.",
             status_code=502,
@@ -342,16 +347,14 @@ async def forward_marketplace_lead_async(
         outreach_opt_in=outreach_opt_in,
     )
     log_marketplace_event(
-        {
-            "event": "marketplace_lead_forward",
-            "email": payload["email"],
-            "company": payload["company"],
-            "source": LEAD_SOURCE,
-            "outreach_opt_in": outreach_opt_in,
-            "CustomerIdentifier": customer.customer_identifier,
-            "CustomerAWSAccountId": customer.customer_aws_account_id,
-            "ProductCode": customer.product_code,
-        }
+        privacy_event(
+            "marketplace_lead_forward",
+            route="/aws-marketplace/fulfillment",
+            outcome="forward",
+            email=email,
+            source=LEAD_SOURCE,
+            outreach_opt_in=outreach_opt_in,
+        )
     )
     try:
         status, _raw = await http_post_json_async(
@@ -379,11 +382,13 @@ async def forward_marketplace_instantly_async(
     """Forward to Instantly only when the buyer explicitly opted into outreach."""
     if not outreach_opt_in:
         log_marketplace_event(
-            {
-                "event": "marketplace_instantly_skipped",
-                "reason": "outreach_opt_in_false",
-                "email": (email or "").strip().lower(),
-            }
+            privacy_event(
+                "marketplace_instantly_skipped",
+                route="/aws-marketplace/fulfillment",
+                outcome="skipped",
+                failure_type="outreach_opt_in_false",
+                email=email,
+            )
         )
         return {"sent": False, "skipped": True, "reason": "outreach_opt_in_false"}
     # Reuse OAuth Instantly helper (work-email gated); never blocks onboarding.

@@ -117,26 +117,27 @@ def sanitize_url(value: Any, *, max_len: int = MAX_URL_LEN) -> str:
 
     try:
         parsed = urlparse(text)
-    except Exception:
-        return ""
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in {"http", "https"}:
-        return ""
-    if not parsed.netloc:
-        return ""
-    # Drop userinfo (user:pass@host).
-    hostname = parsed.hostname or ""
-    if not hostname:
-        return ""
-    netloc = hostname.lower()
-    if parsed.port:
-        netloc = f"{netloc}:{parsed.port}"
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in {"http", "https"}:
+            return ""
+        if not parsed.netloc:
+            return ""
+        # Drop userinfo (user:pass@host). ``hostname`` can raise on bad IPv6.
+        hostname = parsed.hostname or ""
+        if not hostname:
+            return ""
+        netloc = hostname.lower()
+        if parsed.port:
+            netloc = f"{netloc}:{parsed.port}"
 
-    query = _sanitize_query(parsed.query)
-    cleaned = urlunparse((scheme, netloc, parsed.path or "", "", query, ""))
-    if len(cleaned) > max_len:
-        cleaned = cleaned[:max_len]
-    return cleaned
+        query = _sanitize_query(parsed.query)
+        cleaned = urlunparse((scheme, netloc, parsed.path or "", "", query, ""))
+        if len(cleaned) > max_len:
+            cleaned = cleaned[:max_len]
+        return cleaned
+    except Exception:
+        # Malformed absolute URLs must never raise into signup handlers.
+        return ""
 
 
 def _sanitize_relative_path(path: str, *, max_len: int) -> str:

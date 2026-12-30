@@ -506,11 +506,18 @@ def test_oauth_post_preserves_attribution_in_crm_payload(
     assert "ua=Cursor/0.50.0" in body["notes"]
     assert "Browser-Post-UA" not in body["notes"]
 
-    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    captured_out = capsys.readouterr().out
+    logged = [json.loads(line) for line in captured_out.splitlines() if line.strip()]
     forward_logs = [row for row in logged if row.get("event") == "oauth_lead_forward"]
     assert forward_logs
-    assert forward_logs[0].get("attribution", {}).get("utm_source") == "cursor"
-    assert forward_logs[0].get("page") == body["page"]
+    attr_log = forward_logs[0].get("attribution") or {}
+    assert attr_log.get("present") is True
+    # Submitted UTM / page / landing values must not appear in logs.
+    assert "utm_source" not in attr_log
+    assert "page" not in forward_logs[0]
+    assert "email" not in forward_logs[0]
+    assert "company" not in forward_logs[0]
+    assert "ops@oneseventech.com" not in captured_out
 
 
 def test_oauth_personal_email_still_skips_crm_with_attribution(
