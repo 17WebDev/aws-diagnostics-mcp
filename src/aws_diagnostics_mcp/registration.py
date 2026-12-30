@@ -990,12 +990,6 @@ _CLI_IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
 IDEMPOTENCY_WAIT_SECONDS = 15.0
 
 
-def hash_email_for_log(email: str) -> str:
-    """Stable non-reversible email fingerprint for safe server logs."""
-    normalized = normalize_email(email)
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
-
-
 def parse_cli_lead_body(body: bytes) -> tuple[dict[str, str] | None, str | None, int]:
     """Validate body size, JSON, allowlist, string types, and field rules.
 

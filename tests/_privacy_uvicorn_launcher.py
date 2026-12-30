@@ -1,0 +1,152 @@
+"""Subprocess entry: hosted MCP HTTP server with CRM/AWS/Instantly mocked.
+
+Used only by ``test_signup_log_privacy_uvicorn.py``. Never talks to live CRM.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+
+def main() -> None:
+    # Hosted mode + open /mcp for access-log probes.
+    os.environ.setdefault("MCP_REMOTE_MODE", "1")
+    os.environ.setdefault("MCP_REQUIRE_OAUTH", "false")
+    os.environ.setdefault("MCP_SIGNUP_IP_LIMIT", "100000")
+    os.environ.setdefault("MCP_SIGNUP_EMAIL_LIMIT", "100000")
+    # Intentionally DEBUG so library loggers would leak if not pinned.
+    os.environ.setdefault("FASTMCP_LOG_LEVEL", "DEBUG")
+
+    webhook = (os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or "").strip()
+    if not webhook:
+        print("ONESEVEN_LEAD_WEBHOOK_URL must be set to a local dummy URL", file=sys.stderr)
+        raise SystemExit(2)
+    # Accept https://127.0.0.1 (TLS to parent mock) or http://127.0.0.1 (CLI loopback).
+    if "127.0.0.1" not in webhook and "localhost" not in webhook:
+        print("ONESEVEN_LEAD_WEBHOOK_URL must be a local dummy URL", file=sys.stderr)
+        raise SystemExit(2)
+
+    host = os.environ.get("PRIVACY_TEST_HOST", "127.0.0.1")
+    port = int(os.environ.get("PRIVACY_TEST_PORT", "0"))
+
+    import asyncio
+    import logging
+
+    import uvicorn
+
+    from aws_diagnostics_mcp import aws_marketplace, keys, oauth
+    from aws_diagnostics_mcp.privacy_log import install_hosted_logging_privacy
+    from aws_diagnostics_mcp.server import mcp, streamable_http_app, transport_security_settings
+    from aws_diagnostics_mcp.security import WEBHOOK_TIMEOUT_SECONDS
+
+    # --- Mocks: never hit live AWS / Instantly; CRM goes to parent mock URL ---
+    def fake_resolve(token: str) -> aws_marketplace.MarketplaceCustomer:
+        if (token or "").strip() in {"", "expired", "bad"}:
+            raise aws_marketplace.MarketplaceTokenError(
+                "Registration token expired.", status_code=400, code="expired_token"
+            )
+        return aws_marketplace.MarketplaceCustomer(
+            customer_identifier=os.environ.get(
+                "PRIVACY_TEST_CUSTOMER_ID", "cust-LAUNCHER"
+            ),
+            customer_aws_account_id=os.environ.get(
+                "PRIVACY_TEST_ACCOUNT_ID", "111122223333"
+            ),
+            product_code=os.environ.get("PRIVACY_TEST_PRODUCT_CODE", "prod-LAUNCHER"),
+        )
+
+    async def fake_http_post_json_async(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+        import httpx
+
+        # Allow Instantly short-circuit without network.
+        if "instantly.ai" in str(url):
+            return 200, b'{"id":"inst-mock"}'
+        # Parent CRM may be HTTPS with a self-signed cert.
+        async with httpx.AsyncClient(
+            timeout=timeout or WEBHOOK_TIMEOUT_SECONDS, verify=False
+        ) as client:
+            resp = await client.post(url, json=payload, headers=headers or {})
+            return resp.status_code, resp.content
+
+    def fake_http_post_json(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+        import httpx
+
+        if "instantly.ai" in str(url):
+            return 200, b'{"id":"inst-mock"}'
+        with httpx.Client(
+            timeout=timeout or WEBHOOK_TIMEOUT_SECONDS, verify=False
+        ) as client:
+            resp = client.post(url, json=payload, headers=headers or {})
+            return resp.status_code, resp.content
+
+    aws_marketplace.resolve_customer = fake_resolve  # type: ignore[assignment]
+    keys.http_post_json_async = fake_http_post_json_async  # type: ignore[assignment]
+    keys.http_post_json = fake_http_post_json  # type: ignore[assignment]
+    oauth.http_post_json_async = fake_http_post_json_async  # type: ignore[assignment]
+    oauth.http_post_json = fake_http_post_json  # type: ignore[assignment]
+    aws_marketplace.http_post_json_async = fake_http_post_json_async  # type: ignore[assignment]
+
+    # CLI lead forward uses httpx directly — disable TLS verify for the local mock.
+    from aws_diagnostics_mcp import registration
+    import httpx as _httpx
+
+    _OrigAsyncClient = _httpx.AsyncClient
+
+    class _InsecureAsyncClient(_OrigAsyncClient):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("verify", False)
+            super().__init__(*args, **kwargs)
+
+    _httpx.AsyncClient = _InsecureAsyncClient  # type: ignore[misc, assignment]
+    # Keep a reference so registration's "import httpx" inside the function sees patch
+    # when it binds at call time via the module.
+    registration.httpx = _httpx  # type: ignore[attr-defined]
+
+    # Test-only boom route: raises with PII in the message when header is set.
+    boom_email = os.environ.get("PRIVACY_TEST_BOOM_EMAIL", "boom@example.test")
+    boom_key = os.environ.get("PRIVACY_TEST_BOOM_KEY", "ost_boom_key")
+    boom_company = os.environ.get("PRIVACY_TEST_BOOM_COMPANY", "BoomCo")
+
+    from starlette.requests import Request
+    from starlette.responses import PlainTextResponse
+
+    @mcp.custom_route("/__privacy_test_boom", methods=["GET", "POST"])
+    async def _privacy_test_boom(request: Request) -> PlainTextResponse:
+        if request.headers.get("x-privacy-test-boom") == "1":
+            raise RuntimeError(
+                f"simulated failure email={boom_email} company={boom_company} "
+                f"key={boom_key} Authorization=Bearer {boom_key}"
+            )
+        return PlainTextResponse("ok")
+
+    mcp._session_manager = None
+    mcp.settings.transport_security = transport_security_settings()
+    mcp.settings.streamable_http_path = "/mcp"
+    mcp.settings.log_level = "DEBUG"
+    # Force root logging DEBUG so pin_noisy_library_loggers is meaningful.
+    logging.basicConfig(level=logging.DEBUG, force=True)
+    install_hosted_logging_privacy()
+
+    # Confirm noisy loggers are INFO+ even when root is DEBUG.
+    for name in ("botocore", "httpx", "httpcore", "mcp", "urllib3", "boto3"):
+        logging.getLogger(name).debug("should_not_emit_if_pinned %s", name)
+
+    app = streamable_http_app()
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="debug",
+        access_log=True,
+    )
+    server = uvicorn.Server(config)
+
+    async def _serve() -> None:
+        await server.serve()
+
+    asyncio.run(_serve())
+
+
+if __name__ == "__main__":
+    main()
