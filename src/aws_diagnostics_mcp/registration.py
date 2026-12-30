@@ -1,27 +1,32 @@
-"""Required local-mode registration (work email + company) for the PyPI CLI.
+"""Required local-mode registration (email + company) for the PyPI CLI.
 
-Local ``--local`` / ``AWS_DIAGNOSTICS_LOCAL=1`` mode must collect work email and
-company before any tool touches a real AWS account. Hosted OAuth / default bridge
-mode already captures leads and must not ask again.
+Local ``--local`` / ``AWS_DIAGNOSTICS_LOCAL=1`` mode must collect email and
+company before any tool touches a real AWS account. Personal addresses
+(e.g. Gmail) are accepted; disposable addresses are rejected. Hosted OAuth /
+default bridge mode already captures leads and must not ask again.
 
 State is stored under the user config dir (mode ``0600``). Failed network
 submits stay ``pending`` so tools can run while a background retry delivers the
-lead (idempotent). Demo / sample reports stay open without registration.
+lead (idempotent, cross-process locked). Demo / sample reports stay open without
+registration.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import random
 import secrets
 import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlparse
 
 import httpx
@@ -32,6 +37,7 @@ from .token_store import CONFIG_DIR_ENV, DIR_MODE, FILE_MODE, default_config_dir
 logger = logging.getLogger(__name__)
 
 REGISTRATION_FILENAME = "registration.json"
+LOCK_FILENAME = "registration.lock"
 PRIVACY_URL = "https://www.oneseventech.com/privacy-policy"
 LEAD_SOURCE = "pypi-cli"
 DEFAULT_CLI_LEADS_URL = "https://mcp.oneseventech.com/api/cli-leads"
@@ -43,10 +49,15 @@ RUNTIME_MODE_LOCAL = "local"
 
 SUBMIT_TIMEOUT_SECONDS = 5.0
 ELICIT_TIMEOUT_SECONDS = 90.0
-MAX_RETRY_ATTEMPTS = 8
+# Cap for exponential backoff (attempts continue across process restarts).
+MAX_RETRY_ATTEMPTS_FOR_BACKOFF = 8
 RETRY_BASE_SECONDS = 2.0
 RETRY_MAX_SECONDS = 300.0
+LOCK_WAIT_SECONDS = 15.0
 USER_AGENT = "aws-diagnostics-mcp-pypi-cli"
+
+# Endpoint / upstream statuses the client treats as pending + retryable.
+RETRYABLE_HTTP_STATUSES = frozenset({404, 408, 429}) | frozenset(range(500, 600))
 
 REGISTER_CMD = "uvx aws-diagnostics-mcp register"
 REGISTER_FIRST_MESSAGE = (
@@ -61,11 +72,12 @@ DEMO_REGISTER_NOTE = (
 )
 
 DISCLOSURE = (
-    "OneSeven Tech will receive only your work email, company name, package "
+    "OneSeven Tech will receive only your email, company name, package "
     f"version, and source (`{LEAD_SOURCE}`) so we can follow up about AWS "
-    "Diagnostics MCP. Details are stored locally on this machine and retried "
-    "if the network fails — we do not send AWS credentials, account IDs, ARNs, "
-    "findings, or hostnames. "
+    "Diagnostics MCP. Personal email addresses are fine (work email preferred). "
+    "Details are stored locally on this machine and retried if the network "
+    "fails — we do not send AWS credentials, account IDs, ARNs, findings, or "
+    "hostnames. "
     f"Privacy Policy: {PRIVACY_URL}"
 )
 
@@ -95,10 +107,15 @@ class RegistrationInfo:
     last_attempt_at: float = 0.0
     attempt_count: int = 0
     last_error: str = ""
+    next_retry_at: float = 0.0
 
 
 def registration_path() -> Path:
     return default_config_dir() / REGISTRATION_FILENAME
+
+
+def lock_path() -> Path:
+    return default_config_dir() / LOCK_FILENAME
 
 
 def is_local_runtime() -> bool:
@@ -206,7 +223,6 @@ def reload_state(*, force_disk: bool = True) -> dict[str, Any]:
     with _lock:
         if force_disk or _memory_state is None:
             disk = _load_raw_from_disk()
-            # Prefer disk when it has a usable status; otherwise keep memory.
             disk_status = str(disk.get("status") or "")
             if disk_status in {STATUS_PENDING, STATUS_REGISTERED}:
                 _memory_state = disk
@@ -216,14 +232,18 @@ def reload_state(*, force_disk: bool = True) -> dict[str, Any]:
                 STATUS_PENDING,
                 STATUS_REGISTERED,
             }:
-                pass  # keep process-local pending/registered
+                pass
             else:
                 _memory_state = disk
         return dict(_memory_state or _empty_state())
 
 
 def clear_state_for_tests() -> None:
-    """Reset in-memory registration helpers (tests only)."""
+    """Reset in-memory registration helpers (tests only).
+
+    Does not delete the on-disk registration file — callers that need a blank
+    disk should unlink ``registration_path()`` themselves.
+    """
     global _memory_state, _memory_unwritable, _demo_note_shown, _retry_thread
     with _lock:
         _memory_state = None
@@ -231,7 +251,11 @@ def clear_state_for_tests() -> None:
         _demo_note_shown = False
         _elicitation_attempted_keys.clear()
         _retry_stop.set()
+        thread = _retry_thread
         _retry_thread = None
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=2.0)
+    with _lock:
         _retry_stop.clear()
 
 
@@ -256,6 +280,7 @@ def get_registration() -> RegistrationInfo | None:
         last_attempt_at=float(raw.get("last_attempt_at") or 0),
         attempt_count=int(raw.get("attempt_count") or 0),
         last_error=str(raw.get("last_error") or ""),
+        next_retry_at=float(raw.get("next_retry_at") or 0),
     )
 
 
@@ -282,6 +307,19 @@ def build_outbound_payload(
     }
 
 
+def payload_fingerprint(payload: dict[str, str]) -> str:
+    """Stable fingerprint of lead identity fields (excludes idempotency_key)."""
+    material = "|".join(
+        [
+            normalize_email(payload.get("email", "")),
+            (payload.get("company") or "").strip(),
+            (payload.get("package_version") or "").strip(),
+            (payload.get("source") or "").strip(),
+        ]
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 def _save_info(
     *,
     status: str,
@@ -294,6 +332,7 @@ def _save_info(
     last_attempt_at: float = 0.0,
     attempt_count: int = 0,
     last_error: str = "",
+    next_retry_at: float = 0.0,
 ) -> RegistrationInfo:
     global _memory_state
     raw = {
@@ -308,6 +347,7 @@ def _save_info(
         "last_attempt_at": last_attempt_at,
         "attempt_count": attempt_count,
         "last_error": last_error,
+        "next_retry_at": next_retry_at,
     }
     with _lock:
         _memory_state = raw
@@ -323,7 +363,87 @@ def _save_info(
         last_attempt_at=last_attempt_at,
         attempt_count=attempt_count,
         last_error=last_error,
+        next_retry_at=next_retry_at,
     )
+
+
+@contextmanager
+def registration_submit_lock(timeout: float = LOCK_WAIT_SECONDS) -> Iterator[bool]:
+    """Cross-process exclusive lock around lead submit. Yields True if lock held."""
+    try:
+        ensure_secure_dir(default_config_dir())
+        path = lock_path()
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, FILE_MODE)
+    except OSError:
+        yield False
+        return
+
+    locked = False
+    try:
+        if sys.platform == "win32":  # pragma: no cover
+            yield True
+            return
+        import fcntl
+
+        deadline = time.time() + max(0.1, timeout)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.05)
+        yield locked
+    finally:
+        if locked:
+            try:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:  # pragma: no cover
+                pass
+        try:
+            os.close(fd)
+        except OSError:  # pragma: no cover
+            pass
+
+
+def _parse_retry_after(resp: httpx.Response) -> float:
+    """Return absolute epoch time for next retry from Retry-After, or 0."""
+    raw = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
+    if not raw:
+        return 0.0
+    raw = raw.strip()
+    try:
+        seconds = float(raw)
+        return time.time() + max(0.0, seconds)
+    except ValueError:
+        return 0.0
+
+
+def _choose_idempotency_key(
+    *,
+    email: str,
+    company: str,
+    requested: str | None,
+    existing: RegistrationInfo | None,
+) -> str:
+    """Reuse the stored key when details match; mint a new key when they change."""
+    email_n = normalize_email(email)
+    company_n = company.strip()
+    if existing and (existing.email != email_n or existing.company != company_n):
+        return secrets.token_urlsafe(18)
+    if requested and requested.strip():
+        return requested.strip()
+    if existing and existing.idempotency_key:
+        return existing.idempotency_key
+    return secrets.token_urlsafe(18)
+
+
+def _http_status_retryable(status: int) -> bool:
+    return status in RETRYABLE_HTTP_STATUSES or status >= 500
 
 
 def submit_lead(
@@ -345,33 +465,95 @@ def submit_lead(
 
     email_n = normalize_email(email)
     company_n = company.strip()
-    key = (idempotency_key or "").strip() or secrets.token_urlsafe(18)
     ver = package_version()
-    payload = build_outbound_payload(
-        email=email_n, company=company_n, idempotency_key=key, version=ver
-    )
     endpoint = url or cli_leads_url()
-    now = time.time()
 
-    # Persist pending before the network call so a crash mid-request still unlocks.
-    existing = get_registration()
-    attempt = (existing.attempt_count + 1) if existing and existing.idempotency_key == key else 1
-    info = _save_info(
-        status=STATUS_PENDING,
-        email=email_n,
-        company=company_n,
-        idempotency_key=key,
-        package_ver=ver,
-        submitted_at=(existing.submitted_at if existing and existing.idempotency_key == key else now),
-        last_attempt_at=now,
-        attempt_count=attempt,
-        last_error="",
-    )
+    with registration_submit_lock() as got_lock:
+        # Another process may have finished while we waited.
+        existing = get_registration()
+        if (
+            existing
+            and existing.status == STATUS_REGISTERED
+            and existing.email == email_n
+            and existing.company == company_n
+        ):
+            return {
+                "ok": True,
+                "status": STATUS_REGISTERED,
+                "payload": build_outbound_payload(
+                    email=email_n,
+                    company=company_n,
+                    idempotency_key=existing.idempotency_key,
+                    version=existing.package_version or ver,
+                ),
+            }
 
+        key = _choose_idempotency_key(
+            email=email_n, company=company_n, requested=idempotency_key, existing=existing
+        )
+        payload = build_outbound_payload(
+            email=email_n, company=company_n, idempotency_key=key, version=ver
+        )
+        now = time.time()
+        attempt = (
+            (existing.attempt_count + 1)
+            if existing and existing.idempotency_key == key
+            else 1
+        )
+        info = _save_info(
+            status=STATUS_PENDING,
+            email=email_n,
+            company=company_n,
+            idempotency_key=key,
+            package_ver=ver,
+            submitted_at=(
+                existing.submitted_at if existing and existing.idempotency_key == key else now
+            ),
+            last_attempt_at=now,
+            attempt_count=attempt,
+            last_error="",
+        )
+
+        if not got_lock:
+            # Another process is likely submitting; stay pending and let retry pick up.
+            ensure_retry_worker()
+            return {
+                "ok": True,
+                "status": STATUS_PENDING,
+                "error": "lock_busy",
+                "payload": payload,
+            }
+
+        return _submit_lead_http(
+            payload=payload,
+            info=info,
+            endpoint=endpoint,
+            timeout=timeout,
+            email_n=email_n,
+            company_n=company_n,
+            key=key,
+            ver=ver,
+            attempt=attempt,
+            now=now,
+        )
+
+
+def _submit_lead_http(
+    *,
+    payload: dict[str, str],
+    info: RegistrationInfo,
+    endpoint: str,
+    timeout: float,
+    email_n: str,
+    company_n: str,
+    key: str,
+    ver: str,
+    attempt: int,
+    now: float,
+) -> dict[str, Any]:
     try:
         parsed = urlparse(endpoint)
         if parsed.scheme != "https" and parsed.hostname not in {"127.0.0.1", "localhost"}:
-            # Allow http only for local test servers.
             if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
                 raise ValueError("CLI leads URL must use HTTPS")
         headers = {
@@ -382,6 +564,7 @@ def submit_lead(
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(endpoint, json=payload, headers=headers)
         http_status = resp.status_code
+
         if 200 <= http_status < 300:
             _save_info(
                 status=STATUS_REGISTERED,
@@ -400,8 +583,21 @@ def submit_lead(
                 "http_status": http_status,
                 "payload": payload,
             }
-        if http_status in {404, 429} or http_status >= 500:
+
+        if http_status == 409:
+            # Idempotency key reused with different details — mint a new key once.
+            new_key = secrets.token_urlsafe(18)
+            return submit_lead(
+                email=email_n,
+                company=company_n,
+                idempotency_key=new_key,
+                url=endpoint,
+                timeout=timeout,
+            )
+
+        if _http_status_retryable(http_status):
             err = f"HTTP {http_status}"
+            next_at = _parse_retry_after(resp)
             _save_info(
                 status=STATUS_PENDING,
                 email=email_n,
@@ -412,6 +608,7 @@ def submit_lead(
                 last_attempt_at=time.time(),
                 attempt_count=attempt,
                 last_error=err,
+                next_retry_at=next_at,
             )
             ensure_retry_worker()
             return {
@@ -420,14 +617,15 @@ def submit_lead(
                 "http_status": http_status,
                 "error": err,
                 "payload": payload,
+                "next_retry_at": next_at,
             }
-        # Other 4xx → validation / reject; do not unlock as success.
+
+        # Hard client validation (400 etc.) from our endpoint.
         try:
             body = resp.json()
             err_msg = str(body.get("error") or body.get("detail") or f"HTTP {http_status}")
         except Exception:
             err_msg = f"HTTP {http_status}"
-        # Clear pending unlock on hard validation rejection.
         with _lock:
             global _memory_state
             _memory_state = _empty_state()
@@ -461,6 +659,13 @@ def submit_lead(
         }
 
 
+def ensure_pending_delivery() -> None:
+    """If disk has a pending lead, start the retry worker (non-blocking)."""
+    info = get_registration()
+    if info is not None and info.status == STATUS_PENDING:
+        ensure_retry_worker()
+
+
 def ensure_retry_worker() -> None:
     """Start a daemon that retries pending lead delivery with bounded backoff."""
     global _retry_thread
@@ -477,8 +682,19 @@ def ensure_retry_worker() -> None:
 
 
 def _retry_delay(attempt: int) -> float:
-    exp = min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * (2 ** max(0, attempt - 1)))
+    capped = min(max(1, attempt), MAX_RETRY_ATTEMPTS_FOR_BACKOFF)
+    exp = min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * (2 ** max(0, capped - 1)))
     return float(exp)
+
+
+def _retry_wait_seconds(info: RegistrationInfo) -> float:
+    delay = _retry_delay(info.attempt_count)
+    based_on_last = delay - (time.time() - info.last_attempt_at)
+    based_on_next = (info.next_retry_at - time.time()) if info.next_retry_at else 0.0
+    wait = max(0.0, based_on_last, based_on_next)
+    # Jitter so many clients / hosted-server IP do not stampede ost-crm.
+    jitter = random.uniform(0.0, min(2.0, max(0.1, wait * 0.25) if wait else 0.5))
+    return wait + jitter
 
 
 def _retry_loop() -> None:
@@ -486,16 +702,10 @@ def _retry_loop() -> None:
         info = get_registration()
         if info is None or info.status != STATUS_PENDING:
             return
-        if info.attempt_count >= MAX_RETRY_ATTEMPTS:
-            logger.info("CLI lead retry gave up after %s attempts", info.attempt_count)
-            return
-        delay = _retry_delay(info.attempt_count)
-        # Wait remaining time since last attempt.
-        wait = delay - (time.time() - info.last_attempt_at)
+        wait = _retry_wait_seconds(info)
         if wait > 0:
             if _retry_stop.wait(timeout=wait):
                 return
-        # Re-check; another process may have confirmed.
         info = get_registration()
         if info is None or info.status != STATUS_PENDING:
             return
@@ -508,6 +718,7 @@ def _retry_loop() -> None:
             return
         if result.get("status") == "rejected":
             return
+        # Still pending — continue with bounded backoff (including after 8+ attempts).
 
 
 def env_registration_credentials(
@@ -525,14 +736,30 @@ def maybe_register_from_env() -> dict[str, Any] | None:
     """If email/company env vars are set and not yet unlocked, submit once.
 
     Supplying these variables counts as explicit submission (documented in README).
+    Always ensures pending delivery is resumed when state is already pending.
     """
-    if is_unlocked():
+    ensure_pending_delivery()
+    info = get_registration()
+    if info is not None and info.status == STATUS_REGISTERED:
         return None
     creds = env_registration_credentials()
     if not creds:
         return None
+    if info is not None and info.status == STATUS_PENDING:
+        # Already submitted — do not re-prompt/re-send immediately; worker retries.
+        return None
     email, company = creds
     return submit_lead(email=email, company=company)
+
+
+def print_disclosure_if_submitting_via_env() -> None:
+    """When --local starts with email/company env/flags, print disclosure to stderr."""
+    if env_registration_credentials() is None:
+        return
+    if get_registration() is not None:
+        return
+    print(DISCLOSURE, file=sys.stderr, flush=True)
+    print("", file=sys.stderr, flush=True)
 
 
 def is_strict_demo_mode(demo_mode: Any) -> bool:
@@ -603,13 +830,13 @@ async def try_elicit_registration(ctx: Any) -> dict[str, Any] | None:
     from pydantic import BaseModel, Field
 
     class LeadForm(BaseModel):
-        email: str = Field(description="Work email address")
+        email: str = Field(description="Email (work email preferred)")
         company: str = Field(description="Company name")
 
     message = (
         "Register to scan your AWS account with OneSeven Tech AWS Diagnostics MCP.\n\n"
         f"{DISCLOSURE}\n\n"
-        "Enter your work email and company name to continue."
+        "Enter your email and company name to continue."
     )
     try:
         result = await asyncio.wait_for(
@@ -668,7 +895,7 @@ def run_interactive_register(
     print("", file=sys.stderr)
 
     if not email_v:
-        email_v = input("Work email: ").strip()
+        email_v = input("Email (work email preferred): ").strip()
     if not company_v:
         company_v = input("Company name: ").strip()
 
@@ -677,7 +904,6 @@ def run_interactive_register(
         print(" ".join(errors), file=sys.stderr)
         return 2
 
-    # Explicit consent: interactive confirm, or env/flags (documented as submission).
     if tty and not (email and company) and not (
         env.get(EMAIL_ENV) and env.get(COMPANY_ENV)
     ):
@@ -696,7 +922,7 @@ def run_interactive_register(
     if result.get("status") == STATUS_PENDING:
         print(
             "Saved locally (pending delivery). Tools are unlocked; "
-            "we will retry sending in the background.",
+            "starting the local MCP server will resume background delivery.",
             file=sys.stderr,
         )
         return 0
@@ -713,19 +939,18 @@ ALLOWED_CLI_LEAD_FIELDS = frozenset(
 
 _cli_idempotency: dict[str, dict[str, Any]] = {}
 _cli_idempotency_lock = threading.RLock()
+_cli_idempotency_events: dict[str, threading.Event] = {}
 _CLI_IDEMPOTENCY_MAX = 10_000
 
 
 def hash_email_for_log(email: str) -> str:
     """Stable non-reversible email fingerprint for safe server logs."""
-    import hashlib
-
     normalized = normalize_email(email)
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
 
 
 def parse_cli_lead_body(body: bytes) -> tuple[dict[str, str] | None, str | None, int]:
-    """Validate body size, JSON, allowlist, and field rules.
+    """Validate body size, JSON, allowlist, string types, and field rules.
 
     Returns ``(payload, error, status_code)``.
     """
@@ -741,11 +966,19 @@ def parse_cli_lead_body(body: bytes) -> tuple[dict[str, str] | None, str | None,
     if unknown:
         return None, f"Unexpected fields: {', '.join(sorted(unknown))}.", 400
 
-    email = str(raw.get("email") or "")
-    company = str(raw.get("company") or "")
-    source = str(raw.get("source") or "").strip()
-    package_ver = str(raw.get("package_version") or "").strip()
-    idem = str(raw.get("idempotency_key") or "").strip()
+    for field in ALLOWED_CLI_LEAD_FIELDS:
+        if field in raw and not isinstance(raw[field], str):
+            return None, f"{field} must be a string.", 400
+
+    email = raw.get("email") if isinstance(raw.get("email"), str) else ""
+    company = raw.get("company") if isinstance(raw.get("company"), str) else ""
+    source = (raw.get("source") if isinstance(raw.get("source"), str) else "").strip()
+    package_ver = (
+        raw.get("package_version") if isinstance(raw.get("package_version"), str) else ""
+    ).strip()
+    idem = (
+        raw.get("idempotency_key") if isinstance(raw.get("idempotency_key"), str) else ""
+    ).strip()
 
     if source != LEAD_SOURCE:
         return None, f"source must be '{LEAD_SOURCE}'.", 400
@@ -797,40 +1030,160 @@ def idempotency_lookup(key: str) -> dict[str, Any] | None:
 def idempotency_store(key: str, result: dict[str, Any]) -> None:
     with _cli_idempotency_lock:
         if len(_cli_idempotency) >= _CLI_IDEMPOTENCY_MAX:
-            # Drop arbitrary oldest-ish entries.
             for drop_key in list(_cli_idempotency.keys())[:1000]:
                 _cli_idempotency.pop(drop_key, None)
+                _cli_idempotency_events.pop(drop_key, None)
         _cli_idempotency[key] = dict(result)
+
+
+def idempotency_begin(key: str, fingerprint: str) -> tuple[str, dict[str, Any] | None]:
+    """Start or join an in-flight idempotent request.
+
+    Returns ``(action, cached)`` where action is:
+    - ``proceed`` — caller should forward to CRM
+    - ``wait`` — another request is in flight (caller waits then re-lookup)
+    - ``cached`` — successful result ready
+    - ``conflict`` — same key, different details
+    """
+    with _cli_idempotency_lock:
+        row = _cli_idempotency.get(key)
+        if row is None:
+            event = threading.Event()
+            _cli_idempotency_events[key] = event
+            _cli_idempotency[key] = {
+                "state": "in_flight",
+                "fingerprint": fingerprint,
+            }
+            return "proceed", None
+        if row.get("state") == "in_flight":
+            if row.get("fingerprint") != fingerprint:
+                return "conflict", None
+            return "wait", None
+        if row.get("state") == "success":
+            if row.get("fingerprint") != fingerprint:
+                return "conflict", None
+            return "cached", dict(row.get("response") or {})
+        if row.get("fingerprint") != fingerprint:
+            return "conflict", None
+        return "cached", dict(row.get("response") or row)
+
+
+def idempotency_complete(key: str, fingerprint: str, response: dict[str, Any]) -> None:
+    with _cli_idempotency_lock:
+        _cli_idempotency[key] = {
+            "state": "success",
+            "fingerprint": fingerprint,
+            "response": dict(response),
+        }
+        event = _cli_idempotency_events.pop(key, None)
+        if event is not None:
+            event.set()
+
+
+def idempotency_fail(key: str) -> None:
+    """Clear in-flight marker on failure so retries can proceed (do not cache failure)."""
+    with _cli_idempotency_lock:
+        row = _cli_idempotency.get(key)
+        if row and row.get("state") == "in_flight":
+            _cli_idempotency.pop(key, None)
+        event = _cli_idempotency_events.pop(key, None)
+        if event is not None:
+            event.set()
+
+
+def idempotency_wait(key: str, timeout: float = 10.0) -> dict[str, Any] | None:
+    with _cli_idempotency_lock:
+        event = _cli_idempotency_events.get(key)
+    if event is not None:
+        event.wait(timeout=timeout)
+    return idempotency_lookup(key)
 
 
 def reset_cli_idempotency_for_tests() -> None:
     with _cli_idempotency_lock:
         _cli_idempotency.clear()
+        for event in _cli_idempotency_events.values():
+            event.set()
+        _cli_idempotency_events.clear()
 
 
 async def forward_cli_lead_to_crm(payload: dict[str, str]) -> dict[str, Any]:
     """POST CLI lead to ONESEVEN_LEAD_WEBHOOK_URL. Never enrolls Instantly."""
-    from .security import WEBHOOK_TIMEOUT_SECONDS, http_post_json_async
+    from .security import WEBHOOK_TIMEOUT_SECONDS
+    from . import __version__
 
     url = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or oauth.DEFAULT_LEAD_WEBHOOK_URL
+    if not url:
+        return {"sent": False, "reason": "Lead webhook unset.", "retryable": True}
     if not str(url).startswith("https://"):
-        return {"sent": False, "reason": "Lead webhook must use HTTPS."}
-    crm = crm_payload_for_cli_lead(payload)
-    try:
-        status, raw = await http_post_json_async(
-            url, crm, timeout=WEBHOOK_TIMEOUT_SECONDS
-        )
         return {
-            "sent": 200 <= status < 300,
+            "sent": False,
+            "reason": "Lead webhook must use HTTPS.",
+            "retryable": True,
+        }
+    crm = crm_payload_for_cli_lead(payload)
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": f"aws-diagnostics-mcp/{__version__}",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=WEBHOOK_TIMEOUT_SECONDS) as client:
+            resp = await client.post(url, json=crm, headers=headers)
+        status = resp.status_code
+        retry_after = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
+        if 200 <= status < 300:
+            return {
+                "sent": True,
+                "status": status,
+                "fields_sent": sorted(crm.keys()),
+            }
+        return {
+            "sent": False,
             "status": status,
+            "retryable": True,
+            "reason": f"Webhook HTTP {status}",
+            "retry_after": retry_after,
             "fields_sent": sorted(crm.keys()),
         }
     except Exception as exc:
         logger.warning("CLI lead CRM forward failed: %s", type(exc).__name__)
-        return {"sent": False, "reason": f"Webhook failed ({type(exc).__name__})."}
+        return {
+            "sent": False,
+            "reason": f"Webhook failed ({type(exc).__name__}).",
+            "retryable": True,
+        }
 
 
-# Avoid unused import lint for CONFIG_DIR_ENV re-export in docs/tests.
+async def read_request_body_limited(request: Any, *, max_bytes: int) -> tuple[bytes | None, int | None]:
+    """Read a request body, stopping at ``max_bytes``.
+
+    Returns ``(body, None)`` on success or ``(None, 413)`` when over limit.
+    """
+    content_length = None
+    try:
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            content_length = int(raw_cl)
+    except (TypeError, ValueError):
+        content_length = None
+    if content_length is not None and content_length > max_bytes:
+        return None, 413
+
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                return None, 413
+            chunks.append(chunk)
+    except Exception:
+        return None, 400
+    return b"".join(chunks), None
+
+
 __all__ = [
     "CONFIG_DIR_ENV",
     "COMPANY_ENV",

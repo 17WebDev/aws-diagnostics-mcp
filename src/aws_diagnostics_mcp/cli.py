@@ -111,7 +111,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--email",
         default=None,
         help=(
-            "Work email for local registration (also AWS_DIAGNOSTICS_EMAIL). "
+            "Email for local registration (also AWS_DIAGNOSTICS_EMAIL; "
+            "work email preferred, personal addresses allowed). "
             "Supplying email+company counts as submission — see Privacy Policy."
         ),
     )
@@ -128,11 +129,16 @@ def build_parser() -> argparse.ArgumentParser:
     reg = sub.add_parser(
         "register",
         help=(
-            "Register work email + company for local (--local) mode. "
-            "Required before tools that touch a real AWS account."
+            "Register email + company for local (--local) mode. "
+            "Required before tools that touch a real AWS account. "
+            "Personal addresses are allowed; disposable addresses are not."
         ),
     )
-    reg.add_argument("--email", default=None, help="Work email address")
+    reg.add_argument(
+        "--email",
+        default=None,
+        help="Email address (work email preferred; personal addresses allowed)",
+    )
     reg.add_argument("--company", default=None, help="Company name")
     return parser
 

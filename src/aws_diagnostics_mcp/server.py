@@ -5,10 +5,10 @@ CLI modes (see ``cli.parse_args``):
   ``https://mcp.oneseventech.com/mcp`` with OAuth 2.1 (browser PKCE). Override
   the URL with ``AWS_DIAGNOSTICS_REMOTE_URL`` / ``--remote-url``.
 - **``--local`` / ``AWS_DIAGNOSTICS_LOCAL=1``:** offline local FastMCP stdio
-  server (local AWS credential chain). Registration (work email + company) is
-  required before tools that touch a real AWS account; ``demo_mode`` sample
-  reports stay open. Use ``register`` or ``AWS_DIAGNOSTICS_EMAIL`` /
-  ``AWS_DIAGNOSTICS_COMPANY``.
+  server (local AWS credential chain). Registration (email + company) is
+  required before tools that touch a real AWS account; personal addresses are
+  accepted. ``demo_mode`` sample reports stay open. Use ``register`` or
+  ``AWS_DIAGNOSTICS_EMAIL`` / ``AWS_DIAGNOSTICS_COMPANY``.
 - **``--transport streamable-http`` / ``MCP_TRANSPORT=streamable-http``:**
   hosted remote HTTP server (Render / Docker). Serves MCP at ``/mcp``, health
   at ``GET /health``, email-for-key at ``POST /api/keys``, AWS Marketplace
@@ -59,10 +59,14 @@ from .registration import (
     REGISTER_FIRST_MESSAGE,
     append_demo_register_note_text,
     client_supports_elicitation,
+    ensure_pending_delivery,
     forward_cli_lead_to_crm,
     hash_email_for_log,
+    idempotency_begin,
+    idempotency_complete,
+    idempotency_fail,
     idempotency_lookup,
-    idempotency_store,
+    idempotency_wait,
     is_local_runtime,
     is_strict_demo_mode,
     is_unlocked,
@@ -70,6 +74,9 @@ from .registration import (
     mark_elicitation_attempted,
     elicitation_already_attempted,
     parse_cli_lead_body,
+    payload_fingerprint,
+    print_disclosure_if_submitting_via_env,
+    read_request_body_limited,
     register_first_tool_result,
     set_local_runtime,
     should_append_demo_register_note,
@@ -293,8 +300,10 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
 
         # Local-mode registration gate (no-op for hosted HTTP / bridge).
         if is_local_runtime():
-            # Pick up `register` completed in another terminal without restart.
+            # Pick up `register` completed in another terminal without restart,
+            # and resume pending lead delivery in this long-lived process.
             maybe_register_from_env()
+            ensure_pending_delivery()
             unlocked = is_unlocked()
             demo_only = _local_tool_is_demo_only(tool_name, kwargs)
             if not unlocked and not demo_only:
@@ -416,21 +425,19 @@ async def api_cli_leads(request: Request) -> Response:
     Accepts only email, company, package_version, source=``pypi-cli``, and
     idempotency_key. Forwards to the CRM webhook tagged ``pypi-cli``. Does
     **not** enroll Instantly / marketing email by default.
-    """
-    content_length = request.headers.get("content-length")
-    if content_length is not None:
-        try:
-            if int(content_length) > registration.MAX_CLI_LEADS_BODY_BYTES:
-                return JSONResponse(
-                    {"ok": False, "error": "Request body too large."},
-                    status_code=413,
-                )
-        except ValueError:
-            pass
 
-    try:
-        body = await request.body()
-    except Exception:
+    Returns 200 only when the CRM confirms acceptance. CRM failures return a
+    retryable 503 (never cached as success).
+    """
+    body, limit_status = await read_request_body_limited(
+        request, max_bytes=registration.MAX_CLI_LEADS_BODY_BYTES
+    )
+    if limit_status == 413:
+        return JSONResponse(
+            {"ok": False, "error": "Request body too large."},
+            status_code=413,
+        )
+    if body is None:
         return JSONResponse(
             {"ok": False, "error": "Could not read request body."},
             status_code=400,
@@ -451,9 +458,29 @@ async def api_cli_leads(request: Request) -> Response:
             headers={"Retry-After": "60"},
         )
 
-    cached = idempotency_lookup(payload["idempotency_key"])
-    if cached is not None:
-        return JSONResponse(cached, status_code=200)
+    fingerprint = payload_fingerprint(payload)
+    key = payload["idempotency_key"]
+    action, cached = idempotency_begin(key, fingerprint)
+    if action == "conflict":
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "idempotency_key already used with different details.",
+            },
+            status_code=409,
+        )
+    if action == "cached" and cached is not None:
+        return JSONResponse(cached.get("response") or cached, status_code=200)
+    if action == "wait":
+        waited = idempotency_wait(key, timeout=15.0)
+        if waited and waited.get("state") == "success":
+            return JSONResponse(waited.get("response") or {}, status_code=200)
+        # In-flight failed or timed out — treat as retryable.
+        return JSONResponse(
+            {"ok": False, "error": "Lead delivery still in progress. Retry shortly."},
+            status_code=503,
+            headers={"Retry-After": "5"},
+        )
 
     # Safe log: never print raw email.
     logger.info(
@@ -464,23 +491,47 @@ async def api_cli_leads(request: Request) -> Response:
     )
 
     fwd = await forward_cli_lead_to_crm(payload)
-    result = {
-        "ok": True,
-        "source": registration.LEAD_SOURCE,
-        "crm_sent": bool(fwd.get("sent")),
-        "instantly_enrolled": False,
-    }
-    if not fwd.get("sent"):
-        # Still ack the client so local unlock / pending works; CRM is best-effort.
-        result["crm_reason"] = fwd.get("reason") or f"HTTP {fwd.get('status')}"
-        logger.warning(
-            "cli_lead_crm_failed email_hash=%s reason=%s",
-            hash_email_for_log(payload["email"]),
-            result["crm_reason"],
-        )
+    if fwd.get("sent"):
+        result = {
+            "ok": True,
+            "source": registration.LEAD_SOURCE,
+            "crm_sent": True,
+            "instantly_enrolled": False,
+        }
+        idempotency_complete(key, fingerprint, result)
+        return JSONResponse(result, status_code=200)
 
-    idempotency_store(payload["idempotency_key"], result)
-    return JSONResponse(result, status_code=200)
+    # CRM did not accept — never cache failure as success; client stays pending.
+    crm_status = fwd.get("status")
+    reason = fwd.get("reason") or f"HTTP {crm_status}"
+    logger.warning(
+        "cli_lead_crm_failed email_hash=%s reason=%s crm_status=%s",
+        hash_email_for_log(payload["email"]),
+        reason,
+        crm_status,
+    )
+    idempotency_fail(key)
+
+    headers: dict[str, str] = {}
+    retry_after = fwd.get("retry_after")
+    if retry_after:
+        headers["Retry-After"] = str(retry_after)
+    elif crm_status == 429:
+        headers["Retry-After"] = "60"
+    else:
+        headers["Retry-After"] = "30"
+
+    # CRM 4xx (except rate limits surfaced above) are still our problem for a
+    # validated client payload — do not blame the user's details.
+    return JSONResponse(
+        {
+            "ok": False,
+            "error": "Lead delivery temporarily unavailable. Please retry.",
+            "retryable": True,
+        },
+        status_code=503,
+        headers=headers,
+    )
 
 
 @mcp.custom_route("/api/keys", methods=["POST"])
@@ -1429,8 +1480,11 @@ def _run_local_stdio() -> None:
     if not _env_flag("MCP_REMOTE_MODE"):
         os.environ.pop("MCP_REMOTE_MODE", None)
     set_local_runtime(True)
-    # Env/flag credentials count as submission (documented); unlock before tools.
+    # Env/flag credentials count as submission (documented); print disclosure.
+    print_disclosure_if_submitting_via_env()
     maybe_register_from_env()
+    # Resume pending lead delivery from a prior `register` that exited.
+    ensure_pending_delivery()
     try:
         mcp.run()
     finally:
