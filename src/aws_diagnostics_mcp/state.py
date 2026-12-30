@@ -169,13 +169,32 @@ def downloads_store_for_tests() -> BoundedLRU[str, Download]:
 
 
 def oauth_identity_key(*, sub: str | None = None, email: str | None = None) -> str | None:
-    """Stable identity key for session binding (prefer OAuth ``sub``, else email)."""
-    for raw in (sub, email):
-        if raw is None:
-            continue
-        value = str(raw).strip().lower()
+    """Stable identity key for session binding.
+
+    Prefer opaque OAuth ``sub`` (unique per sign-in) or API-key identity
+    (``apikey:ost_…``). Email alone is never used — typing the same address
+    must not unlock another sign-in's session.
+    """
+    if sub is not None:
+        value = str(sub).strip()
         if value:
-            return value
+            # Preserve case for opaque token/api-key ids; normalize legacy email subs.
+            if value.startswith("tok_") or value.startswith("apikey:"):
+                return value
+            return value.lower()
+    # Do not fall back to email — that enabled session takeover by typing the
+    # victim's address after a separate sign-in.
+    _ = email  # retained in signature for call-site compatibility
+    return None
+
+
+def api_key_identity(key: str | None) -> str | None:
+    """Session-binding identity for a personalized ``ost_…`` API key (not email)."""
+    if not key:
+        return None
+    value = str(key).strip()
+    if value.startswith("ost_"):
+        return f"apikey:{value}"
     return None
 
 
@@ -185,7 +204,10 @@ def bind_or_verify_oauth(
     sub: str | None = None,
     email: str | None = None,
 ) -> SessionState:
-    """Bind the session to an OAuth identity, or reject a mismatched caller.
+    """Bind the session to an opaque auth identity, or reject a mismatched caller.
+
+    Identity is the OAuth access-token ``sub`` (unique per sign-in) or an
+    ``apikey:ost_…`` key id — never email alone.
 
     - Unbound session + identity present → bind ``oauth_sub`` / ``oauth_email``.
     - Bound session + matching identity → allow (refresh last_access via get_session).
@@ -208,7 +230,11 @@ def bind_or_verify_oauth(
             return sess
         if identity is not None:
             sess.oauth_sub = identity
-            sess.oauth_email = (email or sub or "").strip().lower() or identity
+            # Email is metadata only (logging); it is not the session binding key.
+            email_meta = (email or "").strip().lower()
+            if not email_meta and sub and "@" in str(sub):
+                email_meta = str(sub).strip().lower()
+            sess.oauth_email = email_meta or None
         return sess
 
 

@@ -450,7 +450,16 @@ def issue_access_token(
     scope: str = "mcp",
     ttl_seconds: int = ACCESS_TOKEN_TTL_SECONDS,
 ) -> tuple[str, AccessTokenClaims]:
+    """Issue a Bearer access token bound to a *unique* subject per sign-in.
+
+    ``sub`` is a fresh opaque id (not the email). Email stays in the ``email``
+    claim for logging/CRM only. A later sign-in that types the same email gets
+    a different ``sub`` and cannot reuse another client's MCP session — email
+    is never treated as proof of identity.
+    """
     now = int(time.time())
+    # Opaque per-issuance subject — never derive solely from email.
+    unique_sub = f"tok_{secrets.token_urlsafe(18)}"
     claims = AccessTokenClaims(
         email=normalize_email(email),
         company=company.strip(),
@@ -458,7 +467,7 @@ def issue_access_token(
         scope=scope or "mcp",
         exp=now + int(ttl_seconds),
         iat=now,
-        sub=normalize_email(email),
+        sub=unique_sub,
     )
     payload = {
         "email": claims.email,

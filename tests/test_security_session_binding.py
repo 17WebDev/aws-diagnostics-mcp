@@ -312,11 +312,12 @@ def _gated_ok_app():
 def test_http_gate_returns_403_when_caller_b_reuses_caller_a_session() -> None:
     sid = "mcp-sid-alice"
     key = f"http:{sid}"
-    state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
-    state.bind_aws_role(role_arn=ROLE_ARN, external_id=STRONG_EXTERNAL_ID, key=key)
-
     alice = _token("alice@acme.com")
     bob = _token("bob@other.com", company="Other Co")
+    alice_claims = oauth.verify_access_token(alice)
+    assert alice_claims is not None
+    state.bind_or_verify_oauth(key, sub=alice_claims.sub, email=alice_claims.email)
+    state.bind_aws_role(role_arn=ROLE_ARN, external_id=STRONG_EXTERNAL_ID, key=key)
 
     with TestClient(_gated_ok_app()) as client:
         # Alice can use her session
@@ -346,6 +347,8 @@ def test_http_gate_returns_403_when_caller_b_reuses_caller_a_session() -> None:
 def test_http_gate_binds_oauth_on_first_authenticated_request() -> None:
     sid = "mcp-sid-new"
     token = _token("ops@oneseventech.com", company="OneSeven Tech")
+    claims = oauth.verify_access_token(token)
+    assert claims is not None
     with TestClient(_gated_ok_app()) as client:
         resp = client.post(
             "/mcp",
@@ -355,7 +358,10 @@ def test_http_gate_binds_oauth_on_first_authenticated_request() -> None:
         assert resp.status_code == 200
     sess = state.peek_session(f"http:{sid}")
     assert sess is not None
-    assert sess.oauth_sub == "ops@oneseventech.com"
+    # Bound to opaque per-sign-in sub, not the email address.
+    assert sess.oauth_sub == claims.sub
+    assert sess.oauth_sub.startswith("tok_")
+    assert sess.oauth_email == "ops@oneseventech.com"
 
 
 def test_bind_aws_role_rejects_conflicting_role_on_same_session() -> None:
@@ -376,7 +382,10 @@ def test_tool_wrapper_rejects_mismatched_oauth_identity() -> None:
     from aws_diagnostics_mcp.server import _bind_session
 
     key = "http:wrap-sid"
-    state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
+    alice_tok = _token("alice@acme.com")
+    alice_claims = oauth.verify_access_token(alice_tok)
+    assert alice_claims is not None
+    state.bind_or_verify_oauth(key, sub=alice_claims.sub, email=alice_claims.email)
 
     called = {"n": 0}
 
@@ -398,6 +407,7 @@ def test_tool_wrapper_rejects_mismatched_oauth_identity() -> None:
                 "mcp-session-id": "wrap-sid",
             }
         )
+        query_params = {}
 
     class FakeRequestContext:
         request = FakeRequest()

@@ -8,6 +8,7 @@ from typing import Any
 from mcp.types import CallToolResult, TextContent
 
 from .ui import DASHBOARD_URI
+from .untrusted import sanitize_finding_fields, sanitize_finding_text
 
 # Keep structured payloads well under host limits; never embed base64 PDFs.
 _MAX_FINDINGS = 50
@@ -49,8 +50,8 @@ def _fmt_pct(value: Any) -> str:
 
 
 def _escape_md(text: Any) -> str:
-    s = "" if text is None else str(text)
-    return s.replace("|", "\\|").replace("\n", " ")
+    # Strip controls / invisible chars and neutralize Markdown breakouts.
+    return sanitize_finding_text(text)
 
 
 def _severity_rank(sev: str) -> int:
@@ -69,7 +70,7 @@ def _cap_findings(findings: list[Any] | None, limit: int = _MAX_FINDINGS) -> lis
     items.sort(key=lambda f: (_severity_rank(f.get("severity", "")), f.get("title") or ""))
     compact: list[dict[str, Any]] = []
     for f in items[:limit]:
-        compact.append({
+        sanitized = sanitize_finding_fields({
             "severity": f.get("severity"),
             "title": f.get("title"),
             "region": f.get("region"),
@@ -77,6 +78,7 @@ def _cap_findings(findings: list[Any] | None, limit: int = _MAX_FINDINGS) -> lis
             "resource": f.get("resource"),
             "recommendation": (f.get("recommendation") or "")[:240] or None,
         })
+        compact.append(sanitized)
     return compact
 
 

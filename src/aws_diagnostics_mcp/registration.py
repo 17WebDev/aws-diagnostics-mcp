@@ -1072,14 +1072,40 @@ def idempotency_lookup(key: str) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
+def _idempotency_evict_unlocked() -> list[asyncio.Future[None]]:
+    """Drop oldest *completed* entries when at capacity.
+
+    Never evicts ``in_flight`` rows (would drop waiters mid-signup and risk
+    duplicate CRM forwards). If every entry is in-flight, allow temporary
+    overshoot rather than breaking an active signup. Must run under
+    ``_cli_idempotency_lock``. Returns waiter futures to wake *after* the lock.
+    """
+    to_wake: list[asyncio.Future[None]] = []
+    if len(_cli_idempotency) < _CLI_IDEMPOTENCY_MAX:
+        return to_wake
+    drop_keys = [
+        k
+        for k, row in _cli_idempotency.items()
+        if row.get("state") != "in_flight"
+    ][:1000]
+    for drop_key in drop_keys:
+        _cli_idempotency.pop(drop_key, None)
+        to_wake.extend(_cli_idempotency_waiters.pop(drop_key, []))
+    return to_wake
+
+
+def _idempotency_prepare_insert_unlocked(key: str) -> list[asyncio.Future[None]]:
+    """Evict completed entries before inserting a *new* key. No-op for updates."""
+    if key in _cli_idempotency:
+        return []
+    return _idempotency_evict_unlocked()
+
+
 def idempotency_store(key: str, result: dict[str, Any]) -> None:
     with _cli_idempotency_lock:
-        if len(_cli_idempotency) >= _CLI_IDEMPOTENCY_MAX:
-            for drop_key in list(_cli_idempotency.keys())[:1000]:
-                _cli_idempotency.pop(drop_key, None)
-                waiters = _cli_idempotency_waiters.pop(drop_key, [])
-                _wake_waiters(waiters)
+        to_wake = _idempotency_prepare_insert_unlocked(key)
         _cli_idempotency[key] = dict(result)
+    _wake_waiters(to_wake)
 
 
 def _wake_waiters(waiters: list[asyncio.Future[None]]) -> None:
@@ -1115,34 +1141,49 @@ def idempotency_begin(key: str, fingerprint: str) -> tuple[str, dict[str, Any] |
     with _cli_idempotency_lock:
         row = _cli_idempotency.get(key)
         if row is None:
+            to_wake = _idempotency_prepare_insert_unlocked(key)
             _cli_idempotency[key] = {
                 "state": "in_flight",
                 "fingerprint": fingerprint,
             }
             _cli_idempotency_waiters.setdefault(key, [])
-            return "proceed", None
-        if row.get("state") == "in_flight":
+            # Wake outside the decision path; eviction waiters are unrelated.
+            action: tuple[str, dict[str, Any] | None] = ("proceed", None)
+        elif row.get("state") == "in_flight":
+            to_wake = []
             if row.get("fingerprint") != fingerprint:
-                return "conflict", None
-            return "wait", None
-        if row.get("state") == "success":
+                action = ("conflict", None)
+            else:
+                action = ("wait", None)
+        elif row.get("state") == "success":
+            to_wake = []
             if row.get("fingerprint") != fingerprint:
-                return "conflict", None
-            return "cached", dict(row.get("response") or {})
-        if row.get("fingerprint") != fingerprint:
-            return "conflict", None
-        return "cached", dict(row.get("response") or row)
+                action = ("conflict", None)
+            else:
+                action = ("cached", dict(row.get("response") or {}))
+        elif row.get("fingerprint") != fingerprint:
+            to_wake = []
+            action = ("conflict", None)
+        else:
+            to_wake = []
+            action = ("cached", dict(row.get("response") or row))
+    if to_wake:
+        _wake_waiters(to_wake)
+    return action
 
 
 def idempotency_complete(key: str, fingerprint: str, response: dict[str, Any]) -> None:
     with _cli_idempotency_lock:
+        # Updating an existing in_flight row keeps size stable; still prepare
+        # when the key was lost so the store cannot grow unbounded.
+        to_wake = _idempotency_prepare_insert_unlocked(key)
         _cli_idempotency[key] = {
             "state": "success",
             "fingerprint": fingerprint,
             "response": dict(response),
         }
         waiters = _cli_idempotency_waiters.pop(key, [])
-    _wake_waiters(waiters)
+    _wake_waiters(to_wake + waiters)
 
 
 def idempotency_fail(key: str) -> None:
