@@ -9,6 +9,7 @@ from pypdf import PdfReader
 
 from aws_diagnostics_mcp.tools import report_pdf
 from aws_diagnostics_mcp.tools.report_pdf import build_pdf
+from aws_diagnostics_mcp.untrusted import sanitize_finding_fields, sanitize_untrusted
 
 
 def test_pdf_source_uses_next_steps_constant() -> None:
@@ -41,3 +42,51 @@ def test_pdf_cta_uses_next_steps_not_book_a_fix(tmp_path: Path) -> None:
     assert "NEXT STEPS" in text
     assert "Review Your Findings" in text
     assert "oneseventech.com/call" in text
+
+
+def test_pdf_does_not_show_markdown_backslash_escapes(tmp_path: Path) -> None:
+    """PDF/HTML path must escape for HTML, not leave Markdown backslashes visible."""
+    resource = sanitize_untrusted("<script>alert(1)</script>")
+    finding = sanitize_finding_fields(
+        {
+            "id": "sec-s3-public-evil",
+            "severity": "critical",
+            "title": f"Public S3 bucket {resource}",
+            "detail": resource,
+            "recommendation": f"Lock down {resource}",
+            "resource": resource,
+            "region": "us-east-1",
+            "category": "public_storage",
+        }
+    )
+    # Sanitized markdown form still has backslashes (for MD consumers).
+    assert "\\" in finding["title"]
+    rep = {
+        "generated_at": "2026-03-24T00:00:00+00:00",
+        "generator": "OneSeven Tech AWS Diagnostics MCP",
+        "account_hash": "abc123",
+        "tools_run": ["security_scanner"],
+        "inventory_summary": {"counts": {}},
+        "spend": {},
+        "severity_counts": {"critical": 1, "high": 0, "medium": 0, "low": 0, "info": 0},
+        "top_gap_categories": ["public_storage"],
+        "estimated_monthly_savings_usd": 0,
+        "estimated_annual_savings_usd": 0,
+        "findings": [finding],
+        "remediation_roadmap": [],
+        "errors": [],
+    }
+    out = tmp_path / "report-escapes.pdf"
+    build_pdf(rep, "https://www.oneseventech.com/call", out)
+    reader = PdfReader(str(out))
+    text = "\n".join((page.extract_text() or "") for page in reader.pages)
+    assert "Public S3 bucket" in text
+    # Markdown backslashes must not appear; readers should see normal punctuation.
+    assert "\\<" not in text
+    assert "\\>" not in text
+    assert "\\(" not in text
+    assert "\\)" not in text
+    # ReportLab still rendered (hostile markup was HTML-escaped before Paragraph).
+    assert len(reader.pages) >= 1
+    assert "NEXT STEPS" in text
+    assert "Lock down" in text or "lock down" in text.lower()

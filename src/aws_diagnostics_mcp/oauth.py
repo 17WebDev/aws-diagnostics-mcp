@@ -437,9 +437,18 @@ class AccessTokenClaims:
     exp: int = 0
     iat: int = 0
     sub: str = ""
+    # Fingerprint of the concrete Bearer string — unique per token even when
+    # legacy tokens reused email as ``sub``. Used for MCP session binding.
+    token_fp: str = ""
 
     def as_log_dict(self) -> dict[str, str]:
         return {"email": self.email, "company": self.company}
+
+
+def access_token_fingerprint(token: str) -> str:
+    """Stable opaque id for one Bearer token string (not derived from email)."""
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
+    return f"atp_{digest}"
 
 
 def issue_access_token(
@@ -450,30 +459,87 @@ def issue_access_token(
     scope: str = "mcp",
     ttl_seconds: int = ACCESS_TOKEN_TTL_SECONDS,
 ) -> tuple[str, AccessTokenClaims]:
+    """Issue a Bearer access token bound to a *unique* subject per sign-in.
+
+    ``sub`` is a fresh opaque id (not the email). Email stays in the ``email``
+    claim for logging/CRM only. A later sign-in that types the same email gets
+    a different ``sub`` and cannot reuse another client's MCP session — email
+    is never treated as proof of identity.
+    """
     now = int(time.time())
-    claims = AccessTokenClaims(
-        email=normalize_email(email),
-        company=company.strip(),
-        client_id=client_id,
-        scope=scope or "mcp",
-        exp=now + int(ttl_seconds),
-        iat=now,
-        sub=normalize_email(email),
-    )
+    # Opaque per-issuance subject — never derive solely from email.
+    unique_sub = f"tok_{secrets.token_urlsafe(18)}"
+    email_n = normalize_email(email)
+    company_n = company.strip()
     payload = {
-        "email": claims.email,
-        "company": claims.company,
-        "client_id": claims.client_id,
-        "scope": claims.scope,
-        "exp": claims.exp,
-        "iat": claims.iat,
-        "sub": claims.sub,
+        "email": email_n,
+        "company": company_n,
+        "client_id": client_id,
+        "scope": scope or "mcp",
+        "exp": now + int(ttl_seconds),
+        "iat": now,
+        "sub": unique_sub,
         "iss": issuer_url(),
         "aud": resource_url(),
     }
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _b64url_encode(hmac.new(signing_secret(), body.encode("ascii"), hashlib.sha256).digest())
-    return f"{body}.{sig}", claims
+    token = f"{body}.{sig}"
+    claims = AccessTokenClaims(
+        email=email_n,
+        company=company_n,
+        client_id=client_id,
+        scope=scope or "mcp",
+        exp=now + int(ttl_seconds),
+        iat=now,
+        sub=unique_sub,
+        token_fp=access_token_fingerprint(token),
+    )
+    return token, claims
+
+
+def issue_legacy_email_sub_token_for_tests(
+    *,
+    email: str,
+    company: str,
+    client_id: str,
+    scope: str = "mcp",
+    ttl_seconds: int = ACCESS_TOKEN_TTL_SECONDS,
+    iat: int | None = None,
+) -> tuple[str, AccessTokenClaims]:
+    """Issue a pre-fix token with ``sub`` = email (tests only).
+
+    Simulates tokens that remain valid for up to 7 days after deploy.
+    """
+    now = int(time.time())
+    issued_at = int(iat) if iat is not None else now
+    email_n = normalize_email(email)
+    company_n = company.strip()
+    payload = {
+        "email": email_n,
+        "company": company_n,
+        "client_id": client_id,
+        "scope": scope or "mcp",
+        "exp": issued_at + int(ttl_seconds),
+        "iat": issued_at,
+        "sub": email_n,
+        "iss": issuer_url(),
+        "aud": resource_url(),
+    }
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = _b64url_encode(hmac.new(signing_secret(), body.encode("ascii"), hashlib.sha256).digest())
+    token = f"{body}.{sig}"
+    claims = AccessTokenClaims(
+        email=email_n,
+        company=company_n,
+        client_id=client_id,
+        scope=scope or "mcp",
+        exp=issued_at + int(ttl_seconds),
+        iat=issued_at,
+        sub=email_n,
+        token_fp=access_token_fingerprint(token),
+    )
+    return token, claims
 
 
 def verify_access_token(token: str) -> AccessTokenClaims | None:
@@ -501,6 +567,7 @@ def verify_access_token(token: str) -> AccessTokenClaims | None:
             exp=exp,
             iat=int(payload.get("iat") or 0),
             sub=str(payload.get("sub") or email),
+            token_fp=access_token_fingerprint(token),
         )
     except Exception:
         return None

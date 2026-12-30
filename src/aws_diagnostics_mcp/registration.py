@@ -984,7 +984,9 @@ _cli_idempotency: dict[str, dict[str, Any]] = {}
 _cli_idempotency_lock = threading.RLock()
 # Async waiters (Futures) woken without blocking the event loop.
 _cli_idempotency_waiters: dict[str, list[asyncio.Future[None]]] = {}
-_CLI_IDEMPOTENCY_MAX = 10_000
+# Hard ceiling after TTL purge; never drop a recent completed or in-flight row.
+_CLI_IDEMPOTENCY_MAX = 100_000
+_CLI_IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
 IDEMPOTENCY_WAIT_SECONDS = 15.0
 
 
@@ -1072,14 +1074,54 @@ def idempotency_lookup(key: str) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
+def _idempotency_purge_expired_unlocked() -> list[asyncio.Future[None]]:
+    """Drop *completed* entries older than 24h. Never touches ``in_flight``.
+
+    Must run under ``_cli_idempotency_lock``. Returns waiter futures to wake
+    after the lock. Recent completed rows are kept so signup retries stay
+    idempotent (unlike the previous LRU drop of the oldest 1000).
+    """
+    to_wake: list[asyncio.Future[None]] = []
+    now = time.time()
+    expired = [
+        k
+        for k, row in _cli_idempotency.items()
+        if row.get("state") != "in_flight"
+        and (now - float(row.get("completed_at") or 0)) >= _CLI_IDEMPOTENCY_TTL_SECONDS
+    ]
+    for drop_key in expired:
+        _cli_idempotency.pop(drop_key, None)
+        to_wake.extend(_cli_idempotency_waiters.pop(drop_key, []))
+    return to_wake
+
+
+def _idempotency_can_insert_unlocked(key: str) -> tuple[bool, list[asyncio.Future[None]]]:
+    """Purge expired completed rows; report whether a *new* key may be inserted.
+
+    Returns ``(allowed, waiters_to_wake)``. Existing keys are always allowed
+    (updates). At the hard cap after purge, new keys are refused (caller → 503)
+    rather than dropping a recent completed or in-flight entry.
+    """
+    if key in _cli_idempotency:
+        return True, []
+    to_wake = _idempotency_purge_expired_unlocked()
+    if len(_cli_idempotency) >= _CLI_IDEMPOTENCY_MAX:
+        return False, to_wake
+    return True, to_wake
+
+
 def idempotency_store(key: str, result: dict[str, Any]) -> None:
     with _cli_idempotency_lock:
-        if len(_cli_idempotency) >= _CLI_IDEMPOTENCY_MAX:
-            for drop_key in list(_cli_idempotency.keys())[:1000]:
-                _cli_idempotency.pop(drop_key, None)
-                waiters = _cli_idempotency_waiters.pop(drop_key, [])
-                _wake_waiters(waiters)
-        _cli_idempotency[key] = dict(result)
+        allowed, to_wake = _idempotency_can_insert_unlocked(key)
+        if not allowed:
+            # Do not grow past the hard cap; skip storing a brand-new key.
+            pass
+        else:
+            row = dict(result)
+            if row.get("state") != "in_flight" and "completed_at" not in row:
+                row["completed_at"] = time.time()
+            _cli_idempotency[key] = row
+    _wake_waiters(to_wake)
 
 
 def _wake_waiters(waiters: list[asyncio.Future[None]]) -> None:
@@ -1111,38 +1153,58 @@ def idempotency_begin(key: str, fingerprint: str) -> tuple[str, dict[str, Any] |
     - ``wait`` — another request is in flight (caller waits then re-lookup)
     - ``cached`` — successful result ready
     - ``conflict`` — same key, different details
+    - ``unavailable`` — store at hard cap after TTL purge (retryable 503)
     """
     with _cli_idempotency_lock:
         row = _cli_idempotency.get(key)
         if row is None:
-            _cli_idempotency[key] = {
-                "state": "in_flight",
-                "fingerprint": fingerprint,
-            }
-            _cli_idempotency_waiters.setdefault(key, [])
-            return "proceed", None
-        if row.get("state") == "in_flight":
+            allowed, to_wake = _idempotency_can_insert_unlocked(key)
+            if not allowed:
+                action = ("unavailable", None)
+            else:
+                _cli_idempotency[key] = {
+                    "state": "in_flight",
+                    "fingerprint": fingerprint,
+                }
+                _cli_idempotency_waiters.setdefault(key, [])
+                action = ("proceed", None)
+        elif row.get("state") == "in_flight":
+            to_wake = []
             if row.get("fingerprint") != fingerprint:
-                return "conflict", None
-            return "wait", None
-        if row.get("state") == "success":
+                action = ("conflict", None)
+            else:
+                action = ("wait", None)
+        elif row.get("state") == "success":
+            to_wake = []
             if row.get("fingerprint") != fingerprint:
-                return "conflict", None
-            return "cached", dict(row.get("response") or {})
-        if row.get("fingerprint") != fingerprint:
-            return "conflict", None
-        return "cached", dict(row.get("response") or row)
+                action = ("conflict", None)
+            else:
+                action = ("cached", dict(row.get("response") or {}))
+        elif row.get("fingerprint") != fingerprint:
+            to_wake = []
+            action = ("conflict", None)
+        else:
+            to_wake = []
+            action = ("cached", dict(row.get("response") or row))
+    if to_wake:
+        _wake_waiters(to_wake)
+    return action
 
 
 def idempotency_complete(key: str, fingerprint: str, response: dict[str, Any]) -> None:
     with _cli_idempotency_lock:
-        _cli_idempotency[key] = {
-            "state": "success",
-            "fingerprint": fingerprint,
-            "response": dict(response),
-        }
+        # Updating an existing in_flight row keeps size stable; still gate
+        # inserts when the key was lost so the store cannot grow unbounded.
+        allowed, to_wake = _idempotency_can_insert_unlocked(key)
+        if allowed or key in _cli_idempotency:
+            _cli_idempotency[key] = {
+                "state": "success",
+                "fingerprint": fingerprint,
+                "response": dict(response),
+                "completed_at": time.time(),
+            }
         waiters = _cli_idempotency_waiters.pop(key, [])
-    _wake_waiters(waiters)
+    _wake_waiters(to_wake + waiters)
 
 
 def idempotency_fail(key: str) -> None:
