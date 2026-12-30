@@ -168,14 +168,43 @@ def downloads_store_for_tests() -> BoundedLRU[str, Download]:
     return _downloads
 
 
-def oauth_identity_key(*, sub: str | None = None, email: str | None = None) -> str | None:
-    """Stable identity key for session binding (prefer OAuth ``sub``, else email)."""
-    for raw in (sub, email):
-        if raw is None:
-            continue
-        value = str(raw).strip().lower()
-        if value:
+def oauth_identity_key(
+    *,
+    sub: str | None = None,
+    email: str | None = None,
+    token_fp: str | None = None,
+) -> str | None:
+    """Stable identity key for session binding.
+
+    Priority:
+    1. ``token_fp`` — fingerprint of the concrete Bearer string (covers legacy
+       tokens that still have ``sub`` = email, so two old tokens for the same
+       address cannot share a session while the same token keeps working).
+    2. Opaque ``tok_…`` sub or ``apikey:ost_…`` key id.
+
+    Email alone is never used — including when a legacy token's ``sub`` claim
+    is the email address.
+    """
+    if token_fp is not None:
+        fp = str(token_fp).strip()
+        if fp:
+            return fp if fp.startswith("atp_") else f"atp_{fp}"
+    if sub is not None:
+        value = str(sub).strip()
+        if value.startswith("tok_") or value.startswith("apikey:"):
             return value
+        # Legacy email-shaped ``sub`` without a token fingerprint must not bind.
+    _ = email  # retained for call-site compatibility; never a binding key
+    return None
+
+
+def api_key_identity(key: str | None) -> str | None:
+    """Session-binding identity for a personalized ``ost_…`` API key (not email)."""
+    if not key:
+        return None
+    value = str(key).strip()
+    if value.startswith("ost_"):
+        return f"apikey:{value}"
     return None
 
 
@@ -184,15 +213,19 @@ def bind_or_verify_oauth(
     *,
     sub: str | None = None,
     email: str | None = None,
+    token_fp: str | None = None,
 ) -> SessionState:
-    """Bind the session to an OAuth identity, or reject a mismatched caller.
+    """Bind the session to an opaque auth identity, or reject a mismatched caller.
+
+    Identity is the access-token fingerprint (preferred), opaque ``tok_…`` sub,
+    or ``apikey:ost_…`` — never email alone (including legacy email ``sub``).
 
     - Unbound session + identity present → bind ``oauth_sub`` / ``oauth_email``.
     - Bound session + matching identity → allow (refresh last_access via get_session).
     - Bound session + missing / different identity → ``SessionAccessDenied``.
     - Unbound session + no identity → allow (local stdio / open directory review).
     """
-    identity = oauth_identity_key(sub=sub, email=email)
+    identity = oauth_identity_key(sub=sub, email=email, token_fp=token_fp)
     sess = get_session(key)
     with _lock:
         if sess.oauth_sub:
@@ -208,7 +241,9 @@ def bind_or_verify_oauth(
             return sess
         if identity is not None:
             sess.oauth_sub = identity
-            sess.oauth_email = (email or sub or "").strip().lower() or identity
+            # Email is metadata only (logging); it is not the session binding key.
+            email_meta = (email or "").strip().lower()
+            sess.oauth_email = email_meta or None
         return sess
 
 

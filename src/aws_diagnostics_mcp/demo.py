@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .models import Finding, Severity, ToolResult
+from .untrusted import sanitize_id_component, sanitize_untrusted
 
 DEMO_ACCOUNT_HASH = "demo-sample-account"
 DEMO_LABEL = "[DEMO]"
@@ -461,11 +462,11 @@ def demo_migration_result(workload_context: dict[str, Any] | None = None) -> Too
     for blocker in context.get("on_prem_blockers") or []:
         result.findings.append(
             Finding(
-                id=f"demo-mig-onprem-{abs(hash(str(blocker))) % 10_000_000}",
+                id=f"demo-mig-onprem-{sanitize_id_component(blocker)}",
                 tool="migration_readiness_assessor",
                 category="on_prem_blocker",
                 severity=Severity.HIGH,
-                title=f"{DEMO_LABEL} On-prem / legacy blocker: {str(blocker)[:120]}",
+                title=f"{DEMO_LABEL} On-prem / legacy blocker: {sanitize_untrusted(blocker)}",
                 detail="Caller-supplied workload context (sample).",
                 recommendation="Track this blocker in the migration wave plan and validate exit criteria.",
             )
@@ -481,7 +482,7 @@ def demo_migration_result(workload_context: dict[str, Any] | None = None) -> Too
         "running_ec2_instances": 2,
         "container_signals": 8,
         "custom_vpcs": 1,
-        "workload_context_provided": bool(context),
+        "workload_context_provided": any(context.values()),
         "workload_context": context,
         "blockers": [f.model_dump(mode="json") for f in result.findings if f.severity == Severity.HIGH][:10],
         "modernization_opportunities": [

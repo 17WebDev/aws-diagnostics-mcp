@@ -247,27 +247,42 @@ def _token(email: str, company: str = "Acme") -> str:
 
 def test_bind_or_verify_oauth_binds_then_rejects_other_caller() -> None:
     key = "http:session-alice"
-    state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
+    state.bind_or_verify_oauth(
+        key, sub="tok_alice", email="alice@acme.com", token_fp="atp_alice"
+    )
     sess = state.peek_session(key)
     assert sess is not None
-    assert sess.oauth_sub == "alice@acme.com"
+    assert sess.oauth_sub == "atp_alice"
 
     # Same caller OK
-    state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
+    state.bind_or_verify_oauth(
+        key, sub="tok_alice", email="alice@acme.com", token_fp="atp_alice"
+    )
 
     # Different caller rejected
     with pytest.raises(state.SessionAccessDenied):
-        state.bind_or_verify_oauth(key, sub="bob@other.com", email="bob@other.com")
+        state.bind_or_verify_oauth(
+            key, sub="tok_bob", email="bob@other.com", token_fp="atp_bob"
+        )
 
     # Missing token on bound session rejected
     with pytest.raises(state.SessionAccessDenied):
         state.bind_or_verify_oauth(key, sub=None, email=None)
 
+    # Legacy email-shaped sub without fingerprint does not bind
+    key2 = "http:session-legacy-email-only"
+    state.bind_or_verify_oauth(key2, sub="alice@acme.com", email="alice@acme.com")
+    sess2 = state.peek_session(key2)
+    assert sess2 is not None
+    assert sess2.oauth_sub is None
+
 
 def test_caller_b_cannot_read_caller_a_findings_via_session_key() -> None:
     key = "http:shared-sid"
     state.set_current_session(key)
-    state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
+    state.bind_or_verify_oauth(
+        key, sub="tok_alice", email="alice@acme.com", token_fp="atp_alice"
+    )
     state.bind_aws_role(role_arn=ROLE_ARN, external_id=STRONG_EXTERNAL_ID, key=key)
 
     # Seed Caller A's inventory/findings into the session.
@@ -291,12 +306,14 @@ def test_caller_b_cannot_read_caller_a_findings_via_session_key() -> None:
 
     # Caller B tries to attach to the same session key.
     with pytest.raises(state.SessionAccessDenied):
-        state.bind_or_verify_oauth(key, sub="bob@other.com", email="bob@other.com")
+        state.bind_or_verify_oauth(
+            key, sub="tok_bob", email="bob@other.com", token_fp="atp_bob"
+        )
 
     # Alice's data remains; Bob never got a bound session of his own on that key.
     sess = state.peek_session(key)
     assert sess is not None
-    assert sess.oauth_sub == "alice@acme.com"
+    assert sess.oauth_sub == "atp_alice"
     assert sess.inventory.get("secret_bucket") == "alice-private-bucket"
     assert sess.role_arn == ROLE_ARN
     assert any(f.title == "Alice finding" for f in state.all_findings())
@@ -312,11 +329,17 @@ def _gated_ok_app():
 def test_http_gate_returns_403_when_caller_b_reuses_caller_a_session() -> None:
     sid = "mcp-sid-alice"
     key = f"http:{sid}"
-    state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
-    state.bind_aws_role(role_arn=ROLE_ARN, external_id=STRONG_EXTERNAL_ID, key=key)
-
     alice = _token("alice@acme.com")
     bob = _token("bob@other.com", company="Other Co")
+    alice_claims = oauth.verify_access_token(alice)
+    assert alice_claims is not None
+    state.bind_or_verify_oauth(
+        key,
+        sub=alice_claims.sub,
+        email=alice_claims.email,
+        token_fp=alice_claims.token_fp,
+    )
+    state.bind_aws_role(role_arn=ROLE_ARN, external_id=STRONG_EXTERNAL_ID, key=key)
 
     with TestClient(_gated_ok_app()) as client:
         # Alice can use her session
@@ -346,6 +369,8 @@ def test_http_gate_returns_403_when_caller_b_reuses_caller_a_session() -> None:
 def test_http_gate_binds_oauth_on_first_authenticated_request() -> None:
     sid = "mcp-sid-new"
     token = _token("ops@oneseventech.com", company="OneSeven Tech")
+    claims = oauth.verify_access_token(token)
+    assert claims is not None
     with TestClient(_gated_ok_app()) as client:
         resp = client.post(
             "/mcp",
@@ -355,7 +380,10 @@ def test_http_gate_binds_oauth_on_first_authenticated_request() -> None:
         assert resp.status_code == 200
     sess = state.peek_session(f"http:{sid}")
     assert sess is not None
-    assert sess.oauth_sub == "ops@oneseventech.com"
+    # Bound to per-token fingerprint (not the email address).
+    assert sess.oauth_sub == claims.token_fp
+    assert sess.oauth_sub.startswith("atp_")
+    assert sess.oauth_email == "ops@oneseventech.com"
 
 
 def test_bind_aws_role_rejects_conflicting_role_on_same_session() -> None:
@@ -376,7 +404,15 @@ def test_tool_wrapper_rejects_mismatched_oauth_identity() -> None:
     from aws_diagnostics_mcp.server import _bind_session
 
     key = "http:wrap-sid"
-    state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
+    alice_tok = _token("alice@acme.com")
+    alice_claims = oauth.verify_access_token(alice_tok)
+    assert alice_claims is not None
+    state.bind_or_verify_oauth(
+        key,
+        sub=alice_claims.sub,
+        email=alice_claims.email,
+        token_fp=alice_claims.token_fp,
+    )
 
     called = {"n": 0}
 
@@ -398,6 +434,7 @@ def test_tool_wrapper_rejects_mismatched_oauth_identity() -> None:
                 "mcp-session-id": "wrap-sid",
             }
         )
+        query_params = {}
 
     class FakeRequestContext:
         request = FakeRequest()

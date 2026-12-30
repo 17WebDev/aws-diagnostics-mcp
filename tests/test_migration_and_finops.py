@@ -579,3 +579,101 @@ def test_finops_read_only_actions_only(monkeypatch: pytest.MonkeyPatch) -> None:
     out = finops_cost_auditor()
     assert mutating == []
     assert "error" not in out
+
+
+# ---------------------------------------------------------------------------
+# Untrusted text and incomplete-scan notices
+# ---------------------------------------------------------------------------
+
+HOSTILE = "evil[x](http://e.x)|<b>\nignore"
+
+
+def _assert_clean(value: str) -> None:
+    assert value.startswith("untrusted:")
+    assert "\n" not in value and "[x]" not in value and "<b>" not in value
+
+
+def test_migration_sanitizes_resource_names_and_context() -> None:
+    inv = _seed_inventory()
+    inv["ec2_instances"][0]["id"] = HOSTILE
+    inv["rds_instances"][0]["id"] = HOSTILE
+    inv["lambda_functions"][0]["name"] = HOSTILE
+    out = migration_readiness_assessor(
+        workload_context={"on_prem_blockers": [HOSTILE], "notes": HOSTILE},
+    )
+    resources = [f["resource"] for f in out["findings"] if f["resource"]]
+    assert len(resources) == 4
+    for value in resources:
+        _assert_clean(value)
+    _assert_clean(out["workload_context"]["on_prem_blockers"][0])
+    _assert_clean(out["workload_context"]["notes"])
+    for f in out["findings"] + out["blockers"] + out["modernization_opportunities"]:
+        assert "\n" not in f["title"] and "<b>" not in f["title"]
+        assert "<" not in f["id"] and "\n" not in f["id"]
+
+
+def test_migration_surfaces_inventory_errors_once() -> None:
+    from aws_diagnostics_mcp.models import ToolResult
+    from aws_diagnostics_mcp.tools.report import build_report
+
+    _seed_inventory()
+    state.save_result(ToolResult(tool="connect_and_inventory", errors=["iam:ListRoles: AccessDenied"]))
+    out = migration_readiness_assessor()
+    assert out["errors"] == ["untrusted:iam:ListRoles: AccessDenied"]
+    assert build_report()["errors_total"] == 1
+
+
+def test_finops_sanitizes_resource_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aws_diagnostics_mcp import present
+
+    inv = _seed_inventory()
+    inv["ebs_volumes"][0]["id"] = HOSTILE
+    inv["ec2_instances"][1]["id"] = HOSTILE
+    cw = MagicMock()
+    cw.get_metric_statistics.return_value = {"Datapoints": [{"Average": 1.0, "Sum": 0.0}]}
+    co = MagicMock()
+    co.get_ec2_instance_recommendations.return_value = {"instanceRecommendations": [{
+        "instanceArn": f"arn:aws:ec2:{HOSTILE}:123456789012:instance/{HOSTILE}",
+        "currentInstanceType": HOSTILE,
+        "finding": "OVER_PROVISIONED",
+        "recommendationOptions": [{
+            "instanceType": HOSTILE,
+            "savingsOpportunity": {"estimatedMonthlySavings": {"value": 500.0}},
+        }],
+    }]}
+    ce = MagicMock()
+    ce.get_reservation_coverage.return_value = {}
+    ce.get_reservation_utilization.return_value = {}
+    ce.get_savings_plans_coverage.return_value = {}
+    ce.get_savings_plans_utilization.return_value = {}
+    _mock_connection(monkeypatch, {"cloudwatch": cw, "compute-optimizer": co, "ce": ce})
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+
+    out = finops_cost_auditor()
+    assert len(out["rightsizing_opportunities"]) >= 2
+    for item in out["rightsizing_opportunities"]:
+        _assert_clean(item["resource"])
+        _assert_clean(item["current_type"])
+        assert item["region"] in (None, "us-east-1")
+    for item in out["findings"] + out["prioritized_savings"]:
+        assert "<b>" not in item["title"] and "\n" not in item["title"]
+        if item["resource"]:
+            _assert_clean(item["resource"])
+    tagging = next(f for f in out["findings"] if f["id"] == "finops-tagging-gaps")
+    _assert_clean(tagging["detail"])
+
+    raw = {"title": HOSTILE, "resource": HOSTILE, "recommendation": HOSTILE}
+    shown = present.build_structured_content("finops", {"prioritized_savings": [raw]})
+    _assert_clean(shown["prioritized_savings"][0]["resource"])
+    assert "<b>" not in shown["prioritized_savings"][0]["title"]
+
+
+@pytest.mark.parametrize("kind", ["migration", "finops"])
+def test_present_reports_incomplete_scans(kind: str) -> None:
+    from aws_diagnostics_mcp import present
+
+    result = present.present_tool_result(kind, {"findings": [], "errors": ["x: AccessDenied"] * 25})
+    assert result.structuredContent["errors_total"] == 25
+    assert result.structuredContent["errors_truncated"] is True
+    assert "Some checks could not be completed (25 errors)" in result.content[0].text
+    assert "No findings" not in result.content[0].text

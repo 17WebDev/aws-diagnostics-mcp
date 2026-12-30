@@ -312,7 +312,12 @@ def http_post_json(
     timeout: float = WEBHOOK_TIMEOUT_SECONDS,
 ) -> tuple[int, bytes]:
     """Blocking JSON POST with a short timeout (safe for tests / thread offload)."""
-    hdrs = {"Content-Type": "application/json", "User-Agent": "aws-diagnostics-mcp/0.1.2"}
+    from . import __version__
+
+    hdrs = {
+        "Content-Type": "application/json",
+        "User-Agent": f"aws-diagnostics-mcp/{__version__}",
+    }
     if headers:
         hdrs.update(headers)
     with httpx.Client(timeout=timeout) as client:
@@ -328,7 +333,12 @@ async def http_post_json_async(
     timeout: float = WEBHOOK_TIMEOUT_SECONDS,
 ) -> tuple[int, bytes]:
     """Non-blocking JSON POST; never holds the event loop on a hung peer beyond timeout."""
-    hdrs = {"Content-Type": "application/json", "User-Agent": "aws-diagnostics-mcp/0.1.2"}
+    from . import __version__
+
+    hdrs = {
+        "Content-Type": "application/json",
+        "User-Agent": f"aws-diagnostics-mcp/{__version__}",
+    }
     if headers:
         hdrs.update(headers)
     async with httpx.AsyncClient(timeout=timeout) as client:
