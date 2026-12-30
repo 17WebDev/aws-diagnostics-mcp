@@ -12,7 +12,8 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from xml.sax.saxutils import escape
+
+from ..untrusted import format_untrusted_for_html, format_untrusted_plain
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 
@@ -312,8 +313,8 @@ def _make_flowables():
             rows = []
             text_w = width - 42 - 78
             for g in self.phase["groups"]:
-                a_lines = _wrap(g["action"], F["sb"], 9, text_w)
-                ex = ", ".join(g["examples"][:4])
+                a_lines = _wrap(format_untrusted_plain(g["action"]), F["sb"], 9, text_w)
+                ex = ", ".join(format_untrusted_plain(x) for x in g["examples"][:4])
                 if len(g["examples"]) > 4:
                     ex += f" +{len(g['examples']) - 4} more"
                 e_lines = _wrap(ex, F["r"], 7.6, text_w) if ex else []
@@ -503,14 +504,21 @@ def _findings_table(findings: list[dict[str, Any]], fl: dict[str, Any]):
                   ("TOPPADDING", (0, r), (-1, r), 5), ("BOTTOMPADDING", (0, r), (-1, r), 5)]
         for f in group:
             r = len(rows)
-            title = escape(f.get("title") or "")
+            title = format_untrusted_for_html(f.get("title") or "")
             detail = f.get("detail") or ""
-            title_html = title + (f'<br/><font color="{MUTED}" size="7.2">{escape(detail)}</font>' if detail else "")
+            title_html = title + (
+                f'<br/><font color="{MUTED}" size="7.2">{format_untrusted_for_html(detail)}</font>'
+                if detail
+                else ""
+            )
             rows.append([
                 fl["Pill"](sev),
                 Paragraph(title_html, cell_b),
-                Paragraph(escape(f.get("region") or "Global"), small),
-                Paragraph(escape(f.get("recommendation") or "Review this finding."), fix),
+                Paragraph(format_untrusted_for_html(f.get("region") or "Global"), small),
+                Paragraph(
+                    format_untrusted_for_html(f.get("recommendation") or "Review this finding."),
+                    fix,
+                ),
             ])
             if zebra % 2 == 1:
                 style.append(("BACKGROUND", (0, r), (-1, r), _hex(ZEBRA)))
@@ -543,7 +551,9 @@ def _spend_table(months: list[dict[str, Any]]):
         gross = m.get("gross_usd")
         adj = m.get("refunds_and_credits_usd")
         tops = m.get("top_services") or {}
-        top_txt = " · ".join(f"{escape(k)} {_money(v, 2)}" for k, v in list(tops.items())[:3]) or "—"
+        top_txt = " · ".join(
+            f"{format_untrusted_for_html(k)} {_money(v, 2)}" for k, v in list(tops.items())[:3]
+        ) or "—"
         rows.append([
             Paragraph(_month_label(m.get("month", "")), cellb),
             Paragraph(_money(gross, 2) if gross is not None else "—", right),

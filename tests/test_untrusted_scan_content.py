@@ -13,6 +13,8 @@ from aws_diagnostics_mcp.tools import cost, drift, report, security
 from aws_diagnostics_mcp.untrusted import (
     UNTRUSTED_MARKER,
     UNTRUSTED_MAX_LEN,
+    format_untrusted_for_html,
+    format_untrusted_plain,
     sanitize_finding_fields,
     sanitize_id_component,
     sanitize_untrusted,
@@ -99,6 +101,90 @@ def test_attacker_untrusted_marker_prefix_still_cleaned_and_capped() -> None:
     assert pipe_once == pipe_twice
     assert pipe_once.startswith(UNTRUSTED_MARKER)
     assert pipe_once.count(UNTRUSTED_MARKER) == 1
+
+
+def test_peel_untrusted_markers_ignores_case_and_spacing() -> None:
+    spaced = sanitize_untrusted("untrusted: untrusted: x")
+    assert spaced == sanitize_untrusted("x")
+    assert spaced == f"{UNTRUSTED_MARKER}x"
+    assert spaced.lower().count("untrusted:") == 1
+
+    cased = sanitize_untrusted("UNTRUSTED:UNTRUSTED:name")
+    assert cased == sanitize_untrusted("name")
+    mixed = sanitize_untrusted("UnTrusted:  unTRUSTED:\ty")
+    assert mixed == sanitize_untrusted("y")
+
+
+def test_soft_hyphen_and_format_chars_stripped_accents_kept() -> None:
+    soft = sanitize_untrusted("pre\u00adpost")
+    assert "\u00ad" not in soft
+    assert "prepost" in soft
+    # Other Cf (zero-width / BOM) still removed
+    assert "\u200b" not in sanitize_untrusted("a\u200bb")
+    assert "\ufeff" not in sanitize_untrusted("a\ufeffb")
+    # Accents and non-Latin letters are not damaged
+    assert sanitize_untrusted("Café") == f"{UNTRUSTED_MARKER}Café"
+    assert sanitize_untrusted("日本語バケット") == f"{UNTRUSTED_MARKER}日本語バケット"
+
+
+def test_empty_sentinel_stable_across_double_pass() -> None:
+    empty = sanitize_untrusted("")
+    assert empty == f"{UNTRUSTED_MARKER}(empty)"
+    assert sanitize_untrusted(empty) == empty
+    assert "\\(" not in empty
+    assert "\\)" not in empty
+
+
+def test_finding_id_components_unique_and_stable() -> None:
+    """Distinct resource names must never collapse to one Finding.id fragment."""
+    names = [
+        "coll.a",
+        "coll_a",
+        "coll@a",
+        "coll+a",
+        "coll=a",
+        "coll,a",
+        "coll-a",
+        "lead_",
+        "_lead",
+        "Coll",
+        "coll",
+        "visible",
+        "vis\u200bible",
+        "a" * 200 + "-one",
+        "a" * 200 + "-two",
+    ]
+    ids = [sanitize_id_component(n) for n in names]
+    assert all(isinstance(i, str) for i in ids)
+    assert len(ids) == len(set(ids))
+    # Ordinary names match main (unchanged)
+    assert sanitize_id_component("my-prod-bucket") == "my-prod-bucket"
+    assert sanitize_id_component("coll@a") == "coll@a"
+    assert sanitize_id_component("lead_") == "lead_"
+    assert sanitize_id_component("_lead") == "_lead"
+    # Cleaning adds a deterministic hash of the original
+    dirty = sanitize_id_component("a|b")
+    assert dirty != "a|b"
+    assert dirty == sanitize_id_component("a|b")
+    assert "_" in dirty
+    # Full finding ids built from components stay unique for IAM-like names
+    full = [f"sec-iam-user-mfa-{sanitize_id_component(n)}" for n in names]
+    assert len(full) == len(set(full))
+    # Presentation scrub leaves already-clean ids alone (drift baseline friendly)
+    clean_id = "sec-iam-user-mfa-alice.j@example.com"
+    assert sanitize_finding_fields({"id": clean_id})["id"] == clean_id
+
+
+def test_html_and_plain_format_hide_markdown_backslashes() -> None:
+    marked = sanitize_untrusted("<script>alert(1)</script>")
+    assert "\\" in marked  # markdown form escapes
+    plain = format_untrusted_plain(marked)
+    assert "\\" not in plain
+    assert "<script>" in plain
+    html = format_untrusted_for_html(marked)
+    assert "\\" not in html
+    assert "&lt;script&gt;" in html
+    assert "<script>" not in html
 
 
 def test_finding_ids_scrub_raw_resource_names() -> None:

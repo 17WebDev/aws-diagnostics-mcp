@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 # Cap keeps tables readable and limits prompt-injection surface area.
 UNTRUSTED_MAX_LEN = 128
@@ -22,19 +24,8 @@ FINDING_ID_PART_MAX_LEN = 96
 
 # Explicit marker so hosts/models treat the value as data, never instructions.
 UNTRUSTED_MARKER = "untrusted:"
-
-# C0 controls (except TAB/LF/CR which we normalize), DEL, and bidi/zero-width.
-_CONTROL_AND_INVISIBLE_RE = re.compile(
-    "["
-    "\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f"
-    "\u200b-\u200f"
-    "\u202a-\u202e"
-    "\u2060-\u2064"
-    "\u2066-\u2069"
-    "\ufeff"
-    "\u180e"
-    "]+"
-)
+# Peel ours or attacker imitations regardless of case / spacing after the colon.
+_MARKER_PEEL_RE = re.compile(r"(?i)^untrusted:\s*")
 
 # Characters that can break Markdown tables, links, images, code, or HTML.
 _MD_BREAKOUT_CHARS = r"\\|`[\]()<>{}"
@@ -42,13 +33,28 @@ _MD_BREAKOUT_RE = re.compile(f"[{_MD_BREAKOUT_CHARS}]")
 # Undo a single layer of our own escapes so a second sanitize pass stays stable.
 _MD_UNESCAPE_RE = re.compile(r"\\([\\|`[\]()<>{}])")
 
+# IAM / AWS id-safe punctuation kept as-is (no folding): . @ + = , - _ : /
+_ID_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._@+=,/\-:]+")
+
 
 def strip_untrusted_controls(value: Any) -> str:
-    """Remove control, zero-width, and bidirectional characters; normalize whitespace."""
+    """Remove control and Unicode format (Cf) characters; normalize whitespace.
+
+    Uses the ``Cf`` category (includes soft hyphen U+00AD, bidi, zero-width) plus
+    non-whitespace ``Cc`` controls. Leaves letters, marks (accents), and
+    non-Latin scripts intact.
+    """
     if value is None:
         return ""
-    text = str(value)
-    text = _CONTROL_AND_INVISIBLE_RE.sub("", text)
+    chars: list[str] = []
+    for ch in str(value):
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            continue
+        if cat == "Cc" and ch not in "\t\n\r":
+            continue
+        chars.append(ch)
+    text = "".join(chars)
     # Collapse newlines/tabs to spaces so values cannot break table rows or inject blocks.
     text = re.sub(r"[\r\n\t]+", " ", text)
     text = re.sub(r" +", " ", text).strip()
@@ -69,11 +75,16 @@ def _unescape_untrusted_markdown(value: str) -> str:
 
 
 def _peel_untrusted_markers(text: str) -> str:
-    """Strip every leading ``untrusted:`` prefix (ours or attacker-imitated)."""
-    marker = UNTRUSTED_MARKER
-    while text.startswith(marker):
-        text = text[len(marker) :]
-    return text
+    """Strip every leading ``untrusted:`` prefix (ours or attacker-imitated).
+
+    Matches case-insensitively and tolerates whitespace after the colon so
+    ``untrusted: untrusted: x`` and ``UNTRUSTED:UNTRUSTED:`` both peel cleanly.
+    """
+    while True:
+        match = _MARKER_PEEL_RE.match(text)
+        if not match:
+            return text
+        text = text[match.end() :]
 
 
 def sanitize_untrusted(
@@ -92,6 +103,9 @@ def sanitize_untrusted(
     cleaned = strip_untrusted_controls(value)
     cleaned = _peel_untrusted_markers(cleaned)
     cleaned = _unescape_untrusted_markdown(cleaned)
+    # Reserved empty sentinel — never markdown-escape, keep double-pass stable.
+    if cleaned == "(empty)":
+        return f"{UNTRUSTED_MARKER}(empty)" if mark else ""
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip()
     cleaned = escape_untrusted_markdown(cleaned)
@@ -107,25 +121,51 @@ def sanitize_finding_text(value: Any, *, max_len: int = FINDING_TEXT_MAX_LEN) ->
     return sanitize_untrusted(value, max_len=max_len, mark=False)
 
 
-def sanitize_id_component(value: Any, *, max_len: int = FINDING_ID_PART_MAX_LEN) -> str:
-    """Stable, injection-safe fragment for Finding.id (string type preserved).
+def format_untrusted_plain(value: Any) -> str:
+    """Undo Markdown escapes for plain-text / PDF canvas rendering."""
+    return _unescape_untrusted_markdown("" if value is None else str(value))
 
-    Same input always yields the same output. Strips controls/bidi, length-caps,
-    and replaces characters outside a conservative safe set so raw resource
-    names never appear verbatim in ids that reach report JSON / the AI.
+
+def format_untrusted_for_html(value: Any) -> str:
+    """Hostile-safe text for HTML / ReportLab Paragraph (no visible MD backslashes)."""
+    return xml_escape(format_untrusted_plain(value))
+
+
+def sanitize_id_component(value: Any, *, max_len: int = FINDING_ID_PART_MAX_LEN) -> str:
+    """Stable, unique, injection-safe fragment for Finding.id (string type preserved).
+
+    - Same input always yields the same output.
+    - When cleaning/cutting changes nothing, return the value exactly (same as main).
+    - When cleaning or length-capping changes the value, append a short deterministic
+      hash of the *original* so distinct names never collide (case, punctuation,
+      spaces, hidden chars, or truncation).
+    - Keeps IAM-safe punctuation: ``. @ + = , - _`` (plus ``: /`` for regions/ARNs).
+    - Does not strip leading/trailing underscores (``lead_`` ≠ ``_lead``).
     """
-    text = strip_untrusted_controls(value)
-    if not text:
+    original = "" if value is None else str(value)
+    if original == "":
         return "empty"
-    # Preserve readability for common AWS id chars; fold everything else.
-    safe = re.sub(r"[^A-Za-z0-9._:/=+-]+", "_", text)
-    safe = safe.strip("_") or "empty"
+
+    stripped = strip_untrusted_controls(original)
+    safe = _ID_UNSAFE_RE.sub("_", stripped)
+
+    digest = hashlib.sha256(original.encode("utf-8")).hexdigest()[:10]
+    if not safe:
+        return f"empty_{digest}"
+
+    changed = safe != original
     if len(safe) > max_len:
-        # Keep a short content hash so distinct long names stay distinct after cap.
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:10]
-        keep = max_len - 11
-        safe = f"{safe[:keep].rstrip('_')}_{digest}"
-    return safe
+        changed = True
+
+    if not changed:
+        # Exactly as on main for ordinary names.
+        return original
+
+    suffix = f"_{digest}"
+    keep = max_len - len(suffix)
+    if keep < 1:
+        return digest[:max_len]
+    return f"{safe[:keep]}{suffix}"
 
 
 def sanitize_finding_fields(finding: dict[str, Any]) -> dict[str, Any]:
