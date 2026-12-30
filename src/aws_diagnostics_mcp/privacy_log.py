@@ -84,12 +84,11 @@ _MCP_REQ_PATH_RE = re.compile(
     r"/mcp/(?!(?:server|shared|client|types)(?:/|\.py|\b))[^\s\"'/?]+",
     re.IGNORECASE,
 )
-_TRACEBACK_FILE_RE = re.compile(
-    r'^\s*File "(?P<path>[^"]+)", line (?P<line>\d+)(?:, in (?P<func>\S+))?'
-)
 LIFESPAN_FAILED_TYPES = frozenset(
     {"lifespan.startup.failed", "lifespan.shutdown.failed"}
 )
+# Fixed ASGI/log sentence for lifespan.*.failed — never derived from exception text.
+LIFESPAN_FAILED_FIXED = "Application lifespan failed."
 
 
 def new_event_id() -> str:
@@ -391,70 +390,30 @@ def exception_privacy_summary(
     return out
 
 
-def locations_from_traceback_text(exc_text: str, *, limit: int = 8) -> list[str]:
-    """Parse ``File "…", line N, in name`` frames from a preformatted traceback."""
-    frames: list[str] = []
-    try:
-        for line in (exc_text or "").splitlines():
-            match = _TRACEBACK_FILE_RE.match(line)
-            if not match:
-                continue
-            func = match.group("func") or "?"
-            frames.append(f"{match.group('path')}:{match.group('line')}:{func}")
-        if limit and len(frames) > limit:
-            frames = frames[-limit:]
-    except Exception:
-        return frames
-    return frames
-
-
-def failure_type_from_traceback_text(exc_text: str) -> str:
-    """Extract the exception class name from the last line of a traceback string."""
-    try:
-        lines = [ln.strip() for ln in (exc_text or "").splitlines() if ln.strip()]
-        if not lines:
-            return "Exception"
-        last = lines[-1]
-        if ":" in last:
-            token = last.split(":", 1)[0].strip()
-        else:
-            token = last.split()[0] if last.split() else "Exception"
-        # Keep only a dotted identifier (e.g. ValueError / package.Error).
-        if token and all(c.isalnum() or c in "._" for c in token):
-            return token
-    except Exception:
-        pass
-    return "Exception"
-
-
 def safe_lifespan_failure_message(
-    exc_text: str,
     *,
-    phase: str,
+    phase: str = "unknown",
     event_id: str | None = None,
-    exc: BaseException | None = None,
 ) -> str:
-    """Build a privacy-safe lifespan.startup/shutdown.failed log/ASGI message."""
-    eid = event_id or new_event_id()
-    if isinstance(exc, BaseException):
-        summary = exception_privacy_summary(exc)
-        etype = type(exc).__name__
-        locs = exception_locations(exc)
-        causes = summary[1:] if len(summary) > 1 else []
-    else:
-        etype = failure_type_from_traceback_text(exc_text)
-        locs = locations_from_traceback_text(exc_text)
-        causes = []
-    phase_token = "startup" if "startup" in phase else "shutdown"
-    if causes:
-        return (
-            f"lifespan_{phase_token}_failed event_id={eid} failure_type={etype} "
-            f"locations={locs} causes={causes}"
-        )
-    return (
-        f"lifespan_{phase_token}_failed event_id={eid} failure_type={etype} "
-        f"locations={locs}"
+    """Fixed lifespan.*.failed sentence — never copies exception/traceback text.
+
+    Diagnostics (type / file:line / causes) are logged separately from the real
+    exception object via ``log_exception_privacy``.
+    """
+    # Test-only hook: force the sanitizer to raise so callers exercise fail-soft.
+    if __import__("os").environ.get("PRIVACY_TEST_LIFESPAN_SANITIZER_FAIL") == "1":
+        raise RuntimeError("forced lifespan sanitizer failure")
+    phase_token = "startup" if "startup" in (phase or "") else (
+        "shutdown" if "shutdown" in (phase or "") else "unknown"
     )
+    eid = (event_id or "").strip()
+    if phase_token == "unknown":
+        base = LIFESPAN_FAILED_FIXED
+    else:
+        base = f"Application lifespan {phase_token} failed."
+    if eid:
+        return f"{base} event_id={eid}"
+    return base
 
 
 def log_exception_privacy(
@@ -566,8 +525,9 @@ def _redact_arg(arg: Any) -> Any:
             return _redact_text(text).encode("utf-8", errors="replace")
         if isinstance(arg, str):
             # Preformatted traceback dumped as the message/arg (lifespan.failed).
+            # Never parse it — replace with the fixed sentence only.
             if arg.lstrip().startswith("Traceback (most recent call last):"):
-                return safe_lifespan_failure_message(arg, phase="unknown")
+                return safe_lifespan_failure_message(phase="unknown")
             if (
                 "?" in arg
                 or "://" in arg
@@ -662,15 +622,15 @@ def redact_log_record(record: logging.LogRecord) -> None:
             stripped = record.msg.lstrip()
             lower_msg = record.msg.lower()
             # Starlette → uvicorn lifespan.*.failed dumps a full traceback string.
+            # Never parse it — replace with the fixed sentence only.
             if stripped.startswith("Traceback (most recent call last):"):
                 phase = "shutdown" if "shutdown" in lower_msg else (
                     "startup" if "startup" in lower_msg else "unknown"
                 )
-                # Heuristic: startup vs shutdown isn't in the traceback; caller
-                # should replace ASGI messages. Still strip PII from the dump.
-                record.msg = safe_lifespan_failure_message(
-                    record.msg, phase=phase
-                )
+                try:
+                    record.msg = safe_lifespan_failure_message(phase=phase)
+                except Exception:
+                    record.msg = LIFESPAN_FAILED_FIXED
                 record.args = ()
             elif (
                 "invalid host header" in lower_msg

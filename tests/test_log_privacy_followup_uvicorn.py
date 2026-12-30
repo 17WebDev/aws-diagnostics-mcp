@@ -289,9 +289,17 @@ def test_followup_real_httpx_mcp_host_origin_tool_logs_are_private(fu_server) ->
     assert "RuntimeError" in (out or "") or "unhandled_exception" in (out or "")
 
 
-def _run_lifespan_boom(*, phase: str) -> str:
-    """Boot a real uvicorn whose lifespan startup/shutdown raises with PII."""
-    cfg = tempfile.mkdtemp(prefix=f"fu-life-{phase}-")
+def _run_lifespan_boom(
+    *,
+    phase: str,
+    kind: str = "simple",
+    sanitizer_fail: bool = False,
+) -> tuple[str, int | None]:
+    """Boot a real uvicorn whose lifespan startup/shutdown raises with PII.
+
+    Returns ``(combined_output, exit_code)``.
+    """
+    cfg = tempfile.mkdtemp(prefix=f"fu-life-{phase}-{kind}-")
     port = _free_port()
     # CRM URL required by launcher even when unused.
     crm = f"http://127.0.0.1:{_free_port()}/unused-crm"
@@ -307,6 +315,7 @@ def _run_lifespan_boom(*, phase: str) -> str:
             "PRIVACY_TEST_HOST": "127.0.0.1",
             "PRIVACY_TEST_PORT": str(port),
             "PRIVACY_TEST_LIFESPAN_BOOM": phase,
+            "PRIVACY_TEST_LIFESPAN_BOOM_KIND": kind,
             "PRIVACY_TEST_BOOM_EMAIL": FU_EMAIL,
             "PRIVACY_TEST_BOOM_KEY": FU_KEY,
             "PRIVACY_TEST_BOOM_COMPANY": FU_COMPANY,
@@ -314,6 +323,10 @@ def _run_lifespan_boom(*, phase: str) -> str:
             "PYTHONPATH": str(REPO_ROOT / "src") + os.pathsep + env.get("PYTHONPATH", ""),
         }
     )
+    if sanitizer_fail:
+        env["PRIVACY_TEST_LIFESPAN_SANITIZER_FAIL"] = "1"
+    else:
+        env.pop("PRIVACY_TEST_LIFESPAN_SANITIZER_FAIL", None)
     proc = subprocess.Popen(
         [sys.executable, str(LAUNCHER)],
         cwd=str(REPO_ROOT),
@@ -325,13 +338,13 @@ def _run_lifespan_boom(*, phase: str) -> str:
     )
     try:
         if phase == "startup":
-            # Process should exit (or sit failed) without serving health.
+            # Process should exit (failed startup) without serving health.
             try:
                 out, _ = proc.communicate(timeout=20)
             except subprocess.TimeoutExpired:
                 proc.terminate()
                 out, _ = proc.communicate(timeout=10)
-            return out or ""
+            return out or "", proc.returncode
 
         # shutdown: wait until healthy, then SIGTERM to trigger shutdown boom.
         base = f"http://127.0.0.1:{port}"
@@ -358,7 +371,7 @@ def _run_lifespan_boom(*, phase: str) -> str:
         except subprocess.TimeoutExpired:
             proc.kill()
             out, _ = proc.communicate(timeout=5)
-        return out or ""
+        return out or "", proc.returncode
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -371,14 +384,51 @@ def _run_lifespan_boom(*, phase: str) -> str:
             pass
 
 
-@pytest.mark.parametrize("phase", ["startup", "shutdown"])
-def test_real_uvicorn_lifespan_boom_logs_are_private(phase: str) -> None:
-    """Item 1 (uvicorn): startup/shutdown failures must not leak PII in logs."""
-    out = _run_lifespan_boom(phase=phase)
+def _assert_lifespan_logs_private(out: str, *, phase: str, kind: str) -> None:
     lower = out.lower()
     for marker in (FU_EMAIL, FU_KEY, FU_COMPANY, "Jane Leakcheck FU"):
-        assert marker.lower() not in lower, f"{phase}: found {marker!r} in:\n{out}"
+        assert marker.lower() not in lower, f"{phase}/{kind}: found {marker!r} in:\n{out}"
     assert "traceback (most recent call last)" not in lower
-    # Safe diagnostic breadcrumbs still present.
-    assert "runtimeerror" in lower or "lifespan" in lower
-    assert "event_id=" in out or "unhandled_exception" in out or "lifespan_" in out
+    # Fixed ASGI sentence (never parsed failure_type from message text).
+    assert "application lifespan" in lower and "failed" in lower
+    assert "event_id=" in out
+    # Object-based diagnostics still logged (type from the real exception).
+    assert "unhandled_exception" in out or "failure_type=" in out
+
+
+LIFESPAN_BOOM_KINDS = (
+    "simple",
+    "multiline",
+    "token_last",
+    "fake_frame",
+    "exception_group",
+)
+
+
+@pytest.mark.parametrize("phase", ["startup", "shutdown"])
+@pytest.mark.parametrize("kind", LIFESPAN_BOOM_KINDS)
+def test_real_uvicorn_lifespan_boom_logs_are_private(phase: str, kind: str) -> None:
+    """Lifespan failures must not leak PII; ASGI message is a fixed sentence."""
+    out, code = _run_lifespan_boom(phase=phase, kind=kind)
+    _assert_lifespan_logs_private(out, phase=phase, kind=kind)
+    if phase == "startup":
+        # Failed startup must exit the process (same as main / uvicorn).
+        assert code is not None and code != 0, f"startup/{kind}: expected nonzero exit, got {code}"
+        assert "Application startup failed" in out or "startup failed" in out.lower()
+    else:
+        assert "Application shutdown failed" in out or "shutdown failed" in out.lower()
+
+
+@pytest.mark.parametrize("phase", ["startup", "shutdown"])
+def test_real_uvicorn_lifespan_sanitizer_failure_still_fails_closed(phase: str) -> None:
+    """If the message sanitizer raises, still forward a fixed failed event."""
+    out, code = _run_lifespan_boom(phase=phase, kind="multiline", sanitizer_fail=True)
+    _assert_lifespan_logs_private(out, phase=phase, kind="sanitizer_fail")
+    # Must not leak the forced-sanitizer error path as original traceback text.
+    assert FU_KEY not in out
+    assert FU_EMAIL not in out
+    if phase == "startup":
+        assert code is not None and code != 0
+        assert "Application startup failed" in out or "startup failed" in out.lower()
+    else:
+        assert "Application shutdown failed" in out or "shutdown failed" in out.lower()

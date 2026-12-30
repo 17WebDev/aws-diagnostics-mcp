@@ -87,9 +87,11 @@ def test_lifespan_failed_asgi_message_replaced_not_traceback_dump() -> None:
     assert CANARY_KEY not in msg
     assert CANARY_COMPANY not in msg
     assert CANARY_NAME not in msg
-    assert "RuntimeError" in msg
+    # ASGI message is a fixed sentence only — never type/locations/original text.
+    assert "Application lifespan startup failed." in msg
     assert "event_id=" in msg
-    assert "locations=" in msg or ":" in msg  # file:line present somehow
+    assert "failure_type=" not in msg
+    assert "locations=" not in msg
 
 
 def test_mcp_request_path_redacted_but_source_file_paths_preserved() -> None:

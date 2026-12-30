@@ -57,6 +57,7 @@ from .attribution import (
 )
 from .present import present_tool_result
 from .privacy_log import (
+    LIFESPAN_FAILED_FIXED,
     LIFESPAN_FAILED_TYPES,
     access_log_route,
     email_domain_type_for_log,
@@ -1468,8 +1469,8 @@ class PrivacyExceptionMiddleware:
         scope_type = scope.get("type")
         # Lifespan: Starlette puts traceback.format_exc() into
         # lifespan.startup/shutdown.failed ``message``; uvicorn.error logs it
-        # verbatim. Replace that payload before it reaches uvicorn, then log
-        # type/locations only and re-raise for teardown.
+        # verbatim. Replace that payload with a fixed sentence (+ event_id).
+        # Diagnostics come from the real exception object via log_exception_privacy.
         if scope_type == "lifespan":
             event_id = new_event_id()
 
@@ -1477,23 +1478,36 @@ class PrivacyExceptionMiddleware:
                 msg_type = message.get("type") if isinstance(message, dict) else None
                 if msg_type in LIFESPAN_FAILED_TYPES:
                     phase = "startup" if "startup" in str(msg_type) else "shutdown"
-                    raw = ""
                     try:
-                        raw = str(message.get("message") or "")
+                        safe = safe_lifespan_failure_message(
+                            phase=phase, event_id=event_id
+                        )
                     except Exception:
-                        raw = ""
-                    safe = safe_lifespan_failure_message(
-                        raw, phase=phase, event_id=event_id
-                    )
-                    message = {**message, "message": safe}
+                        # Sanitizer must never block the failed event — startup
+                        # must still fail closed the same way as on main.
+                        safe = (
+                            f"Application lifespan {phase} failed. event_id={event_id}"
+                            if event_id
+                            else LIFESPAN_FAILED_FIXED
+                        )
+                    try:
+                        message = {**message, "message": safe}
+                    except Exception:
+                        message = {"type": msg_type, "message": safe}
                 await send(message)
 
             try:
                 await self.app(scope, receive, _lifespan_send)
-            except Exception as exc:
-                log_exception_privacy(
-                    logger, route="lifespan", exc=exc, event_id=event_id
-                )
+            except BaseException as exc:
+                # ExceptionGroup is BaseException (not Exception); still log it.
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                try:
+                    log_exception_privacy(
+                        logger, route="lifespan", exc=exc, event_id=event_id
+                    )
+                except Exception:
+                    pass
                 raise
             return
         if scope_type != "http":

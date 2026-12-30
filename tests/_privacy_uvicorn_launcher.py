@@ -179,6 +179,7 @@ def main() -> None:
 
     lifespan_boom = (os.environ.get("PRIVACY_TEST_LIFESPAN_BOOM") or "").strip().lower()
     boom_name = os.environ.get("PRIVACY_TEST_BOOM_NAME", "Jane Leakcheck")
+    boom_kind = (os.environ.get("PRIVACY_TEST_LIFESPAN_BOOM_KIND") or "simple").strip().lower()
     if lifespan_boom in {"startup", "shutdown"}:
         # Minimal Starlette app whose lifespan raises with PII — exercises
         # PrivacyExceptionMiddleware's lifespan.*.failed message rewrite under
@@ -196,13 +197,41 @@ def main() -> None:
             f"token={boom_key}"
         )
 
+        def _boom_error() -> BaseException:
+            if boom_kind == "multiline":
+                # Multi-line message whose last line is only a secret token.
+                return RuntimeError(
+                    f"lifespan boom line1 {pii}\n"
+                    f"details for {boom_company}\n"
+                    f"{boom_key}"
+                )
+            if boom_kind == "token_last":
+                return RuntimeError(
+                    f"lifespan boom preface email={boom_email}\n{boom_key}"
+                )
+            if boom_kind == "fake_frame":
+                # Imitation traceback frame inside the exception message.
+                return RuntimeError(
+                    f'File "/tmp/leak/{boom_company}.py", line 9, in {boom_name}\n'
+                    f"    raise boom email={boom_email} token={boom_key}"
+                )
+            if boom_kind == "exception_group":
+                return ExceptionGroup(
+                    "lifespan-group",
+                    [
+                        RuntimeError(f"g0 {pii}"),
+                        ValueError(f"g1 email={boom_email} key={boom_key}"),
+                    ],
+                )
+            return RuntimeError(f"lifespan {lifespan_boom} boom {pii}")
+
         @asynccontextmanager
         async def _boom_lifespan(_app):
             if lifespan_boom == "startup":
-                raise RuntimeError(f"lifespan startup boom {pii}")
+                raise _boom_error()
             yield
             if lifespan_boom == "shutdown":
-                raise RuntimeError(f"lifespan shutdown boom {pii}")
+                raise _boom_error()
 
         async def _health(_request):
             return PlainTextResponse("ok")
