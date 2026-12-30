@@ -31,6 +31,7 @@ from .attribution import (
     attribution_source_page,
     merge_notes,
 )
+from .privacy_log import privacy_event
 from .security import (
     DEFAULT_MAX_ISSUED_KEYS,
     DEFAULT_MAX_SESSION_TO_KEY,
@@ -248,16 +249,18 @@ def issue_key(
     with _lock:
         _issued[key] = record
 
-    log_event({
-        "event": "mcp_key_issued",
-        "key": key,
-        "email": email,
-        "company": company,
-        "page": page or None,
-        "qa": qa,
-        "lead_forwarded": lead_forwarded,
-        **({"forward_error": forward_error} if forward_error else {}),
-    })
+    log_event(
+        privacy_event(
+            "mcp_key_issued",
+            route="/api/keys",
+            outcome="issued",
+            email=email,
+            qa=qa,
+            lead_forwarded=lead_forwarded,
+            page=(page.split("?", 1)[0] if page else None),
+            **({"failure_type": forward_error} if forward_error else {}),
+        )
+    )
 
     return {
         "ok": True,
@@ -425,14 +428,16 @@ def log_tool_usage(tool: str) -> None:
     if not key:
         return
     record = get_key(key)
-    log_event({
-        "event": "mcp_tool_usage",
-        "tool": tool,
-        "key": key,
-        "email": record.email if record else None,
-        "company": record.company if record else None,
-        "qa": record.qa if record else None,
-    })
+    log_event(
+        privacy_event(
+            "mcp_tool_usage",
+            route="/mcp",
+            outcome="ok",
+            email=record.email if record else None,
+            tool=tool,
+            qa=record.qa if record else None,
+        )
+    )
 
 
 def log_event(payload: dict[str, Any]) -> None:

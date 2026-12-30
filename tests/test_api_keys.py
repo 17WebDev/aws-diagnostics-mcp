@@ -171,13 +171,16 @@ def test_successful_key_issuance_forwards_lead_and_returns_mcp_url(
     assert forwarded[0]["page"] == "/mcp/aws-diagnostics"
     assert "attribution" in forwarded[0]
 
-    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip().startswith("{")]
-    assert any(
-        e.get("event") == "mcp_key_issued"
-        and e.get("email") == "platform@acme.io"
-        and e.get("company") == "Acme Corp"
-        for e in logged
-    )
+    captured = capsys.readouterr().out
+    logged = [json.loads(line) for line in captured.splitlines() if line.strip().startswith("{")]
+    issued_logs = [e for e in logged if e.get("event") == "mcp_key_issued"]
+    assert issued_logs
+    assert issued_logs[0].get("email_domain_type") == "Company Domain"
+    assert "email" not in issued_logs[0]
+    assert "company" not in issued_logs[0]
+    assert "key" not in issued_logs[0]
+    assert "platform@acme.io" not in captured
+    assert "Acme Corp" not in captured
     assert keys.get_key(body["key"]) is not None
     assert keys.get_key(body["key"]).lead_forwarded is True
 
@@ -334,8 +337,12 @@ def test_tool_usage_log_never_includes_arguments(capsys: pytest.CaptureFixture[s
     event = json.loads(out.strip().splitlines()[-1])
     assert event["event"] == "mcp_tool_usage"
     assert event["tool"] == "connect_and_inventory"
-    assert event["email"] == "eng@acme.io"
-    assert event["company"] == "Acme"
+    assert event.get("email_domain_type") == "Company Domain"
+    assert "email" not in event
+    assert "company" not in event
+    assert "key" not in event
+    assert "eng@acme.io" not in out
+    assert issued["key"] not in out
     assert "arguments" not in event
     assert "args" not in event
     assert "role_arn" not in event

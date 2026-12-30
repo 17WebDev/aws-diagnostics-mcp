@@ -22,8 +22,9 @@ CLI modes (see ``cli.parse_args``):
 (``MCP_REMOTE_MODE`` / streamable-http). Set ``MCP_REQUIRE_OAUTH=false`` to
 keep directory reviews on an open ``/mcp``. Optional ``?key=ost_…`` /
 ``Authorization: Bearer ost_…`` enables usage logging tied to the lead form
-signup. When a valid OAuth Bearer token is present, the user's email/company
-is logged on every tool call.
+signup. Signup and access logs never include keys, emails, company names, or
+URL query strings — only opaque event ids, routes, outcomes, and email domain
+type (company vs personal).
 """
 
 from __future__ import annotations
@@ -55,13 +56,13 @@ from .attribution import (
     request_landing_url,
 )
 from .present import present_tool_result
+from .privacy_log import email_domain_type_for_log, install_access_log_privacy, new_event_id
 from .registration import (
     REGISTER_FIRST_MESSAGE,
     append_demo_register_note_text,
     client_supports_elicitation,
     ensure_pending_delivery,
     forward_cli_lead_to_crm,
-    hash_email_for_log,
     idempotency_begin,
     idempotency_complete,
     idempotency_fail,
@@ -208,13 +209,13 @@ def _oauth_claims_from_ctx(ctx: Context | None) -> oauth.AccessTokenClaims | Non
 
 
 def _log_oauth_identity(claims: oauth.AccessTokenClaims | None) -> None:
-    """When a valid OAuth Bearer token is present, log email/company for the tool call."""
+    """When a valid OAuth Bearer token is present, log a privacy-safe tool-call marker."""
     if claims is None:
         return
     logger.info(
-        "oauth_user tool_call email=%s company=%s",
-        claims.email,
-        claims.company,
+        "oauth_user tool_call event_id=%s route=/mcp outcome=ok email_domain_type=%s",
+        new_event_id(),
+        email_domain_type_for_log(claims.email),
     )
 
 
@@ -556,11 +557,12 @@ async def api_cli_leads(request: Request) -> Response:
             headers={"Retry-After": "5"},
         )
 
-    # Safe log: never print raw email.
+    # Safe log: never print email, company, key, or hashes.
     logger.info(
-        "cli_lead_received email_hash=%s company_len=%s version=%s",
-        hash_email_for_log(payload["email"]),
-        len(payload["company"]),
+        "cli_lead_received event_id=%s route=/api/cli-leads outcome=received "
+        "email_domain_type=%s version=%s",
+        new_event_id(),
+        email_domain_type_for_log(payload["email"]),
         payload["package_version"],
     )
 
@@ -588,9 +590,11 @@ async def api_cli_leads(request: Request) -> Response:
     crm_status = fwd.get("status")
     reason = fwd.get("reason") or f"HTTP {crm_status}"
     logger.warning(
-        "cli_lead_crm_failed email_hash=%s reason=%s crm_status=%s",
-        hash_email_for_log(payload["email"]),
+        "cli_lead_crm_failed event_id=%s route=/api/cli-leads outcome=failed "
+        "failure_type=%s email_domain_type=%s crm_status=%s",
+        new_event_id(),
         reason,
+        email_domain_type_for_log(payload["email"]),
         crm_status,
     )
     idempotency_fail(key)
@@ -810,10 +814,10 @@ async def aws_marketplace_fulfillment(request: Request) -> Response:
         context_token = aws_marketplace.store_marketplace_context(customer)
         aws_marketplace.log_marketplace_event(
             {
+                "event_id": new_event_id(),
                 "event": "marketplace_customer_resolved",
-                "CustomerIdentifier": customer.customer_identifier,
-                "CustomerAWSAccountId": customer.customer_aws_account_id,
-                "ProductCode": customer.product_code,
+                "route": "/aws-marketplace/fulfillment",
+                "outcome": "resolved",
             }
         )
         return _fulfillment_html(
@@ -937,15 +941,14 @@ async def aws_marketplace_fulfillment(request: Request) -> Response:
 
         aws_marketplace.log_marketplace_event(
             {
+                "event_id": new_event_id(),
                 "event": "marketplace_onboarding_complete",
-                "email": email.strip().lower(),
-                "company": company.strip(),
+                "route": "/aws-marketplace/fulfillment",
+                "outcome": "complete",
+                "email_domain_type": email_domain_type_for_log(email),
                 "outreach_opt_in": outreach_opt_in,
                 "lead_forwarded": lead_forwarded,
                 "instantly_sent": bool(instantly.get("sent")),
-                "CustomerIdentifier": customer.customer_identifier,
-                "CustomerAWSAccountId": customer.customer_aws_account_id,
-                "ProductCode": customer.product_code,
             }
         )
 
@@ -1571,6 +1574,7 @@ def _run_http_server(*, host: str, port: int) -> None:
     import uvicorn
 
     async def _run() -> None:
+        install_access_log_privacy()
         config = uvicorn.Config(
             streamable_http_app(),
             host=mcp.settings.host,

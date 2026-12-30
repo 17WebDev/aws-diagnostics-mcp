@@ -540,7 +540,9 @@ def test_forward_oauth_lead_skips_personal_email(
 
     logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert any(
-        row.get("event") == "oauth_lead_skipped" and row.get("reason") == "unverified_or_non_work_email"
+        row.get("event") == "oauth_lead_skipped"
+        and row.get("failure_type") == "unverified_or_non_work_email"
+        and "email" not in row
         for row in logged
     )
 

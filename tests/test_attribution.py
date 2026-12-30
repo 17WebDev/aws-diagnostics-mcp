@@ -510,7 +510,9 @@ def test_oauth_post_preserves_attribution_in_crm_payload(
     forward_logs = [row for row in logged if row.get("event") == "oauth_lead_forward"]
     assert forward_logs
     assert forward_logs[0].get("attribution", {}).get("utm_source") == "cursor"
-    assert forward_logs[0].get("page") == body["page"]
+    assert forward_logs[0].get("page") == body["page"].split("?", 1)[0]
+    assert "email" not in forward_logs[0]
+    assert "company" not in forward_logs[0]
 
 
 def test_oauth_personal_email_still_skips_crm_with_attribution(
