@@ -233,7 +233,7 @@ def test_cost_table_parses_with_notices_and_fallback(monkeypatch: pytest.MonkeyP
     assert note_i < table_i
     rows2 = _md_table_rows(md2)
     assert rows2 == ["| — | unavailable | unavailable | unavailable |"]
-    assert "Latest gross: **unavailable**" in md2
+    assert "Latest gross" in md2 and "**unavailable**" in md2
     assert "$0.00" not in md2.split("Estimated savings")[0]
     sc2 = present.build_structured_content("cost", empty)
     assert isinstance(sc2["kpis"]["latest_gross_usd"], (int, float))
@@ -266,8 +266,8 @@ def test_cost_both_ce_queries_fail_marks_incomplete(monkeypatch: pytest.MonkeyPa
     assert len(out.get("errors") or []) >= 1
     md = present.markdown_for("cost", {**out, "errors_total": len(out.get("errors") or [])})
     assert "could not be completed" in md
-    assert "Latest gross: **unavailable**" in md
-    assert "Net spend: **unavailable**" in md
+    assert "Latest gross" in md and "**unavailable**" in md
+    assert "Net spend" in md and "unavailable" in md
     # Structured numeric types unchanged even when display says unavailable.
     sc = present.build_structured_content("cost", {**out, "errors_total": len(out.get("errors") or [])})
     assert isinstance(sc["kpis"]["net_spend_usd"], (int, float))
@@ -296,7 +296,8 @@ def test_cost_both_ce_queries_fail_marks_incomplete(monkeypatch: pytest.MonkeyPa
         "estimated_annual_savings_usd": 0,
     }
     md_zero = present.markdown_for("cost", zero)
-    assert "Latest gross: **$0.00**" in md_zero
+    assert "Latest gross" in md_zero and "**$0.00**" in md_zero
+    assert "2026-01-01" in md_zero
     assert "unavailable" not in md_zero
 
 
@@ -468,12 +469,13 @@ def test_dashboard_js_true_totals_inventory_cost_fallback() -> None:
     assert "could not be completed" in sec
     assert "No findings." not in sec
 
-    # Ordinary SG title: unescape then HTML-escape via real escText
+    # Ordinary SG title: peel untrusted:, unescape, then HTML-escape via real escText
     title = r"Security group \(untrusted:web-frontend-sg\) open on \[22\]"
     esc = _dashboard_call_str("escText", title)
     assert r"\(" not in esc
     assert r"\[" not in esc
-    assert "(untrusted:web-frontend-sg)" in esc
+    assert "(web-frontend-sg)" in esc
+    assert "untrusted:" not in esc
     assert "[22]" in esc
 
 

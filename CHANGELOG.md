@@ -3,15 +3,34 @@
 ## 0.2.1
 
 Catch-up release so the self-install (PyPI) package matches the hosted server
-after PR #21 and PR #22. No new tools; behavior matches current `main`.
+after PR #21 and PR #22, plus real-account output accuracy fixes. No new tools.
+
+### Output accuracy (real-account scan follow-ups)
+
+- S3 public findings use effective exposure: `RestrictPublicBuckets` /
+  `IgnorePublicAcls` neutralize existing public policies/ACLs;
+  `BlockPublicPolicy` / `BlockPublicAcls` do not. Neutralized cases are
+  info-level notes, not critical. Unreadable settings are unverified, not
+  treated as blocked.
+- `public_storage_buckets` KPI counts distinct effectively public buckets
+  (critical findings with a resource), not every `public_storage` finding.
+- Customer-facing text, JSON, Markdown, PDF, and the dashboard no longer show
+  an `untrusted:` label or visible Markdown backslash escapes. Names stay
+  sanitized; tool Markdown includes a single untrusted-data notice for models.
+- ICMP/ICMPv6 security-group rules describe type/code (not “ports”).
+- Cost refunds/credits and net spend are labeled with the latest full month.
+- RDS instances already on a `*.micro` class are not suggested for downsizing.
+- Admin access inherited only through IAM groups is not scanned (needs
+  `iam:ListGroupsForUser` / group policy reads not in the read-only policy).
+- Windows lock test uses portable `EDEADLOCK`/`EDEADLK` for macOS.
 
 ### Security and session hardening (from #21)
 
 - Hosted MCP sessions can no longer be taken over by typing someone else’s
   email. Binding uses the concrete access token (or API key), not the email
   address.
-- Text copied from AWS into findings, errors, and reports is cleaned and marked
-  so untrusted content cannot break Markdown or hide inside the model’s
+- Text copied from AWS into findings, errors, and reports is cleaned so
+  untrusted content cannot break Markdown or hide inside the model’s
   context. Scores, finding counts, and field types are unchanged.
 - CLI signup idempotency no longer drops recent completed rows under load; at
   capacity, new keys get a retryable response instead.

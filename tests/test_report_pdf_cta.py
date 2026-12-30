@@ -59,8 +59,10 @@ def test_pdf_does_not_show_markdown_backslash_escapes(tmp_path: Path) -> None:
             "category": "public_storage",
         }
     )
-    # Sanitized markdown form still has backslashes (for MD consumers).
-    assert "\\" in finding["title"]
+    # Customer-facing fields are plain (no untrusted: label, no MD backslashes).
+    assert "\\" not in finding["title"]
+    assert "untrusted:" not in finding["title"].lower()
+    assert "<script>" not in finding["title"].lower()
     rep = {
         "generated_at": "2026-03-24T00:00:00+00:00",
         "generator": "OneSeven Tech AWS Diagnostics MCP",
