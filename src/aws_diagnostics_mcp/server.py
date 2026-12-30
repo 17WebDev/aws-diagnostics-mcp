@@ -56,7 +56,13 @@ from .attribution import (
     request_landing_url,
 )
 from .present import present_tool_result
-from .privacy_log import email_domain_type_for_log, install_access_log_privacy, new_event_id
+from .privacy_log import (
+    access_log_route,
+    email_domain_type_for_log,
+    install_hosted_logging_privacy,
+    log_exception_privacy,
+    new_event_id,
+)
 from .registration import (
     REGISTER_FIRST_MESSAGE,
     append_demo_register_note_text,
@@ -1431,6 +1437,58 @@ async def _send_json_error(
     await send({"type": "http.response.body", "body": body})
 
 
+class PrivacyExceptionMiddleware:
+    """Catch unhandled exceptions, log type/route/locations only, return plain 500.
+
+    User-facing body matches Starlette's default (``Internal Server Error``).
+    Never logs exception messages, chained causes, or request values.
+
+    Starlette's ``ServerErrorMiddleware`` (inside FastMCP) may already send a
+    plain 500 and re-raise; we then log privacy-safe metadata and swallow so
+    uvicorn does not dump a PII-bearing traceback. If nothing has been sent
+    yet, we emit the same plain 500 ourselves.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path") or ""
+        route = access_log_route(path)
+        response_started = False
+
+        async def _send(message: Any) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send)
+        except Exception as exc:
+            log_exception_privacy(logger, route=route, exc=exc)
+            if response_started:
+                # Inner middleware already sent the user-facing 500; swallow so
+                # uvicorn.error does not log the exception message / values.
+                return
+            body = b"Internal Server Error"
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 500,
+                    "headers": [
+                        (b"content-type", b"text/plain; charset=utf-8"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"cache-control", b"no-store"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+
+
 class McpOAuthGate:
     """ASGI wrapper that optionally requires a Bearer token for ``/mcp``.
 
@@ -1557,7 +1615,7 @@ class _GateKeyRequest:
 
 def streamable_http_app():
     """Starlette app for Streamable HTTP, with optional OAuth gate on ``/mcp``."""
-    return McpOAuthGate(mcp.streamable_http_app())
+    return PrivacyExceptionMiddleware(McpOAuthGate(mcp.streamable_http_app()))
 
 
 def _run_http_server(*, host: str, port: int) -> None:
@@ -1574,7 +1632,7 @@ def _run_http_server(*, host: str, port: int) -> None:
     import uvicorn
 
     async def _run() -> None:
-        install_access_log_privacy()
+        install_hosted_logging_privacy()
         config = uvicorn.Config(
             streamable_http_app(),
             host=mcp.settings.host,

@@ -31,7 +31,7 @@ from .attribution import (
     attribution_source_page,
     merge_notes,
 )
-from .privacy_log import privacy_event
+from .privacy_log import allowlisted_attr_route, privacy_event
 from .security import (
     DEFAULT_MAX_ISSUED_KEYS,
     DEFAULT_MAX_SESSION_TO_KEY,
@@ -249,6 +249,7 @@ def issue_key(
     with _lock:
         _issued[key] = record
 
+    page_route = allowlisted_attr_route(page) if page else None
     log_event(
         privacy_event(
             "mcp_key_issued",
@@ -257,7 +258,7 @@ def issue_key(
             email=email,
             qa=qa,
             lead_forwarded=lead_forwarded,
-            page=(page.split("?", 1)[0] if page else None),
+            **({"page_route": page_route} if page_route else {}),
             **({"failure_type": forward_error} if forward_error else {}),
         )
     )

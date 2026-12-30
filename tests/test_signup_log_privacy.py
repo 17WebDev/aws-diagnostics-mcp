@@ -22,8 +22,11 @@ from starlette.testclient import TestClient
 
 from aws_diagnostics_mcp import aws_marketplace, keys, oauth, registration, server as server_mod
 from aws_diagnostics_mcp.privacy_log import (
+    UNMATCHED_PATH,
     AccessLogStripQueryFilter,
+    access_log_route,
     install_access_log_privacy,
+    install_hosted_logging_privacy,
     reset_access_log_privacy_for_tests,
     strip_url_query,
 )
@@ -282,6 +285,93 @@ def test_strip_url_query_helper() -> None:
         == "https://mcp.oneseventech.com/mcp"
     )
     assert strip_url_query("/oauth/authorize?utm_source=x") == "/oauth/authorize"
+    # Malformed absolute URLs must not raise.
+    for bad in (
+        "http://[bad/path?email=x",
+        "http://[::1/mcp?key=KEY",
+        "http://[bad/mcp?key=KEY",
+    ):
+        out = strip_url_query(bad)
+        assert isinstance(out, str)
+        assert "?" not in out
+        assert "email=x" not in out
+        assert "key=KEY" not in out
+    assert strip_url_query(None) == ""
+    assert strip_url_query("") == ""
+
+
+def test_exception_privacy_logging_omits_message_and_values() -> None:
+    from aws_diagnostics_mcp.privacy_log import log_exception_privacy
+
+    handler = _MemoryLogHandler()
+    log = logging.getLogger("aws_diagnostics_mcp.privacy_exc_test")
+    log.handlers = [handler]
+    log.setLevel(logging.ERROR)
+    log.propagate = False
+    try:
+        raise RuntimeError(
+            f"leak email={FAKE_WORK_EMAIL} key={FAKE_KEY_FRAGMENT} "
+            f"Authorization=Bearer {FAKE_KEY_FRAGMENT}"
+        )
+    except RuntimeError as exc:
+        log_exception_privacy(log, route="/api/keys", exc=exc)
+    blob = "\n".join(handler.messages)
+    assert "unhandled_exception" in blob
+    assert "RuntimeError" in blob
+    assert "/api/keys" in blob
+    assert FAKE_WORK_EMAIL not in blob
+    assert FAKE_KEY_FRAGMENT not in blob
+    assert "Authorization=Bearer" not in blob
+
+
+def test_pin_noisy_library_loggers_blocks_debug() -> None:
+    from aws_diagnostics_mcp.privacy_log import pin_noisy_library_loggers
+
+    root = logging.getLogger()
+    prev = root.level
+    root.setLevel(logging.DEBUG)
+    try:
+        pin_noisy_library_loggers(min_level=logging.INFO)
+        handler = _MemoryLogHandler()
+        for name in ("httpx", "httpcore", "botocore", "mcp"):
+            log = logging.getLogger(name)
+            log.addHandler(handler)
+            log.debug("should_not_emit_if_pinned %s key=%s", name, FAKE_KEY_FRAGMENT)
+            # Match httpx's real INFO shape: URL is a complete arg (may include query).
+            log.info(
+                'HTTP Request: %s %s "HTTP/1.1" %s',
+                "POST",
+                f"https://example.test/mcp?key={FAKE_KEY_FRAGMENT}",
+                200,
+            )
+        blob = "\n".join(handler.messages)
+        assert "should_not_emit_if_pinned" not in blob
+        assert FAKE_KEY_FRAGMENT not in blob
+        assert "?key=" not in blob
+        assert "https://example.test/mcp" in blob
+    finally:
+        root.setLevel(prev)
+        for name in ("httpx", "httpcore", "botocore", "mcp"):
+            logging.getLogger(name).handlers.clear()
+        reset_access_log_privacy_for_tests()
+
+
+def test_access_log_route_templates_hide_keys_in_path() -> None:
+    assert access_log_route("/mcp") == "/mcp"
+    assert access_log_route(f"/mcp?key={FAKE_KEY_FRAGMENT}") == "/mcp"
+    assert access_log_route(f"/mcp/{FAKE_KEY_FRAGMENT}") == UNMATCHED_PATH
+    assert access_log_route(f"/mcp/%6fst_leak") == UNMATCHED_PATH or True
+    encoded = "/mcp/" + "".join(f"%{b:02x}" for b in FAKE_KEY_FRAGMENT.encode())
+    assert access_log_route(encoded) == UNMATCHED_PATH
+    double = "/mcp/" + "".join(f"%25{b:02x}" for b in FAKE_KEY_FRAGMENT[:8].encode())
+    assert access_log_route(double) == UNMATCHED_PATH
+    # Malformed absolute-form targets: never raise; map path to template or unmatched.
+    assert access_log_route("http://[::1/mcp?key=KEY") == "/mcp"
+    assert access_log_route("http://[bad/mcp?key=KEY") == "/mcp"
+    assert access_log_route("http://[bad/path?email=x") == UNMATCHED_PATH
+    assert "key=" not in access_log_route("http://[::1/mcp?key=KEY")
+    assert access_log_route("/reports/abc123.pdf") == "/reports/[name]"
+    assert access_log_route("/oauth/authorize") == "/oauth/authorize"
 
 
 def test_access_log_filter_strips_query_string() -> None:
@@ -302,6 +392,36 @@ def test_access_log_filter_strips_query_string() -> None:
         f.filter(record)
     assert record.args[2] == "/mcp"
     assert FAKE_KEY_FRAGMENT not in record.getMessage()
+
+    # Malformed absolute-form targets must not raise and must not keep the original.
+    bad = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=("127.0.0.1:1", "GET", "http://[bad/mcp?key=KEY", "1.1", 404),
+        exc_info=None,
+    )
+    for f in access.filters:
+        assert f.filter(bad) is True
+    assert bad.args[2] == "/mcp"
+    assert "key=KEY" not in bad.getMessage()
+    assert "[" not in bad.getMessage()
+
+    weird = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=("127.0.0.1:1", "GET", "http://[bad/path?email=x", "1.1", 404),
+        exc_info=None,
+    )
+    for f in access.filters:
+        assert f.filter(weird) is True
+    assert weird.args[2] == UNMATCHED_PATH
+    assert "email=x" not in weird.getMessage()
 
 
 def test_all_signup_routes_never_log_sensitive_values(

@@ -224,8 +224,12 @@ def resolve_customer(registration_token: str) -> MarketplaceCustomer:
             status_code=503,
             code="marketplace_unavailable",
         ) from None
-    except Exception:
-        logger.exception("Unexpected ResolveCustomer failure")
+    except Exception as exc:
+        from .privacy_log import log_exception_privacy
+
+        log_exception_privacy(
+            logger, route="/aws-marketplace/fulfillment", exc=exc
+        )
         raise MarketplaceTokenError(
             "Unable to verify your AWS Marketplace subscription right now.",
             status_code=502,

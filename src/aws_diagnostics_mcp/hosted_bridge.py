@@ -28,7 +28,7 @@ from mcp.shared.auth import OAuthClientMetadata
 from mcp.shared.message import SessionMessage
 from pydantic import AnyUrl
 
-from .privacy_log import strip_url_query
+from .privacy_log import access_log_route
 
 from .token_store import FileTokenStorage
 
@@ -121,9 +121,11 @@ class OAuthCallbackServer:
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
                 # BaseHTTPRequestHandler includes the request-target (path?query).
-                # Never log authorization codes or other query values.
+                # Never log authorization codes, keys, or other request-target values.
                 safe_args = tuple(
-                    strip_url_query(a) if isinstance(a, str) and ("?" in a or a.startswith("/")) else a
+                    access_log_route(a)
+                    if isinstance(a, str) and ("?" in a or a.startswith("/") or "://" in a)
+                    else a
                     for a in args
                 )
                 logger.debug("oauth-callback: " + format, *safe_args)

@@ -38,7 +38,11 @@ from .attribution import (
     attribution_source_page,
     merge_notes,
 )
-from .privacy_log import privacy_event, strip_url_query
+from .privacy_log import (
+    allowlisted_attr_host,
+    allowlisted_attr_route,
+    privacy_event,
+)
 from .security import (
     DEFAULT_MAX_AUTH_CODES,
     DEFAULT_MAX_CLIENTS,
@@ -698,7 +702,6 @@ def forward_oauth_lead(
             outcome="forward",
             email_domain_type=payload["email_domain_type"],
             tags=payload["tags"],
-            page=strip_url_query(payload.get("page")),
             attribution=attribution_notes_log(attribution),
         )
     )
@@ -752,7 +755,6 @@ async def forward_oauth_lead_async(
             outcome="forward",
             email_domain_type=payload["email_domain_type"],
             tags=payload["tags"],
-            page=strip_url_query(payload.get("page")),
             attribution=attribution_notes_log(attribution),
         )
     )
@@ -774,32 +776,30 @@ async def forward_oauth_lead_async(
         }
 
 
-def attribution_notes_log(attribution: LeadAttribution | None) -> dict[str, str] | None:
-    """Compact attribution dict for structured logs (no secrets / no URL queries)."""
+def attribution_notes_log(attribution: LeadAttribution | None) -> dict[str, Any] | None:
+    """Privacy-safe attribution summary for logs (no submitted values).
+
+    Logs only whether attribution was present, plus allowlisted route/host
+    labels when the landing/referrer/page match known templates. CRM payloads
+    still receive the full sanitized attribution via ``merge_notes``.
+    """
     if attribution is None or not attribution.has_any():
         return None
-    out: dict[str, str] = {}
-    for key in (
-        "referrer",
-        "landing_page",
-        "user_agent",
-        "client_id",
-        "client_name",
-        "utm_source",
-        "utm_medium",
-        "utm_campaign",
-        "utm_content",
-        "utm_term",
-        "page",
-    ):
-        value = getattr(attribution, key)
-        if not value:
-            continue
-        if key in {"referrer", "landing_page", "page"}:
-            value = strip_url_query(value)
-        if value:
-            out[key] = value
-    return out or None
+    out: dict[str, Any] = {"present": True}
+    route = (
+        allowlisted_attr_route(attribution.page)
+        or allowlisted_attr_route(attribution.landing_page)
+        or allowlisted_attr_route(attribution.referrer)
+    )
+    if route:
+        out["route"] = route
+    host = (
+        allowlisted_attr_host(attribution.landing_page)
+        or allowlisted_attr_host(attribution.referrer)
+    )
+    if host:
+        out["host"] = host
+    return out
 
 
 def instantly_credentials() -> tuple[str, str] | None:
