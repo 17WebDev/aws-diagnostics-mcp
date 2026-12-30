@@ -16,6 +16,8 @@ from aws_diagnostics_mcp.untrusted import (
     UNTRUSTED_MAX_LEN,
     format_untrusted_for_html,
     format_untrusted_plain,
+    format_untrusted_structured_text,
+    neutralize_untrusted_for_markdown,
     sanitize_finding_fields,
     sanitize_id_component,
     sanitize_untrusted,
@@ -65,6 +67,22 @@ def test_sanitize_untrusted_marks_caps_and_strips() -> None:
 
     # Second pass over our own output stays single-marked and stable
     assert sanitize_untrusted(out) == out
+
+
+def test_customer_markdown_and_structured_break_reference_and_inline_links() -> None:
+    inline = neutralize_untrusted_for_markdown(PAYLOADS["md_link"])
+    assert "](https://" not in inline
+    assert "] (" in inline
+
+    ref = neutralize_untrusted_for_markdown("[click here][ref]\n[ref]: https://evil.example/x")
+    assert "][ref]" not in ref
+    assert "]: https://" not in ref
+
+    structured = format_untrusted_structured_text(
+        sanitize_untrusted("boom ](https://evil.example/x) done")
+    )
+    assert "](https://" not in structured
+    assert "untrusted:" not in structured.lower()
 
 
 def test_attacker_untrusted_marker_prefix_still_cleaned_and_capped() -> None:

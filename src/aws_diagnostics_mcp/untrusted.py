@@ -177,7 +177,8 @@ def neutralize_untrusted_for_markdown(value: Any) -> str:
     """Customer-readable Markdown neutralization without visible backslash escapes.
 
     Strips controls/markers, undoes our MD escapes, then breaks common Markdown
-    injection shapes (pipes, links, images, angle brackets) without ``\\(`` noise.
+    injection shapes (pipes, inline/reference links, images, angle brackets)
+    without ``\\(`` noise.
     """
     text = format_untrusted_plain(value)
     text = strip_untrusted_controls(text)
@@ -185,9 +186,17 @@ def neutralize_untrusted_for_markdown(value: Any) -> str:
     text = text.replace("`", "'")
     text = text.replace("|", "/")
     text = text.replace("](", "] (")
+    # Reference-style links: [label][ref] and [ref]: https://...
+    text = text.replace("][", "] [")
+    text = re.sub(r"\]:\s*(https?://)", r"] : \1", text, flags=re.IGNORECASE)
     text = text.replace("![", "! [")
     text = text.replace("<", "").replace(">", "")
     return text
+
+
+def format_untrusted_structured_text(value: Any) -> str:
+    """Customer-facing structured JSON text: peel markers and neutralize link breakouts."""
+    return neutralize_untrusted_for_markdown(value)
 
 
 

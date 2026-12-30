@@ -298,3 +298,144 @@ def test_assess_bucket_wires_probes() -> None:
     assert out.effectively_public is True
     assert "bucket policy is public" in out.exposure_reasons
     assert "ACL grants public access" in out.exposure_reasons
+
+
+def test_partial_neutralization_with_unverified_acl_is_not_blocked_info() -> None:
+    """Account RestrictPublicBuckets only + bucket PAB unread → policy neutralized, ACL unverified.
+
+    Must not emit the info "blocked" finding while any exposure path is unverified.
+    """
+    out = evaluate_bucket_exposure(
+        policy_is_public=True,
+        policy_read_error=None,
+        acl_public=True,
+        acl_read_error=None,
+        bucket_pab=PublicAccessBlockState().as_access_error("AccessDenied"),
+        account_pab=_pab(RestrictPublicBuckets=True),
+    )
+    assert out.effectively_public is False
+    assert out.unverified is True
+    assert out.neutralized_notes  # policy path neutralized
+    assert any("IgnorePublicAcls" in r for r in out.unverified_reasons)
+
+
+def test_scanner_prefers_unverified_over_neutralized_when_mixed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state.set_current_session("local-stdio")
+    state.INVENTORY.clear()
+    state.INVENTORY.update(
+        {
+            "s3_buckets": [{"name": "mixed-exposure-bucket", "created": "2020-01-01"}],
+            "security_groups": [],
+            "iam_users": [],
+            "iam_roles": [],
+            "ebs_volumes": [],
+            "rds_instances": [],
+        }
+    )
+
+    class FakeConn:
+        account_id = "111122223333"
+
+        def client(self, service, region=None):
+            m = MagicMock()
+            if service == "s3control":
+                m.get_public_access_block.return_value = {
+                    "PublicAccessBlockConfiguration": {
+                        "BlockPublicAcls": False,
+                        "IgnorePublicAcls": False,
+                        "BlockPublicPolicy": False,
+                        "RestrictPublicBuckets": True,
+                    }
+                }
+            if service == "s3":
+                m.get_bucket_policy_status.return_value = {"PolicyStatus": {"IsPublic": True}}
+                m.get_public_access_block.side_effect = _cerr("AccessDenied")
+                m.get_bucket_acl.return_value = {
+                    "Grants": [
+                        {"Grantee": {"URI": "http://acs.amazonaws.com/groups/global/AllUsers"}}
+                    ]
+                }
+                m.get_bucket_encryption.return_value = {}
+            if service == "iam":
+                m.get_account_summary.return_value = {"SummaryMap": {"AccountMFAEnabled": 1}}
+            return m
+
+    monkeypatch.setattr(security, "get_connection", lambda: FakeConn())
+    out = security.security_scanner()
+    public = [
+        f
+        for f in out["findings"]
+        if f.get("category") == "public_storage" and f.get("resource")
+    ]
+    assert len(public) == 1
+    finding = public[0]
+    assert finding["severity"] == "medium"
+    assert "could not be fully verified" in finding["title"]
+    assert finding["severity"] != "info"
+    assert "Public access is currently blocked" not in (finding.get("recommendation") or "")
+    detail = finding.get("detail") or ""
+    assert "RestrictPublicBuckets" in detail or "policy" in detail.lower()
+    assert "could not be verified" in detail.lower() or "IgnorePublicAcls" in detail
+
+
+def test_scanner_emits_unverified_when_policy_or_acl_read_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Policy/ACL AccessDenied must yield a per-bucket unverified finding (not critical)."""
+    state.set_current_session("local-stdio")
+    state.INVENTORY.clear()
+    state.INVENTORY.update(
+        {
+            "s3_buckets": [{"name": "denied-read-bucket", "created": "2020-01-01"}],
+            "security_groups": [],
+            "iam_users": [],
+            "iam_roles": [],
+            "ebs_volumes": [],
+            "rds_instances": [],
+        }
+    )
+
+    class FakeConn:
+        account_id = "111122223333"
+
+        def client(self, service, region=None):
+            m = MagicMock()
+            if service == "s3control":
+                m.get_public_access_block.side_effect = _cerr(
+                    "NoSuchPublicAccessBlockConfiguration"
+                )
+            if service == "s3":
+                m.get_bucket_policy_status.side_effect = _cerr("AccessDenied")
+                m.get_public_access_block.side_effect = _cerr(
+                    "NoSuchPublicAccessBlockConfiguration"
+                )
+                m.get_bucket_acl.side_effect = _cerr("AccessDenied")
+                m.get_bucket_encryption.return_value = {}
+            if service == "iam":
+                m.get_account_summary.return_value = {"SummaryMap": {"AccountMFAEnabled": 1}}
+            return m
+
+    monkeypatch.setattr(security, "get_connection", lambda: FakeConn())
+    out = security.security_scanner()
+    bucket_findings = [
+        f
+        for f in out["findings"]
+        if f.get("resource") and "denied-read-bucket" in str(f.get("resource"))
+    ]
+    unverified = [f for f in bucket_findings if "unverified" in str(f.get("id", ""))]
+    assert len(unverified) == 1
+    assert unverified[0]["severity"] == "medium"
+    assert unverified[0]["severity"] != "critical"
+    title = unverified[0]["title"].lower()
+    assert "denied-read-bucket" in title or "denied-read-bucket" in str(
+        unverified[0].get("resource")
+    ).lower()
+    assert "public s3 bucket" not in title
+    detail = (unverified[0].get("detail") or "").lower()
+    assert "policy" in detail or "acl" in detail
+    # Incomplete-scan notice may exist, but the per-bucket finding must still be present.
+    assert out.get("errors")
+    kpis = present._security_kpis(out, out["findings"])
+    assert kpis["public_storage_buckets"] == 0

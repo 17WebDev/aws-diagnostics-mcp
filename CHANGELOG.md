@@ -9,14 +9,18 @@ after PR #21 and PR #22, plus real-account output accuracy fixes. No new tools.
 
 - S3 public findings use effective exposure: `RestrictPublicBuckets` /
   `IgnorePublicAcls` neutralize existing public policies/ACLs;
-  `BlockPublicPolicy` / `BlockPublicAcls` do not. Neutralized cases are
-  info-level notes, not critical. Unreadable settings are unverified, not
-  treated as blocked.
+  `BlockPublicPolicy` / `BlockPublicAcls` do not. Priority is confirmed
+  public (critical) → any unverified path (medium, naming what is blocked
+  vs unchecked) → neutralized info only when every public path is confirmed
+  blocked. Policy/ACL read denials get a per-bucket unverified finding
+  (not critical, does not call the bucket public).
 - `public_storage_buckets` KPI counts distinct effectively public buckets
   (critical findings with a resource), not every `public_storage` finding.
 - Customer-facing text, JSON, Markdown, PDF, and the dashboard no longer show
   an `untrusted:` label or visible Markdown backslash escapes. Names stay
-  sanitized; tool Markdown includes a single untrusted-data notice for models.
+  sanitized; tool Markdown, structured JSON (`notice`), PDF, and error
+  replies each include a single untrusted-data notice. Structured `error`
+  fields neutralize raw `](…)` / reference-link breakouts.
 - ICMP/ICMPv6 security-group rules describe type/code (not “ports”).
 - Cost refunds/credits and net spend are labeled with the latest full month.
 - RDS instances already on a `*.micro` class are not suggested for downsizing.

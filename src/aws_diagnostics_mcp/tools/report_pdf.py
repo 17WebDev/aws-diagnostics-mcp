@@ -13,7 +13,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..untrusted import format_untrusted_for_html, format_untrusted_plain
+from ..untrusted import (
+    UNTRUSTED_DATA_NOTICE,
+    format_untrusted_for_html,
+    format_untrusted_plain,
+)
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 
@@ -793,6 +797,9 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     story.append(Spacer(1, 8))
     story.append(fl["SeverityBreakdown"](counts))
     story.append(Spacer(1, 12))
+    # Single plain notice — no per-resource untrusted: labels in the PDF.
+    story.append(Paragraph(format_untrusted_for_html(UNTRUSTED_DATA_NOTICE), body))
+    story.append(Spacer(1, 10))
 
     cats = rep.get("top_gap_categories") or []
     crit = [f for f in findings if f.get("severity") == "critical"]

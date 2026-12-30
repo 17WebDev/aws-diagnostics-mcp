@@ -10,7 +10,7 @@ from mcp.types import CallToolResult, TextContent
 from .ui import DASHBOARD_URI
 from .untrusted import (
     UNTRUSTED_DATA_NOTICE,
-    format_untrusted_plain,
+    format_untrusted_structured_text,
     neutralize_untrusted_for_markdown,
     sanitize_error_list,
     sanitize_error_text,
@@ -67,6 +67,16 @@ def _untrusted_notice_lines() -> list[str]:
     return [f"**Note:** {UNTRUSTED_DATA_NOTICE}", ""]
 
 
+def _structured_notice() -> dict[str, str]:
+    """Top-level structuredContent notice (exactly once per tool result)."""
+    return {"notice": UNTRUSTED_DATA_NOTICE}
+
+
+def _customer_error_text(value: Any) -> str:
+    """Sanitize + neutralize link breakouts for structured/JSON error fields."""
+    return format_untrusted_structured_text(sanitize_error_text(value))
+
+
 def _error_stats(data: dict[str, Any]) -> tuple[int, bool]:
     """Return (true_total, truncated) for error lists that may be capped at boundaries."""
     errs = data.get("errors") if isinstance(data.get("errors"), list) else []
@@ -106,8 +116,8 @@ def _errors_fields(data: dict[str, Any], *, limit: int = _DASHBOARD_ERROR_LIMIT)
     if not isinstance(total, int) or total < 0:
         total = len(errs)
     truncated = bool(data.get("errors_truncated")) or total > limit
-    # Peel untrusted: labels for customer-facing structuredContent / dashboard.
-    cleaned = [format_untrusted_plain(e) for e in sanitize_error_list(errs, limit=limit)]
+    # Peel labels and neutralize link breakouts for customer-facing structuredContent.
+    cleaned = [format_untrusted_structured_text(e) for e in sanitize_error_list(errs, limit=limit)]
     return {
         "errors": cleaned,
         "errors_total": total,
@@ -230,12 +240,9 @@ def _inventory_structured(data: dict[str, Any]) -> dict[str, Any]:
         regions_enabled_list = []
     return {
         "kind": "inventory",
+        **_structured_notice(),
         "connected": data.get("connected"),
-        "error": (
-            format_untrusted_plain(sanitize_error_text(data["error"]))
-            if data.get("error")
-            else data.get("error")
-        ),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "account_hash": data.get("account_hash"),
         "principal_type": data.get("principal_type"),
         "regions_enabled": regions_enabled_n,
@@ -252,7 +259,8 @@ def _cost_structured(data: dict[str, Any]) -> dict[str, Any]:
     findings = _cap_findings(data.get("findings"))
     return {
         "kind": "cost",
-        "error": format_untrusted_plain(sanitize_error_text(data["error"])) if data.get("error") else data.get("error"),
+        **_structured_notice(),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "findings_count": data.get("findings_count", len(findings)),
         "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
         "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
@@ -271,7 +279,8 @@ def _security_structured(data: dict[str, Any]) -> dict[str, Any]:
     findings = _cap_findings(raw)
     return {
         "kind": "security",
-        "error": format_untrusted_plain(sanitize_error_text(data["error"])) if data.get("error") else data.get("error"),
+        **_structured_notice(),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "kpis": _security_kpis(data, for_kpi),
         "findings": findings,
         **_errors_fields(data),
@@ -283,7 +292,8 @@ def _drift_structured(data: dict[str, Any]) -> dict[str, Any]:
     findings = _cap_findings(data.get("findings"))
     return {
         "kind": "drift",
-        "error": format_untrusted_plain(sanitize_error_text(data["error"])) if data.get("error") else data.get("error"),
+        **_structured_notice(),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "kpis": {
             "findings_count": data.get("findings_count", len(findings)),
             "cloudformation_stacks": data.get("cloudformation_stacks"),
@@ -311,7 +321,8 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
     spend = data.get("spend") if isinstance(data.get("spend"), dict) else {}
     return {
         "kind": "report",
-        "error": format_untrusted_plain(sanitize_error_text(data["error"])) if data.get("error") else data.get("error"),
+        **_structured_notice(),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "severity_counts": severity,
         "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
         "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
@@ -325,7 +336,9 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
         **_errors_fields(data),
         "pdf": _pdf_info(data),
         "cta": {"text": cta_text, "url": cta_url},
-        "pdf_error": format_untrusted_plain(sanitize_error_text(data["pdf_error"])) if data.get("pdf_error") else data.get("pdf_error"),
+        "pdf_error": (
+            _customer_error_text(data["pdf_error"]) if data.get("pdf_error") else data.get("pdf_error")
+        ),
         "next_step": data.get("next_step"),
     }
 
@@ -355,14 +368,23 @@ def build_structured_content(kind: str, data: dict[str, Any]) -> dict[str, Any]:
 def markdown_for(kind: str, data: dict[str, Any]) -> str:
     """Clean Markdown summary + table for text-only clients."""
     if not isinstance(data, dict):
-        return "Tool returned an unexpected result."
+        return "\n".join([*_untrusted_notice_lines(), "Tool returned an unexpected result."])
     if data.get("error") and kind != "inventory":
-        return f"**Error:** {_escape_md(data['error'])}"
+        return "\n".join([
+            *_untrusted_notice_lines(),
+            f"**Error:** {_escape_md(data['error'])}",
+        ])
     if kind == "inventory" and data.get("connected") is False:
-        return f"**Connection failed:** {_escape_md(data.get('error') or 'Unknown error.')}"
+        return "\n".join([
+            *_untrusted_notice_lines(),
+            f"**Connection failed:** {_escape_md(data.get('error') or 'Unknown error.')}",
+        ])
     if kind == "inventory" and data.get("error") and data.get("connected") is not True and not data.get("account_hash"):
         # Fail-outright payloads that omit connected=False still must not render an empty table.
-        return f"**Connection failed:** {_escape_md(data.get('error') or 'Unknown error.')}"
+        return "\n".join([
+            *_untrusted_notice_lines(),
+            f"**Connection failed:** {_escape_md(data.get('error') or 'Unknown error.')}",
+        ])
 
     if kind == "inventory":
         counts = data.get("counts") or {}

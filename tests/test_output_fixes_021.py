@@ -260,3 +260,73 @@ def test_edeadlock_portable_constant() -> None:
     ).read_text()
     assert 'getattr(errno, "EDEADLOCK"' in text
     assert "EDEADLK" in text
+
+
+def test_error_markdown_and_structured_include_untrusted_notice() -> None:
+    """Tool errors / connect-first / connection failures carry the notice exactly once."""
+    from aws_diagnostics_mcp.untrusted import UNTRUSTED_DATA_NOTICE
+
+    cases = [
+        ("security", {"error": "Run connect_and_inventory first."}),
+        ("cost", {"error": "Run connect_and_inventory first."}),
+        ("drift", {"error": "Run connect_and_inventory first."}),
+        ("report", {"error": "Run connect_and_inventory (and the other tools) first."}),
+        ("inventory", {"connected": False, "error": "Unable to locate credentials"}),
+        (
+            "security",
+            {"error": f"ClientError: bucket ](https://evil.example/x) denied"},
+        ),
+    ]
+    for kind, data in cases:
+        presented = present.present_tool_result(kind, data)
+        md = presented.content[0].text
+        assert UNTRUSTED_DATA_NOTICE in md
+        assert md.count(UNTRUSTED_DATA_NOTICE) == 1
+        assert "untrusted:" not in md.lower() or "untrusted data" in md.lower()
+        sc = presented.structuredContent
+        assert sc.get("notice") == UNTRUSTED_DATA_NOTICE
+        assert list(sc.keys()).count("notice") == 1
+        err = sc.get("error") or ""
+        assert "](https://" not in err
+        assert "untrusted:" not in err.lower()
+
+
+def test_success_structured_includes_top_level_notice() -> None:
+    from aws_diagnostics_mcp.untrusted import UNTRUSTED_DATA_NOTICE
+
+    sc = present.build_structured_content(
+        "security",
+        {"findings": [], "findings_count": 0, "errors": []},
+    )
+    assert sc["notice"] == UNTRUSTED_DATA_NOTICE
+    assert "untrusted:" not in str(sc.get("findings"))
+
+
+def test_markdown_neutralizes_reference_style_links() -> None:
+    from aws_diagnostics_mcp.untrusted import neutralize_untrusted_for_markdown
+
+    text = neutralize_untrusted_for_markdown(
+        "see [click here][ref] and [ref]: https://evil.example/x"
+    )
+    assert "][ref]" not in text
+    assert "] [" in text or "[click here]" in text
+    assert "]: https://" not in text
+    assert "] : https://" in text
+
+    md = present.markdown_for(
+        "security",
+        {
+            "findings": [
+                {
+                    "severity": "high",
+                    "title": "Open SG [click here][ref]",
+                    "region": "us-east-1",
+                    "resource": "[ref]: https://evil.example/pwn",
+                }
+            ],
+            "findings_count": 1,
+            "errors": [],
+        },
+    )
+    assert "][ref]" not in md
+    assert "]: https://" not in md

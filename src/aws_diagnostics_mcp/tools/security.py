@@ -158,6 +158,8 @@ def security_scanner() -> dict[str, Any]:
     for b in inv.get("s3_buckets", []):
         b_name = _safe_name(b["name"])
         exposure = assess_bucket(s3, b["name"], account_pab, errs)
+        # Priority: confirmed public > unverified > fully neutralized.
+        # Never claim "blocked" while any exposure path remains unverified.
         if exposure.effectively_public:
             findings.append(Finding(
                 id=f"sec-s3-public-{sanitize_id_component(b['name'])}", tool="security_scanner",
@@ -170,6 +172,25 @@ def security_scanner() -> dict[str, Any]:
                     "RestrictPublicBuckets and IgnorePublicAcls neutralize existing "
                     "public policies and ACLs; BlockPublicPolicy/BlockPublicAcls only "
                     "block new ones."
+                ),
+            ))
+        elif exposure.unverified:
+            # Includes: public signal + unverifiable PAB, and policy/ACL read denials
+            # (name the bucket/check; do not call the bucket public).
+            detail_parts = list(exposure.unverified_reasons)
+            if exposure.neutralized_notes:
+                detail_parts.extend(exposure.neutralized_notes)
+            findings.append(Finding(
+                id=f"sec-s3-public-unverified-{sanitize_id_component(b['name'])}",
+                tool="security_scanner", category="public_storage",
+                severity=Severity.MEDIUM,
+                title=f"S3 bucket {b_name} public access could not be fully verified",
+                detail="; ".join(detail_parts),
+                resource=b_name,
+                recommendation=(
+                    "Grant read access to bucket policy, ACL, and Public Access Block "
+                    "settings and re-scan. Do not assume the bucket is private or that "
+                    "Block Public Access is neutralizing exposure."
                 ),
             ))
         elif exposure.neutralized_notes:
@@ -189,34 +210,6 @@ def security_scanner() -> dict[str, Any]:
                     "ACL is still needed."
                 ),
             ))
-        elif exposure.unverified and (
-            exposure.unverified_reasons
-            and any(
-                "is public" in r or "grants public" in r or "could not be verified" in r
-                for r in exposure.unverified_reasons
-            )
-        ):
-            # Only emit when we have a public signal we cannot confirm is neutralized,
-            # or when policy/ACL status itself could not be read after a public hint.
-            # Pure read failures without a public signal are covered by the incomplete notice.
-            if any(
-                "but RestrictPublicBuckets could not" in r
-                or "but IgnorePublicAcls could not" in r
-                for r in exposure.unverified_reasons
-            ):
-                findings.append(Finding(
-                    id=f"sec-s3-public-unverified-{sanitize_id_component(b['name'])}",
-                    tool="security_scanner", category="public_storage",
-                    severity=Severity.MEDIUM,
-                    title=f"S3 bucket {b_name} public access could not be fully verified",
-                    detail="; ".join(exposure.unverified_reasons),
-                    resource=b_name,
-                    recommendation=(
-                        "Grant read access to bucket policy, ACL, and Public Access Block "
-                        "settings and re-scan. Do not assume the bucket is private or that "
-                        "Block Public Access is neutralizing exposure."
-                    ),
-                ))
         try:
             s3.get_bucket_encryption(Bucket=b["name"])
         except ClientError as exc:
