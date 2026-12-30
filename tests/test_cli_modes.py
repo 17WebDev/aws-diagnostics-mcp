@@ -115,6 +115,17 @@ def test_build_parser_help_mentions_local_and_hosted():
     help_text = build_parser().format_help()
     assert "--local" in help_text
     assert "OAuth" in help_text or "hosted" in help_text.lower()
+    assert "register" in help_text.lower()
+
+
+def test_register_subcommand_mode():
+    cfg = parse_args(
+        ["register", "--email", "ops@oneseventech.com", "--company", "Acme"],
+        environ={},
+    )
+    assert cfg.mode == RunMode.REGISTER
+    assert cfg.email == "ops@oneseventech.com"
+    assert cfg.company == "Acme"
 
 
 def test_main_dispatches_hosted_bridge():

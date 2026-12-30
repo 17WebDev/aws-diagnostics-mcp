@@ -3,7 +3,7 @@
   "name": "io.github.17WebDev/aws-diagnostics-mcp",
   "title": "OneSeven AWS Diagnostics",
   "description": "Read-only AWS security, cost, and architecture diagnostics MCP server by OneSeven Tech",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "websiteUrl": "https://oneseventech.com",
   "repository": {
     "url": "https://github.com/17WebDev/aws-diagnostics-mcp",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "aws-diagnostics-mcp",
-      "version": "0.1.2",
+      "version": "0.2.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -29,6 +29,24 @@
         {
           "name": "AWS_REGION",
           "description": "Default AWS region for the scan.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "AWS_DIAGNOSTICS_EMAIL",
+          "description": "Work email for required local-mode registration (with AWS_DIAGNOSTICS_COMPANY). Supplying both counts as submission.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "AWS_DIAGNOSTICS_COMPANY",
+          "description": "Company name for required local-mode registration (with AWS_DIAGNOSTICS_EMAIL). Supplying both counts as submission.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "AWS_DIAGNOSTICS_LOCAL",
+          "description": "Set to 1 to run the offline local stdio server (registration required before real AWS scans).",
           "isRequired": false,
           "isSecret": false
         }
