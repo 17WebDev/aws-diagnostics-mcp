@@ -95,6 +95,8 @@ def test_full_demo_pipeline_report_markdown_json_pdf(tmp_path: Path) -> None:
     assert report["severity_counts"]["critical"] >= 1
     assert report["estimated_monthly_savings_usd"] > 0
     assert report["cta"]["url"].startswith("https://www.oneseventech.com/call")
+    assert "email=" not in report["cta"]["url"]
+    assert "company=" not in report["cta"]["url"]
     assert report["cta"].get("review_findings_url") == "https://www.oneseventech.com/call"
     assert "Review Your Findings" in report["cta"]["text"]
 
@@ -109,6 +111,8 @@ def test_full_demo_pipeline_report_markdown_json_pdf(tmp_path: Path) -> None:
     assert saved["demo_mode"] is True
     assert saved["account_hash"] == DEMO_ACCOUNT_HASH
     assert saved["book_a_fix_url"].startswith("https://www.oneseventech.com/call")
+    assert "email=" not in saved["book_a_fix_url"]
+    assert "company=" not in saved["book_a_fix_url"]
     assert len(saved["findings"]) >= 10
 
     md_path = Path(report["files"]["markdown"])

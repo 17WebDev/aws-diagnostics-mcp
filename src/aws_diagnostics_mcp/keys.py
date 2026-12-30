@@ -2,12 +2,14 @@
 
 ``POST /api/keys`` issues ``ost_…`` keys for the product page lead form.
 Keys are stored in memory for the process lifetime (Render's filesystem is
-ephemeral). Tool usage on ``/mcp?key=…`` (or ``Authorization: Bearer ost_…``)
-is logged as one JSON line per event — never with tool arguments.
+ephemeral). New users are given the plain ``/mcp`` URL and sign in with email
++ company (OAuth). Existing ``/mcp?key=…`` links and
+``Authorization: Bearer ost_…`` still attribute usage when present.
 
 Bare ``/mcp`` without a key continues to work so directory reviews are not
 broken (when ``MCP_REQUIRE_OAUTH`` is false). Keys are optional telemetry, not
-an access gate.
+an access gate. Set ``MCP_ACCEPT_QUERY_KEYS=false`` to stop reading ``?key=``
+(header keys still work); the default is to keep accepting query keys.
 """
 
 from __future__ import annotations
@@ -24,7 +26,6 @@ import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlencode
 
 from .attribution import (
     LeadAttribution,
@@ -107,6 +108,27 @@ def mcp_public_url() -> str:
     if base:
         return base if base.endswith("/mcp") else f"{base}/mcp"
     return DEFAULT_MCP_URL
+
+
+def accept_query_keys() -> bool:
+    """Whether ``?key=ost_…`` is still read for lead attribution.
+
+    Default ``True`` so saved connector links keep working. Operators can set
+    ``MCP_ACCEPT_QUERY_KEYS=false`` later to ignore query keys without a
+    deploy that removes the code path. ``Authorization: Bearer ost_…`` is
+    unaffected.
+    """
+    raw = (os.environ.get("MCP_ACCEPT_QUERY_KEYS") or "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def connector_setup_instructions(mcp_url: str | None = None) -> str:
+    """User-facing setup text: plain ``/mcp`` URL + email/company sign-in."""
+    url = (mcp_url or mcp_public_url()).strip() or mcp_public_url()
+    return (
+        f"In Claude.ai, go to Settings -> Connectors -> Add custom connector and paste {url}. "
+        "When prompted, sign in with your work email and company name."
+    )
 
 
 def cors_origin_patterns() -> list[str]:
@@ -224,11 +246,11 @@ def issue_key(
     qa = hp_status == "qa"
 
     key = f"ost_{_generate_token(email, company)}"
-    mcp_url = f"{mcp_public_url()}?{urlencode({'key': key})}"
-    claude_instructions = (
-        "In Claude.ai, go to Settings -> Connectors -> Add custom connector and paste "
-        f"{mcp_url}"
-    )
+    # Return the plain hosted URL for new users. The issued key remains in the
+    # response for API compatibility and still works on saved ?key= / Bearer
+    # links for attribution — it is not embedded in mcp_url or instructions.
+    mcp_url = mcp_public_url()
+    claude_instructions = connector_setup_instructions(mcp_url)
 
     lead_forwarded = False
     forward_error: str | None = None
@@ -394,13 +416,14 @@ def current_key() -> str | None:
 
 
 def extract_key_from_request(request: Any) -> str | None:
-    """Read ``?key=`` or ``Authorization: Bearer ost_…`` from a Starlette request."""
-    try:
-        qp = request.query_params.get("key")
-        if qp and str(qp).startswith("ost_"):
-            return str(qp).strip()
-    except Exception:
-        pass
+    """Read ``?key=`` (when enabled) or ``Authorization: Bearer ost_…``."""
+    if accept_query_keys():
+        try:
+            qp = request.query_params.get("key")
+            if qp and str(qp).startswith("ost_"):
+                return str(qp).strip()
+        except Exception:
+            pass
     try:
         auth = request.headers.get("authorization") or request.headers.get("Authorization") or ""
     except Exception:
