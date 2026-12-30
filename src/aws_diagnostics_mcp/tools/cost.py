@@ -6,6 +6,7 @@ approximations. They are directional, not a billing quote.
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -13,6 +14,9 @@ from .. import state
 from ..aws_client import get_connection, safe_call
 from ..models import Finding, Severity, ToolResult
 from ..untrusted import sanitize_id_component, sanitize_untrusted
+
+# Cost Explorer TimePeriod.Start values are YYYY-MM-DD; reject anything else.
+_CE_MONTH_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # Approximate monthly on-demand cost (USD) for common instance types.
 EC2_MONTHLY = {
@@ -157,18 +161,20 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
             adjustments: list[dict[str, Any]] = []
             for g in period.get("Groups", []):
                 keys = g["Keys"]
-                service = keys[0]
+                # Aggregate on the raw CE key so totals stay exact; sanitize for output.
+                service_raw = str(keys[0])
+                service = sanitize_untrusted(service_raw)
                 record_type = keys[1] if len(keys) > 1 else ""
                 amt = float(g["Metrics"]["UnblendedCost"]["Amount"])
                 net += amt
-                kind = record_type.lower()
+                kind = str(record_type).lower()
                 if kind in ("refund", "credit") or (not record_type and amt < 0):
                     if kind == "credit":
                         credits += amt
                     else:
                         refunds += amt
                     adjustments.append({
-                        "type": record_type or "Adjustment",
+                        "type": sanitize_untrusted(record_type or "Adjustment"),
                         "service": service,
                         "amount_usd": round(amt, 2),
                     })
@@ -177,8 +183,10 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
                 by_service[service] = by_service.get(service, 0.0) + amt
             top = {k: round(v, 2) for k, v in
                    sorted(by_service.items(), key=lambda kv: kv[1], reverse=True)[:5]}
+            raw_month = str((period.get("TimePeriod") or {}).get("Start") or "")
+            month = raw_month if _CE_MONTH_RE.fullmatch(raw_month) else "invalid-month"
             months.append({
-                "month": period["TimePeriod"]["Start"],
+                "month": month,
                 "total_usd": round(net, 2),
                 "net_usd": round(net, 2),
                 "gross_usd": round(gross, 2),

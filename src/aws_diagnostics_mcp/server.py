@@ -290,6 +290,29 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
             record = keys.get_key(keys.current_key())
             bind_email = record.email if record else None
 
+        # Signed-in callers must always produce a bindable identity. Refuse the
+        # fail-open path where claims exist but oauth_identity_key returns None
+        # (would leave a fresh session unbound). Local stdio (no claims / no key)
+        # still proceeds unbound.
+        bind_identity = state.oauth_identity_key(
+            sub=bind_sub, email=bind_email, token_fp=bind_fp
+        )
+        if claims is not None and bind_identity is None:
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": (
+                        "Access denied: authenticated caller has no bindable "
+                        "OAuth identity for this MCP session."
+                    ),
+                }],
+                "isError": True,
+                "structuredContent": {
+                    "error": "Authenticated caller has no bindable OAuth identity",
+                    "status": 403,
+                },
+            }
+
         try:
             state.bind_or_verify_oauth(
                 session_key,
@@ -348,7 +371,23 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
             state.set_current_session(session_key)
             return fn(*args, **kwargs)
 
-        raw = await anyio.to_thread.run_sync(run)
+        try:
+            raw = await anyio.to_thread.run_sync(run)
+        except Exception as exc:
+            # Uncaught botocore errors (e.g. ParamValidationError) can embed raw
+            # resource text — return a cleaned failure, never a silent pass.
+            from .untrusted import sanitize_error_text
+
+            msg = sanitize_error_text(f"{type(exc).__name__}: {exc}")
+            return present_tool_result(
+                kind,
+                {
+                    "error": msg,
+                    "errors": [msg],
+                    "findings": [],
+                    "findings_count": 0,
+                },
+            )
         result = present_tool_result(kind, raw if isinstance(raw, dict) else {"result": raw})
         if isinstance(raw, dict) and should_append_demo_register_note(kind=kind, data=raw):
             # Keep structuredContent valid; only extend the human-readable text.
@@ -474,6 +513,15 @@ async def api_cli_leads(request: Request) -> Response:
     fingerprint = payload_fingerprint(payload)
     key = payload["idempotency_key"]
     action, cached = idempotency_begin(key, fingerprint)
+    if action == "unavailable":
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "Lead signup store is temporarily full. Please retry.",
+            },
+            status_code=503,
+            headers={"Retry-After": "60"},
+        )
     if action == "conflict":
         return JSONResponse(
             {

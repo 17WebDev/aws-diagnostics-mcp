@@ -97,7 +97,9 @@ def connect_and_inventory(
         active = enabled_regions(conn)
     except Exception as exc:
         active = [conn.session.region_name or "us-east-1"]
-        errs.append(f"ec2:DescribeRegions: {type(exc).__name__}")
+        from ..untrusted import sanitize_error_text
+
+        errs.append(sanitize_error_text(f"ec2:DescribeRegions: {type(exc).__name__}"))
     scan_regions = [r for r in (regions or active) if r in active] or active
     conn.regions = scan_regions
 

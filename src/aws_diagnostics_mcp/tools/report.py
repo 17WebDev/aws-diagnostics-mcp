@@ -14,7 +14,7 @@ from typing import Any
 
 from .. import __version__, state
 from ..models import SEVERITY_ORDER, Finding
-from ..untrusted import sanitize_finding_fields, sanitize_finding_text
+from ..untrusted import sanitize_error_list, sanitize_finding_fields, sanitize_finding_text
 
 BOOK_URL = "https://www.oneseventech.com/call"
 CTA_TEXT = "Need help fixing these gaps? Review Your Findings with OneSeven Tech"
@@ -82,7 +82,10 @@ def build_report() -> dict[str, Any]:
         "estimated_annual_savings_usd": round(monthly * 12, 2),
         "findings": [sanitize_finding_fields(f.model_dump(mode="json")) for f in findings],
         "remediation_roadmap": roadmap,
-        "errors": [e for r in state.RESULTS.values() for e in r.errors],
+        "errors": sanitize_error_list(
+            [e for r in state.RESULTS.values() for e in r.errors],
+            limit=200,
+        ),
     }
 
 

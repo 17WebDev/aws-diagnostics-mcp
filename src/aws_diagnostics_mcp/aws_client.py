@@ -367,16 +367,23 @@ def get_connection() -> Connection:
 
 
 def safe_call(errors: list[str], label: str, fn, *args, **kwargs):
-    """Run an AWS call; record access/other errors instead of raising."""
+    """Run an AWS call; record access/other errors instead of raising.
+
+    Labels and AWS error codes may embed resource names — sanitize the full
+    error line before appending so errors are safe for structuredContent /
+    report JSON (idempotent if boundaries sanitize again).
+    """
+    from .untrusted import sanitize_error_text
+
     try:
         return fn(*args, **kwargs)
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "ClientError")
-        errors.append(f"{label}: {code}")
+        errors.append(sanitize_error_text(f"{label}: {code}"))
     except BotoCoreError as exc:
-        errors.append(f"{label}: {type(exc).__name__}")
+        errors.append(sanitize_error_text(f"{label}: {type(exc).__name__}"))
     except Exception as exc:  # pragma: no cover - defensive
-        errors.append(f"{label}: {type(exc).__name__}")
+        errors.append(sanitize_error_text(f"{label}: {type(exc).__name__}"))
     return None
 
 

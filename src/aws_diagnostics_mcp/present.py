@@ -8,7 +8,7 @@ from typing import Any
 from mcp.types import CallToolResult, TextContent
 
 from .ui import DASHBOARD_URI
-from .untrusted import sanitize_finding_fields, sanitize_finding_text
+from .untrusted import sanitize_error_list, sanitize_error_text, sanitize_finding_fields, sanitize_finding_text
 
 # Keep structured payloads well under host limits; never embed base64 PDFs.
 _MAX_FINDINGS = 50
@@ -159,14 +159,14 @@ def _inventory_structured(data: dict[str, Any]) -> dict[str, Any]:
     return {
         "kind": "inventory",
         "connected": data.get("connected"),
-        "error": data.get("error"),
+        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
         "account_hash": data.get("account_hash"),
         "principal_type": data.get("principal_type"),
         "regions_enabled": regions_enabled_n,
         "regions_enabled_list": regions_enabled_list[:30],
         "regions_scanned": data.get("regions_scanned") or [],
         "counts": data.get("counts") or {},
-        "errors": (data.get("errors") or [])[:20],
+        "errors": sanitize_error_list(data.get("errors"), limit=20),
         "next_step": data.get("next_step"),
     }
 
@@ -176,14 +176,14 @@ def _cost_structured(data: dict[str, Any]) -> dict[str, Any]:
     findings = _cap_findings(data.get("findings"))
     return {
         "kind": "cost",
-        "error": data.get("error"),
+        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
         "findings_count": data.get("findings_count", len(findings)),
         "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
         "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
         "kpis": _cost_kpis(spend),
         "months": _spend_months(spend),
         "findings": findings,
-        "errors": (data.get("errors") or [])[:20],
+        "errors": sanitize_error_list(data.get("errors"), limit=20),
         "next_step": data.get("next_step"),
     }
 
@@ -194,10 +194,10 @@ def _security_structured(data: dict[str, Any]) -> dict[str, Any]:
     findings = _cap_findings(raw)
     return {
         "kind": "security",
-        "error": data.get("error"),
+        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
         "kpis": _security_kpis(data, for_kpi),
         "findings": findings,
-        "errors": (data.get("errors") or [])[:20],
+        "errors": sanitize_error_list(data.get("errors"), limit=20),
         "next_step": data.get("next_step"),
     }
 
@@ -206,7 +206,7 @@ def _drift_structured(data: dict[str, Any]) -> dict[str, Any]:
     findings = _cap_findings(data.get("findings"))
     return {
         "kind": "drift",
-        "error": data.get("error"),
+        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
         "kpis": {
             "findings_count": data.get("findings_count", len(findings)),
             "cloudformation_stacks": data.get("cloudformation_stacks"),
@@ -214,7 +214,7 @@ def _drift_structured(data: dict[str, Any]) -> dict[str, Any]:
             "untagged_resources": data.get("untagged_resources"),
         },
         "findings": findings,
-        "errors": (data.get("errors") or [])[:20],
+        "errors": sanitize_error_list(data.get("errors"), limit=20),
         "next_step": data.get("next_step"),
     }
 
@@ -234,7 +234,7 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
     spend = data.get("spend") if isinstance(data.get("spend"), dict) else {}
     return {
         "kind": "report",
-        "error": data.get("error"),
+        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
         "severity_counts": severity,
         "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
         "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
@@ -246,7 +246,7 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
         "findings": findings,
         "pdf": _pdf_info(data),
         "cta": {"text": cta_text, "url": cta_url},
-        "pdf_error": data.get("pdf_error"),
+        "pdf_error": sanitize_error_text(data["pdf_error"]) if data.get("pdf_error") else data.get("pdf_error"),
         "next_step": data.get("next_step"),
     }
 

@@ -95,13 +95,15 @@ def sanitize_untrusted(
 ) -> str:
     """Length-cap, strip invisible/control chars, escape breakouts, optionally mark.
 
-    Always peels existing ``untrusted:`` prefixes before cleaning so an
+    When ``mark=True``, peels existing ``untrusted:`` prefixes before cleaning so an
     attacker-chosen name that starts with (or closes) the marker cannot skip
-    capping/escaping. A second pass over our own output stays single-marked and
-    readable (escape is applied once after unescaping our prior layer).
+    capping/escaping, then re-marks once. When ``mark=False`` (titles/details that
+    may *embed* already-marked resource names), leading markers are preserved so
+    the first resource in a composite string does not lose its marker.
     """
     cleaned = strip_untrusted_controls(value)
-    cleaned = _peel_untrusted_markers(cleaned)
+    if mark:
+        cleaned = _peel_untrusted_markers(cleaned)
     cleaned = _unescape_untrusted_markdown(cleaned)
     # Reserved empty sentinel — never markdown-escape, keep double-pass stable.
     if cleaned == "(empty)":
@@ -117,8 +119,26 @@ def sanitize_untrusted(
 
 
 def sanitize_finding_text(value: Any, *, max_len: int = FINDING_TEXT_MAX_LEN) -> str:
-    """Strip/escape/cap a finding title or detail without adding a new untrusted marker."""
+    """Strip/escape/cap a finding title or detail without adding a new untrusted marker.
+
+    Preserves embedded ``untrusted:`` markers (e.g. multi-resource drift details).
+    """
     return sanitize_untrusted(value, max_len=max_len, mark=False)
+
+
+def sanitize_error_text(value: Any, *, max_len: int = FINDING_TEXT_MAX_LEN) -> str:
+    """Clean one tool/report error line (marked, idempotent, not double-wrapped)."""
+    return sanitize_untrusted(value, max_len=max_len, mark=True)
+
+
+def sanitize_error_list(errors: list[Any] | None, *, limit: int = 50) -> list[str]:
+    """Boundary helper: sanitize error strings without double-marking."""
+    out: list[str] = []
+    for err in errors or []:
+        out.append(sanitize_error_text(err))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def format_untrusted_plain(value: Any) -> str:

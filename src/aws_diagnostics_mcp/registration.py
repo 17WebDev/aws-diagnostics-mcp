@@ -984,7 +984,9 @@ _cli_idempotency: dict[str, dict[str, Any]] = {}
 _cli_idempotency_lock = threading.RLock()
 # Async waiters (Futures) woken without blocking the event loop.
 _cli_idempotency_waiters: dict[str, list[asyncio.Future[None]]] = {}
-_CLI_IDEMPOTENCY_MAX = 10_000
+# Hard ceiling after TTL purge; never drop a recent completed or in-flight row.
+_CLI_IDEMPOTENCY_MAX = 100_000
+_CLI_IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
 IDEMPOTENCY_WAIT_SECONDS = 15.0
 
 
@@ -1072,39 +1074,53 @@ def idempotency_lookup(key: str) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
-def _idempotency_evict_unlocked() -> list[asyncio.Future[None]]:
-    """Drop oldest *completed* entries when at capacity.
+def _idempotency_purge_expired_unlocked() -> list[asyncio.Future[None]]:
+    """Drop *completed* entries older than 24h. Never touches ``in_flight``.
 
-    Never evicts ``in_flight`` rows (would drop waiters mid-signup and risk
-    duplicate CRM forwards). If every entry is in-flight, allow temporary
-    overshoot rather than breaking an active signup. Must run under
-    ``_cli_idempotency_lock``. Returns waiter futures to wake *after* the lock.
+    Must run under ``_cli_idempotency_lock``. Returns waiter futures to wake
+    after the lock. Recent completed rows are kept so signup retries stay
+    idempotent (unlike the previous LRU drop of the oldest 1000).
     """
     to_wake: list[asyncio.Future[None]] = []
-    if len(_cli_idempotency) < _CLI_IDEMPOTENCY_MAX:
-        return to_wake
-    drop_keys = [
+    now = time.time()
+    expired = [
         k
         for k, row in _cli_idempotency.items()
         if row.get("state") != "in_flight"
-    ][:1000]
-    for drop_key in drop_keys:
+        and (now - float(row.get("completed_at") or 0)) >= _CLI_IDEMPOTENCY_TTL_SECONDS
+    ]
+    for drop_key in expired:
         _cli_idempotency.pop(drop_key, None)
         to_wake.extend(_cli_idempotency_waiters.pop(drop_key, []))
     return to_wake
 
 
-def _idempotency_prepare_insert_unlocked(key: str) -> list[asyncio.Future[None]]:
-    """Evict completed entries before inserting a *new* key. No-op for updates."""
+def _idempotency_can_insert_unlocked(key: str) -> tuple[bool, list[asyncio.Future[None]]]:
+    """Purge expired completed rows; report whether a *new* key may be inserted.
+
+    Returns ``(allowed, waiters_to_wake)``. Existing keys are always allowed
+    (updates). At the hard cap after purge, new keys are refused (caller → 503)
+    rather than dropping a recent completed or in-flight entry.
+    """
     if key in _cli_idempotency:
-        return []
-    return _idempotency_evict_unlocked()
+        return True, []
+    to_wake = _idempotency_purge_expired_unlocked()
+    if len(_cli_idempotency) >= _CLI_IDEMPOTENCY_MAX:
+        return False, to_wake
+    return True, to_wake
 
 
 def idempotency_store(key: str, result: dict[str, Any]) -> None:
     with _cli_idempotency_lock:
-        to_wake = _idempotency_prepare_insert_unlocked(key)
-        _cli_idempotency[key] = dict(result)
+        allowed, to_wake = _idempotency_can_insert_unlocked(key)
+        if not allowed:
+            # Do not grow past the hard cap; skip storing a brand-new key.
+            pass
+        else:
+            row = dict(result)
+            if row.get("state") != "in_flight" and "completed_at" not in row:
+                row["completed_at"] = time.time()
+            _cli_idempotency[key] = row
     _wake_waiters(to_wake)
 
 
@@ -1137,18 +1153,21 @@ def idempotency_begin(key: str, fingerprint: str) -> tuple[str, dict[str, Any] |
     - ``wait`` — another request is in flight (caller waits then re-lookup)
     - ``cached`` — successful result ready
     - ``conflict`` — same key, different details
+    - ``unavailable`` — store at hard cap after TTL purge (retryable 503)
     """
     with _cli_idempotency_lock:
         row = _cli_idempotency.get(key)
         if row is None:
-            to_wake = _idempotency_prepare_insert_unlocked(key)
-            _cli_idempotency[key] = {
-                "state": "in_flight",
-                "fingerprint": fingerprint,
-            }
-            _cli_idempotency_waiters.setdefault(key, [])
-            # Wake outside the decision path; eviction waiters are unrelated.
-            action: tuple[str, dict[str, Any] | None] = ("proceed", None)
+            allowed, to_wake = _idempotency_can_insert_unlocked(key)
+            if not allowed:
+                action = ("unavailable", None)
+            else:
+                _cli_idempotency[key] = {
+                    "state": "in_flight",
+                    "fingerprint": fingerprint,
+                }
+                _cli_idempotency_waiters.setdefault(key, [])
+                action = ("proceed", None)
         elif row.get("state") == "in_flight":
             to_wake = []
             if row.get("fingerprint") != fingerprint:
@@ -1174,14 +1193,16 @@ def idempotency_begin(key: str, fingerprint: str) -> tuple[str, dict[str, Any] |
 
 def idempotency_complete(key: str, fingerprint: str, response: dict[str, Any]) -> None:
     with _cli_idempotency_lock:
-        # Updating an existing in_flight row keeps size stable; still prepare
-        # when the key was lost so the store cannot grow unbounded.
-        to_wake = _idempotency_prepare_insert_unlocked(key)
-        _cli_idempotency[key] = {
-            "state": "success",
-            "fingerprint": fingerprint,
-            "response": dict(response),
-        }
+        # Updating an existing in_flight row keeps size stable; still gate
+        # inserts when the key was lost so the store cannot grow unbounded.
+        allowed, to_wake = _idempotency_can_insert_unlocked(key)
+        if allowed or key in _cli_idempotency:
+            _cli_idempotency[key] = {
+                "state": "success",
+                "fingerprint": fingerprint,
+                "response": dict(response),
+                "completed_at": time.time(),
+            }
         waiters = _cli_idempotency_waiters.pop(key, [])
     _wake_waiters(to_wake + waiters)
 

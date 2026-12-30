@@ -9,7 +9,7 @@ from botocore.exceptions import ClientError
 from .. import state
 from ..aws_client import get_connection, safe_call
 from ..models import Finding, Severity, ToolResult
-from ..untrusted import sanitize_id_component, sanitize_untrusted
+from ..untrusted import sanitize_error_text, sanitize_id_component, sanitize_untrusted
 
 SENSITIVE_PORTS = {22, 3389, 3306, 5432, 1433, 6379, 27017, 9200}
 
@@ -56,7 +56,7 @@ def _bucket_is_public(s3, name: str, errs: list[str]) -> tuple[bool, str]:
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code")
         if code not in ("NoSuchBucketPolicy",):
-            errs.append(f"s3:GetBucketPolicyStatus {name}: {code}")
+            errs.append(sanitize_error_text(f"s3:GetBucketPolicyStatus {name}: {code}"))
     try:
         pab = s3.get_public_access_block(Bucket=name)["PublicAccessBlockConfiguration"]
         blocked = all(pab.get(k) for k in ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"))
@@ -64,7 +64,7 @@ def _bucket_is_public(s3, name: str, errs: list[str]) -> tuple[bool, str]:
         code = exc.response.get("Error", {}).get("Code")
         blocked = False
         if code != "NoSuchPublicAccessBlockConfiguration":
-            errs.append(f"s3:GetPublicAccessBlock {name}: {code}")
+            errs.append(sanitize_error_text(f"s3:GetPublicAccessBlock {name}: {code}"))
     if not blocked:
         try:
             acl = s3.get_bucket_acl(Bucket=name)
@@ -74,7 +74,11 @@ def _bucket_is_public(s3, name: str, errs: list[str]) -> tuple[bool, str]:
                     reasons.append("ACL grants public access")
                     break
         except ClientError as exc:
-            errs.append(f"s3:GetBucketAcl {name}: {exc.response.get('Error', {}).get('Code')}")
+            errs.append(
+                sanitize_error_text(
+                    f"s3:GetBucketAcl {name}: {exc.response.get('Error', {}).get('Code')}"
+                )
+            )
     return bool(reasons), "; ".join(reasons)
 
 
@@ -114,7 +118,7 @@ def security_scanner() -> dict[str, Any]:
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code")
         if code != "NoSuchPublicAccessBlockConfiguration":
-            errs.append(f"s3:GetAccountPublicAccessBlock: {code}")
+            errs.append(sanitize_error_text(f"s3:GetAccountPublicAccessBlock: {code}"))
         else:
             findings.append(Finding(
                 id="sec-s3-account-pab", tool="security_scanner", category="public_storage",
