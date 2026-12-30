@@ -156,6 +156,7 @@ def test_tool_wrapper_catches_param_validation_error(monkeypatch: pytest.MonkeyP
     boom_security_scanner.__name__ = "security_scanner"
     wrapped = server._bind_session(boom_security_scanner)
     result = asyncio.run(wrapped())
+    assert getattr(result, "isError", None) is True
     if hasattr(result, "structuredContent"):
         sc = result.structuredContent or {}
         texts = [getattr(c, "text", "") for c in (result.content or [])]

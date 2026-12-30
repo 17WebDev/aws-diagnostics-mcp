@@ -373,13 +373,21 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
 
         try:
             raw = await anyio.to_thread.run_sync(run)
+        except (state.SessionAccessDenied, asyncio.CancelledError):
+            # Fail-closed session denial and cancellation must not be swallowed.
+            raise
         except Exception as exc:
             # Uncaught botocore errors (e.g. ParamValidationError) can embed raw
-            # resource text — return a cleaned failure, never a silent pass.
+            # resource text — return a cleaned failure with isError=True, never a
+            # silent pass. McpError propagates unchanged (same as main).
+            from mcp.shared.exceptions import McpError
+
             from .untrusted import sanitize_error_text
 
+            if isinstance(exc, McpError):
+                raise
             msg = sanitize_error_text(f"{type(exc).__name__}: {exc}")
-            return present_tool_result(
+            result = present_tool_result(
                 kind,
                 {
                     "error": msg,
@@ -388,6 +396,8 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
                     "findings_count": 0,
                 },
             )
+            result.isError = True
+            return result
         result = present_tool_result(kind, raw if isinstance(raw, dict) else {"result": raw})
         if isinstance(raw, dict) and should_append_demo_register_note(kind=kind, data=raw):
             # Keep structuredContent valid; only extend the human-readable text.

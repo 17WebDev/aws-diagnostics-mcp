@@ -67,6 +67,7 @@ def build_report() -> dict[str, Any]:
             "finding": safe.get("title"),
         })
     demo = state.is_demo_mode()
+    all_errors = [e for r in state.RESULTS.values() for e in r.errors]
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "generator": "OneSeven Tech AWS Diagnostics MCP",
@@ -82,10 +83,9 @@ def build_report() -> dict[str, Any]:
         "estimated_annual_savings_usd": round(monthly * 12, 2),
         "findings": [sanitize_finding_fields(f.model_dump(mode="json")) for f in findings],
         "remediation_roadmap": roadmap,
-        "errors": sanitize_error_list(
-            [e for r in state.RESULTS.values() for e in r.errors],
-            limit=200,
-        ),
+        "errors": sanitize_error_list(all_errors, limit=200),
+        "errors_total": len(all_errors),
+        "errors_truncated": len(all_errors) > 200,
     }
 
 
@@ -332,6 +332,9 @@ def report_generator(
         "inventory_summary": inv_summary,
         "findings": top_findings,
         "top_findings": top_findings,
+        "errors": rep.get("errors") or [],
+        "errors_total": rep.get("errors_total", len(rep.get("errors") or [])),
+        "errors_truncated": bool(rep.get("errors_truncated")),
         "files": written,
         **({
             "delivery": "remote",

@@ -254,6 +254,15 @@
       color: var(--crit-fg);
       font-weight: 600;
     }
+    .notice {
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--high-bg);
+      color: var(--high-fg);
+      font-weight: 600;
+      font-size: 13px;
+      margin: 0 0 12px;
+    }
     .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
     .muted { color: var(--muted); }
   </style>
@@ -277,6 +286,32 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  // Undo Markdown escapes applied to AWS-derived text, then HTML-escape for display.
+  // Keeps the untrusted: marker; never leaves \\( or \\[ visible for ordinary names.
+  function unescapeMd(value) {
+    return String(value == null ? "" : value).replace(/\\([\\|`[\]()<>{}])/g, "$1");
+  }
+
+  function escText(value) {
+    return esc(unescapeMd(value));
+  }
+
+  function errorCount(data) {
+    var errs = data && data.errors;
+    return Array.isArray(errs) ? errs.length : 0;
+  }
+
+  function incompleteNotice(data) {
+    var n = errorCount(data);
+    if (!n) return "";
+    return (
+      '<div class="notice">Some checks could not be completed (' +
+      esc(String(n)) +
+      (n === 1 ? " error" : " errors") +
+      ").</div>"
+    );
   }
 
   function post(message) {
@@ -347,16 +382,22 @@
     );
   }
 
-  function findingsTable(rows) {
-    if (!rows || !rows.length) return '<div class="empty">No findings.</div>';
+  function findingsTable(rows, opts) {
+    opts = opts || {};
+    if (!rows || !rows.length) {
+      if (opts.incomplete) {
+        return '<div class="empty">Some checks could not be completed — scan may be incomplete.</div>';
+      }
+      return '<div class="empty">No findings.</div>';
+    }
     var html = '<table><thead><tr><th>Severity</th><th>Finding</th><th>Region</th></tr></thead><tbody>';
     for (var i = 0; i < rows.length; i++) {
       var f = rows[i] || {};
       html +=
         "<tr>" +
           "<td>" + badge(f.severity) + "</td>" +
-          "<td>" + esc(f.title || "—") + "</td>" +
-          "<td class='muted'>" + esc(f.region || "—") + "</td>" +
+          "<td>" + escText(f.title || "—") + "</td>" +
+          "<td class='muted'>" + escText(f.region || "—") + "</td>" +
         "</tr>";
     }
     return html + "</tbody></table>";
@@ -375,7 +416,7 @@
 
   function renderInventory(data) {
     if (data.connected === false || data.error) {
-      return '<div class="error">' + esc(data.error || "Connection failed.") + "</div>";
+      return '<div class="error">' + escText(data.error || "Connection failed.") + "</div>";
     }
     var scanned = data.regions_scanned || [];
     var chips = '<div class="chips">';
@@ -401,7 +442,7 @@
   }
 
   function renderCost(data) {
-    if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
+    if (data.error) return '<div class="error">' + escText(data.error) + "</div>";
     var k = data.kpis || {};
     var latestPeak = esc(money(k.latest_gross_usd)) +
       '<span class="muted" style="display:block;font-size:11px;font-weight:600;margin-top:4px">Peak ' +
@@ -425,19 +466,21 @@
       var m = months[i] || {};
       table +=
         "<tr>" +
-          "<td>" + esc(m.month || "—") + "</td>" +
+          "<td>" + escText(m.month || "—") + "</td>" +
           "<td>" + esc(money(m.gross_usd)) + "</td>" +
           '<td class="green">' + esc(money(m.refunds_and_credits_usd)) + "</td>" +
           '<td class="strong">' + esc(money(m.net_usd)) + "</td>" +
         "</tr>";
     }
     table += "</tbody></table>";
-    return header("AWS Cost Analysis", "Gross, credits, and net spend") + boxes + table;
+    return header("AWS Cost Analysis", "Gross, credits, and net spend") +
+      incompleteNotice(data) + boxes + table;
   }
 
   function renderSecurity(data) {
-    if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
+    if (data.error) return '<div class="error">' + escText(data.error) + "</div>";
     var k = data.kpis || {};
+    var incomplete = errorCount(data) > 0;
     var boxes =
       '<div class="kpi-grid">' +
         kpiBox("Critical issues", esc(num(k.critical_issues))) +
@@ -445,13 +488,14 @@
         kpiBox("Open network rules / SG", esc(num(k.open_network_rules))) +
         kpiBox("Total findings", esc(num(k.total_findings)), { accent: true }) +
       "</div>";
-    return header("AWS Security Posture") + boxes +
-      '<div class="section-label">Findings</div>' + findingsTable(data.findings);
+    return header("AWS Security Posture") + incompleteNotice(data) + boxes +
+      '<div class="section-label">Findings</div>' + findingsTable(data.findings, { incomplete: incomplete });
   }
 
   function renderDrift(data) {
-    if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
+    if (data.error) return '<div class="error">' + escText(data.error) + "</div>";
     var k = data.kpis || {};
+    var incomplete = errorCount(data) > 0;
     var boxes =
       '<div class="kpi-grid">' +
         kpiBox("Findings", esc(num(k.findings_count)), { accent: true }) +
@@ -459,18 +503,19 @@
         kpiBox("Unmanaged EC2 / RDS", esc(num(k.unmanaged_ec2_rds))) +
         kpiBox("Untagged resources", esc(num(k.untagged_resources))) +
       "</div>";
-    return header("AWS Config Drift") + boxes +
-      '<div class="section-label">Findings</div>' + findingsTable(data.findings);
+    return header("AWS Config Drift") + incompleteNotice(data) + boxes +
+      '<div class="section-label">Findings</div>' + findingsTable(data.findings, { incomplete: incomplete });
   }
 
   function renderReport(data) {
-    if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
+    if (data.error) return '<div class="error">' + escText(data.error) + "</div>";
     var sev = data.severity_counts || {};
     var crit = Number(sev.critical || 0);
     var high = Number(sev.high || 0);
     var med = Number(sev.medium || 0);
     var low = Number(sev.low || 0);
     var total = crit + high + med + low + Number(sev.info || 0);
+    var incomplete = errorCount(data) > 0;
     var boxes =
       '<div class="kpi-grid">' +
         kpiBox("Total findings", esc(num(total)), { accent: true }) +
@@ -504,7 +549,7 @@
 
     var pdfHtml = '<div class="pdf-panel"><div class="pdf-meta">';
     if (pdf && pdf.filename) {
-      pdfHtml += "<strong>" + esc(pdf.filename) + "</strong><div>PDF report</div>";
+      pdfHtml += "<strong>" + escText(pdf.filename) + "</strong><div>PDF report</div>";
     } else {
       pdfHtml += "<strong>Diagnostics report</strong><div>Export &amp; next steps</div>";
     }
@@ -516,9 +561,10 @@
     pdfHtml += "</div></div>";
 
     return header("AWS Diagnostics Report", "Prioritized findings and remediation") +
+      incompleteNotice(data) +
       boxes + bar +
       '<div class="section-label">Top prioritized findings</div>' +
-      findingsTable(data.findings) +
+      findingsTable(data.findings, { incomplete: incomplete }) +
       pdfHtml;
   }
 

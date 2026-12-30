@@ -54,6 +54,23 @@ def _escape_md(text: Any) -> str:
     return sanitize_finding_text(text)
 
 
+def _incomplete_scan_message(data: dict[str, Any]) -> str | None:
+    """Plain notice when some AWS checks failed — never imply a clean scan."""
+    errs = data.get("errors")
+    n = len(errs) if isinstance(errs, list) else 0
+    if n <= 0:
+        return None
+    unit = "error" if n == 1 else "errors"
+    return f"Some checks could not be completed ({n} {unit})."
+
+
+def _findings_empty_row(data: dict[str, Any]) -> str:
+    notice = _incomplete_scan_message(data)
+    if notice:
+        return f"| — | {notice} | — |"
+    return "| — | No findings | — |"
+
+
 def _severity_rank(sev: str) -> int:
     order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
     return order.get(str(sev).lower(), 9)
@@ -244,6 +261,7 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
             "month_over_month_change_pct": spend.get("month_over_month_change_pct"),
         },
         "findings": findings,
+        "errors": sanitize_error_list(data.get("errors"), limit=20),
         "pdf": _pdf_info(data),
         "cta": {"text": cta_text, "url": cta_url},
         "pdf_error": sanitize_error_text(data["pdf_error"]) if data.get("pdf_error") else data.get("pdf_error"),
@@ -321,6 +339,9 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             "| Month | Gross charges | Refunds & credits | Net spend |",
             "|---|---|---|---|",
         ]
+        notice = _incomplete_scan_message(data)
+        if notice:
+            lines += ["", f"**Note:** {notice}", ""]
         for m in _spend_months(spend):
             lines.append(
                 f"| {_escape_md(m.get('month'))} | {_fmt_usd(m.get('gross_usd'))} | "
@@ -337,6 +358,8 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
                     f"- **[{_escape_md(str(f.get('severity', '')).upper())}]** "
                     f"{_escape_md(f.get('title'))}"
                 )
+        elif notice:
+            lines += ["", f"_{notice}_"]
         if data.get("next_step"):
             lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
         return "\n".join(lines)
@@ -353,6 +376,11 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             f"Open network rules: **{_fmt_int(kpis['open_network_rules'])}** · "
             f"Total findings: **{_fmt_int(kpis['total_findings'])}**",
             "",
+        ]
+        notice = _incomplete_scan_message(data)
+        if notice:
+            lines += [f"**Note:** {notice}", ""]
+        lines += [
             "| Severity | Finding | Region |",
             "|---|---|---|",
         ]
@@ -362,7 +390,7 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
                 f"{_escape_md(f.get('title'))} | {_escape_md(f.get('region') or '—')} |"
             )
         if not findings:
-            lines.append("| — | No findings | — |")
+            lines.append(_findings_empty_row(data))
         if data.get("next_step"):
             lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
         return "\n".join(lines)
@@ -377,6 +405,11 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             f"Unmanaged EC2/RDS: **{_fmt_int(data.get('unmanaged_ec2_rds'))}** · "
             f"Untagged resources: **{_fmt_int(data.get('untagged_resources'))}**",
             "",
+        ]
+        notice = _incomplete_scan_message(data)
+        if notice:
+            lines += [f"**Note:** {notice}", ""]
+        lines += [
             "| Severity | Finding | Region |",
             "|---|---|---|",
         ]
@@ -386,7 +419,7 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
                 f"{_escape_md(f.get('title'))} | {_escape_md(f.get('region') or '—')} |"
             )
         if not findings:
-            lines.append("| — | No findings | — |")
+            lines.append(_findings_empty_row(data))
         if data.get("next_step"):
             lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
         return "\n".join(lines)
@@ -409,6 +442,11 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             f"Estimated savings: **{_fmt_usd(data.get('estimated_monthly_savings_usd'))}/mo** "
             f"(**{_fmt_usd(data.get('estimated_annual_savings_usd'))}/yr**)",
             "",
+        ]
+        notice = _incomplete_scan_message(data)
+        if notice:
+            lines += [f"**Note:** {notice}", ""]
+        lines += [
             "| Severity | Finding | Region |",
             "|---|---|---|",
         ]
@@ -418,7 +456,7 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
                 f"{_escape_md(f.get('title'))} | {_escape_md(f.get('region') or '—')} |"
             )
         if not findings:
-            lines.append("| — | No findings | — |")
+            lines.append(_findings_empty_row(data))
         pdf = _pdf_info(data)
         if pdf and pdf.get("download_url"):
             lines += ["", f"**PDF:** [{_escape_md(pdf.get('filename') or 'Download PDF')}]({pdf['download_url']})"]
