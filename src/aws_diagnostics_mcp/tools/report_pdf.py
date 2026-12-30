@@ -308,6 +308,8 @@ def _make_flowables():
         def __init__(self, phase: dict[str, Any]):
             super().__init__()
             self.phase = phase
+            # Optional override when the scan was incomplete (empty phases ≠ clean).
+            self.empty_message = phase.get("empty_message")
 
         def _layout(self, width):
             rows = []
@@ -372,7 +374,8 @@ def _make_flowables():
             if not self.rows:
                 c.setFillColor(_hex(MUTED))
                 c.setFont(F["r"], 8.5)
-                c.drawString(20, y - 12, "No findings in this phase.")
+                empty = getattr(self, "empty_message", None) or "No findings in this phase."
+                c.drawString(20, y - 12, empty)
                 return
             for idx, (g, a_lines, e_lines) in enumerate(self.rows, start=1):
                 y -= 11
@@ -460,7 +463,29 @@ def _make_flowables():
             "Pill": Pill, "PhaseCard": PhaseCard, "CTABox": CTABox}
 
 
-def _findings_table(findings: list[dict[str, Any]], fl: dict[str, Any]):
+def _error_total(rep: dict[str, Any]) -> int:
+    total = rep.get("errors_total")
+    if isinstance(total, int) and total >= 0:
+        return total
+    errs = rep.get("errors")
+    return len(errs) if isinstance(errs, list) else 0
+
+
+def _incomplete_scan_plain(rep: dict[str, Any]) -> str | None:
+    n = _error_total(rep)
+    if n <= 0:
+        return None
+    unit = "error" if n == 1 else "errors"
+    msg = f"Some checks could not be completed ({n} {unit})."
+    truncated = bool(rep.get("errors_truncated")) or (
+        isinstance(rep.get("errors"), list) and n > len(rep.get("errors") or [])
+    )
+    if truncated:
+        msg += " Error list shortened."
+    return msg
+
+
+def _findings_table(findings: list[dict[str, Any]], fl: dict[str, Any], rep: dict[str, Any] | None = None):
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.platypus import Paragraph, Table, TableStyle
 
@@ -486,7 +511,14 @@ def _findings_table(findings: list[dict[str, Any]], fl: dict[str, Any]):
         ("BOTTOMPADDING", (0, 1), (-1, -1), 6),
     ]
     if not findings:
-        rows.append([Paragraph("No findings recorded.", cell), "", "", ""])
+        empty_msg = "No findings recorded."
+        notice = _incomplete_scan_plain(rep or {})
+        if notice:
+            empty_msg = (
+                f"Scan incomplete — {notice[0].lower() + notice[1:]} "
+                "Do not treat this as a clean account."
+            )
+        rows.append([Paragraph(format_untrusted_for_html(empty_msg), cell), "", "", ""])
         style.append(("SPAN", (0, 1), (-1, 1)))
     zebra = 0
     for sev in SEV_ORDER:
@@ -724,18 +756,23 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     ])
 
     months = _spend_months(rep)
+    spend_meta = rep.get("spend") if isinstance(rep.get("spend"), dict) else {}
+    record_type_fallback = bool(spend_meta.get("record_type_fallback"))
     latest = months[-1] if months else None
     if latest:
         net = latest.get("net_usd", latest.get("total_usd"))
         spend_val = _money(net, 2)
         adj = latest.get("refunds_and_credits_usd")
         ml = _month_label(latest.get("month", ""))
-        if adj:
+        if record_type_fallback:
+            # SERVICE-only fallback — do not claim gross vs refunds/credits separation.
+            spend_sub = f"{ml} net AWS spend (service-only breakdown)"
+        elif adj:
             spend_sub = f"{ml} net: {_money(latest.get('gross_usd'), 0)} gross, {_money(adj, 0)} refunds/credits"
         else:
             spend_sub = f"{ml} net AWS spend"
     else:
-        spend_val, spend_sub = "n/a", "Cost Explorer data not included"
+        spend_val, spend_sub = "unavailable", "Cost Explorer spend data unavailable"
     monthly_sav = rep.get("estimated_monthly_savings_usd") or 0.0
     sav_sub = (f"{_money(rep.get('estimated_annual_savings_usd') or 0, 0)} per year"
                if monthly_sav else "No priced savings identified")
@@ -760,9 +797,19 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     cats = rep.get("top_gap_categories") or []
     crit = [f for f in findings if f.get("severity") == "critical"]
     bits = []
+    incomplete = _incomplete_scan_plain(rep)
     if total:
         bits.append(f"The read-only scan identified <b>{total} findings</b>, including "
                     f"<b>{counts.get('critical', 0)} critical</b> and <b>{counts.get('high', 0)} high</b> severity issues.")
+        if incomplete:
+            bits.append(format_untrusted_for_html(incomplete))
+    elif incomplete:
+        bits.append(
+            format_untrusted_for_html(
+                f"Scan incomplete — {incomplete[0].lower() + incomplete[1:]} "
+                "Do not treat this as a clean account."
+            )
+        )
     else:
         bits.append("The read-only scan identified no findings.")
     if crit:
@@ -780,16 +827,32 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
 
     if months:
         t, has_breakdown = _spend_table(months)
-        note = ("Gross charges are separated from refunds and credits, so one-off refunds do not distort service spend."
-                if has_breakdown else "Spend as reported by AWS Cost Explorer.")
+        if record_type_fallback:
+            note = (
+                "Spend is grouped by service only (record-type breakdown unavailable); "
+                "refunds and credits may not be separated."
+            )
+        elif has_breakdown:
+            note = (
+                "Gross charges are separated from refunds and credits, so one-off refunds "
+                "do not distort service spend."
+            )
+        else:
+            note = "Spend as reported by AWS Cost Explorer."
         story.append(KeepTogether([fl["SectionTitle"]("AWS spend overview", note), Spacer(1, 8), t]))
+        story.append(Spacer(1, 24))
+    elif "cost_analyzer" in (rep.get("tools_run") or []):
+        story.append(fl["SectionTitle"](
+            "AWS spend overview",
+            "Spend data unavailable — Cost Explorer queries could not be completed.",
+        ))
         story.append(Spacer(1, 24))
 
     story.append(CondPageBreak(170))
     story.append(fl["SectionTitle"]("Findings by severity",
                                     "Every finding from the scan, grouped by severity, with the recommended fix."))
     story.append(Spacer(1, 8))
-    story.append(_findings_table(findings, fl))
+    story.append(_findings_table(findings, fl, rep))
     story.append(Spacer(1, 26))
 
     story.append(CondPageBreak(220))
@@ -797,6 +860,8 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                                     "Sequenced by risk: contain critical exposures first, then close highs, then hygiene."))
     story.append(Spacer(1, 10))
     for ph in _phases(findings):
+        if incomplete and not ph.get("groups"):
+            ph = {**ph, "empty_message": "Checks for this phase may be incomplete."}
         story.append(fl["PhaseCard"](ph))
         story.append(Spacer(1, 10))
     story.append(Spacer(1, 12))

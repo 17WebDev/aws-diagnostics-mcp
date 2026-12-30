@@ -136,20 +136,29 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
     ce = conn.client("ce", "us-east-1")
     today = date.today()
     start = (today.replace(day=1) - timedelta(days=90)).replace(day=1)
+    # Prefer SERVICE+RECORD_TYPE so refunds/credits separate cleanly. If that
+    # grouping is denied, fall back to SERVICE-only without treating the scan as
+    # incomplete — totals are still available; only the breakdown meaning changes.
+    ce_primary_errs: list[str] = []
     resp = safe_call(
-        errs, "ce:GetCostAndUsage", ce.get_cost_and_usage,
+        ce_primary_errs, "ce:GetCostAndUsage", ce.get_cost_and_usage,
         TimePeriod={"Start": start.isoformat(), "End": today.replace(day=1).isoformat()},
         Granularity="MONTHLY", Metrics=["UnblendedCost"],
         GroupBy=[{"Type": "DIMENSION", "Key": "SERVICE"}, {"Type": "DIMENSION", "Key": "RECORD_TYPE"}],
     )
+    record_type_fallback = False
     if resp is None:
-        # Fallback for callers/permissions that cannot group by record type.
         resp = safe_call(
             errs, "ce:GetCostAndUsage", ce.get_cost_and_usage,
             TimePeriod={"Start": start.isoformat(), "End": today.replace(day=1).isoformat()},
             Granularity="MONTHLY", Metrics=["UnblendedCost"],
             GroupBy=[{"Type": "DIMENSION", "Key": "SERVICE"}],
         )
+        if resp is not None:
+            record_type_fallback = True
+        else:
+            # Both queries failed — keep the primary failure for the incomplete notice.
+            errs.extend(ce_primary_errs)
     if resp:
         months = []
         for period in resp.get("ResultsByTime", []):
@@ -200,7 +209,11 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
         trend = None
         if len(months) >= 2 and months[-2]["total_usd"]:
             trend = round((months[-1]["total_usd"] - months[-2]["total_usd"]) / months[-2]["total_usd"] * 100, 1)
-        spend = {"months": months, "month_over_month_change_pct": trend}
+        spend = {
+            "months": months,
+            "month_over_month_change_pct": trend,
+            "record_type_fallback": record_type_fallback,
+        }
         if trend is not None and trend > 20:
             findings.append(Finding(
                 id="cost-spend-spike", tool="cost_analyzer", category="spend_trend",
