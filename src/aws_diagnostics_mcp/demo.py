@@ -586,6 +586,9 @@ def demo_finops_result() -> ToolResult:
         "findings_count": len(result.findings),
         "estimated_monthly_savings_usd": monthly,
         "estimated_annual_savings_usd": round(monthly * 12, 2),
+        "savings_checks_complete": True,
+        "savings_status": "complete",
+        "unavailable_checks": [],
         "savings_note": f"{DEMO_LABEL} Estimates use approximate on-demand list prices; sample data only.",
         "waste": {
             "unattached_ebs": 1,

@@ -374,16 +374,28 @@
   }
 
   function money(n) {
+    // Failed/denied checks pass null — show unavailable, never coerce to $0.00.
+    if (n === null || n === undefined) return "unavailable";
     var x = Number(n);
-    if (!isFinite(x)) x = 0;
+    if (!isFinite(x)) return "unavailable";
     var sign = x < 0 ? "-" : "";
     return sign + "$" + Math.abs(x).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
   function num(n) {
+    // Failed/denied checks pass null — show unavailable, never coerce to 0.
+    if (n === null || n === undefined) return "unavailable";
     var x = Number(n);
-    if (!isFinite(x)) x = 0;
+    if (!isFinite(x)) return "unavailable";
     return Math.round(x).toLocaleString();
+  }
+
+  function savingsLabel(n, status) {
+    if (n === null || n === undefined) return "unavailable";
+    if (String(status || "").toLowerCase() === "partial") {
+      return "at least " + money(n);
+    }
+    return money(n);
   }
 
   function pct(n) {
@@ -567,9 +579,10 @@
     // Missing CE coverage → unavailable (never imply 0% / fully covered).
     var riCov = (k.reservation_coverage_pct == null) ? "unavailable" : pct(k.reservation_coverage_pct);
     var spCov = (k.savings_plans_coverage_pct == null) ? "unavailable" : pct(k.savings_plans_coverage_pct);
+    var savStatus = k.savings_status || data.savings_status || "";
     var boxes =
       '<div class="kpi-grid">' +
-        kpiBox("Est. monthly savings", esc(money(k.estimated_monthly_savings_usd)), { green: true }) +
+        kpiBox("Est. monthly savings", esc(savingsLabel(k.estimated_monthly_savings_usd, savStatus)), { green: true }) +
         kpiBox("Idle EIPs / old snaps", esc(num(k.idle_elastic_ips)) + " / " + esc(num(k.old_snapshots))) +
         kpiBox("Idle load balancers", esc(num(k.idle_load_balancers))) +
         kpiBox("RI / SP coverage", esc(riCov) + " / " + esc(spCov), { accent: true }) +
@@ -592,7 +605,11 @@
         kpiBox("Total findings", esc(num(total)), { accent: true }) +
         kpiBox("Critical", esc(num(crit))) +
         kpiBox("High", esc(num(high))) +
-        kpiBox("Medium / Low", esc(num(med + low))) +
+        kpiBox(
+          "Est. monthly savings",
+          esc(savingsLabel(data.estimated_monthly_savings_usd, data.savings_status)),
+          { green: true }
+        ) +
       "</div>";
 
     var parts = [];

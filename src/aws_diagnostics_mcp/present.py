@@ -33,6 +33,9 @@ RESULT_META = {
 
 
 def _fmt_usd(value: Any) -> str:
+    # Explicit null → unavailable (never coerce a failed check into $0.00).
+    if value is None:
+        return "unavailable"
     try:
         n = float(value)
     except (TypeError, ValueError):
@@ -42,10 +45,38 @@ def _fmt_usd(value: Any) -> str:
 
 
 def _fmt_int(value: Any) -> str:
+    # Explicit null → unavailable (never coerce a failed check into 0).
+    if value is None:
+        return "unavailable"
     try:
         return f"{int(value):,}"
     except (TypeError, ValueError):
         return "0"
+
+
+def _savings_display_line(
+    monthly: Any,
+    annual: Any,
+    *,
+    savings_status: str | None = None,
+) -> str:
+    """Format estimated savings for Markdown (unavailable / at least / exact)."""
+    status = (savings_status or "").lower()
+    if monthly is None and annual is None:
+        return (
+            "Estimated savings: **unavailable** "
+            "(one or more savings checks could not run)"
+        )
+    if status == "partial" and monthly is not None:
+        return (
+            f"Estimated savings: **at least {_fmt_usd(monthly)}/mo** "
+            f"(**at least {_fmt_usd(annual if annual is not None else round(float(monthly) * 12, 2))}/yr**; "
+            "partial — some savings checks could not run)"
+        )
+    return (
+        f"Estimated savings: **{_fmt_usd(monthly)}/mo** "
+        f"(**{_fmt_usd(annual)}/yr**)"
+    )
 
 
 def _fmt_pct(value: Any) -> str:
@@ -336,10 +367,12 @@ def _finops_structured(data: dict[str, Any]) -> dict[str, Any]:
         "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "unavailable_checks": list(data.get("unavailable_checks") or []),
         "savings_checks_complete": data.get("savings_checks_complete"),
+        "savings_status": data.get("savings_status"),
         "kpis": {
             "findings_count": data.get("findings_count", len(findings)),
             "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
             "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
+            "savings_status": data.get("savings_status"),
             "idle_elastic_ips": waste.get("idle_elastic_ips"),
             "old_snapshots": waste.get("old_snapshots"),
             "idle_load_balancers": waste.get("idle_load_balancers"),
@@ -379,6 +412,8 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
         "severity_counts": severity,
         "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
         "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
+        "savings_status": data.get("savings_status"),
+        "savings_checks_complete": data.get("savings_checks_complete"),
         "inventory_counts": inventory_counts,
         "spend": {
             "months": _spend_months(spend),
@@ -626,18 +661,11 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
         findings = _cap_findings(data.get("findings"))
         waste = data.get("waste") if isinstance(data.get("waste"), dict) else {}
         commitment = data.get("commitment_discounts") if isinstance(data.get("commitment_discounts"), dict) else {}
-        monthly = data.get("estimated_monthly_savings_usd")
-        annual = data.get("estimated_annual_savings_usd")
-        if monthly is None and annual is None:
-            savings_line = (
-                "Estimated savings: **unavailable** "
-                "(one or more savings checks could not run)"
-            )
-        else:
-            savings_line = (
-                f"Estimated savings: **{_fmt_usd(monthly)}/mo** "
-                f"(**{_fmt_usd(annual)}/yr**)"
-            )
+        savings_line = _savings_display_line(
+            data.get("estimated_monthly_savings_usd"),
+            data.get("estimated_annual_savings_usd"),
+            savings_status=data.get("savings_status"),
+        )
         unavailable = data.get("unavailable_checks") or []
         lines = [
             "## Cloud Cost / FinOps Audit",
@@ -692,8 +720,11 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             f"Medium: **{_fmt_int(severity.get('medium'))}** · "
             f"Low: **{_fmt_int(severity.get('low'))}**",
             "",
-            f"Estimated savings: **{_fmt_usd(data.get('estimated_monthly_savings_usd'))}/mo** "
-            f"(**{_fmt_usd(data.get('estimated_annual_savings_usd'))}/yr**)",
+            _savings_display_line(
+                data.get("estimated_monthly_savings_usd"),
+                data.get("estimated_annual_savings_usd"),
+                savings_status=data.get("savings_status"),
+            ),
             "",
         ]
         notice = _incomplete_scan_message(data)

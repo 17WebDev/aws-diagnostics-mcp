@@ -24,6 +24,14 @@ _ALREADY_COUNTED_NOTE = (
     "this rightsizing recommendation is informational only."
 )
 
+
+def _higher_co_estimate_note(co_amount: float, cost_amount: float) -> str:
+    return (
+        f"Compute Optimizer estimated ${co_amount:,.2f}/mo, which is higher than "
+        f"the ${cost_amount:,.2f}/mo already counted by cost_analyzer; "
+        "the higher estimate is noted here but not added to totals."
+    )
+
 _COST_CATEGORIES = frozenset({"idle_compute", "orphaned_storage"})
 _FINOPS_RIGHTSIZING = frozenset({"rightsizing"})
 _ORIGINAL_ATTR = "_dedupe_original_monthly_savings_usd"
@@ -59,20 +67,34 @@ def _stash_original_savings(finding: Finding) -> float:
     return original
 
 
-def _strip_already_counted_note(text: str | None) -> str:
+def _strip_already_counted_notes(text: str | None) -> str:
+    """Remove prior already-counted / higher-estimate notes for restore or rewrite."""
     raw = text or ""
-    return raw.replace(_ALREADY_COUNTED_NOTE, "").strip()
+    raw = raw.replace(_ALREADY_COUNTED_NOTE, "")
+    # Drop any prior higher-estimate sentences we appended.
+    parts = [p.strip() for p in raw.split(". ") if p.strip()]
+    kept = [
+        p if p.endswith(".") else f"{p}."
+        for p in parts
+        if "Compute Optimizer estimated $" not in p
+        and "higher estimate is noted" not in p
+        and "already counted by cost_analyzer" not in p
+    ]
+    return " ".join(kept).strip()
 
 
-def _mark_rightsizing_already_counted(finding: Finding) -> None:
-    _stash_original_savings(finding)
+def _mark_rightsizing_already_counted(finding: Finding, cost_amount: float) -> None:
+    original = _stash_original_savings(finding)
     finding.estimated_monthly_savings_usd = 0.0
-    if _ALREADY_COUNTED_NOTE not in (finding.detail or ""):
-        finding.detail = f"{(finding.detail or '').rstrip()} {_ALREADY_COUNTED_NOTE}".strip()
-    if _ALREADY_COUNTED_NOTE not in (finding.recommendation or ""):
-        finding.recommendation = (
-            f"{(finding.recommendation or '').rstrip()} {_ALREADY_COUNTED_NOTE}"
-        ).strip()
+    if original > cost_amount + 0.009:
+        note = _higher_co_estimate_note(original, cost_amount)
+    else:
+        note = _ALREADY_COUNTED_NOTE
+    # Rewrite notes so re-runs with a different cost amount stay accurate.
+    base_detail = _strip_already_counted_notes(finding.detail)
+    base_rec = _strip_already_counted_notes(finding.recommendation)
+    finding.detail = f"{base_detail} {note}".strip() if base_detail else note
+    finding.recommendation = f"{base_rec} {note}".strip() if base_rec else note
 
 
 def _restore_rightsizing_savings(finding: Finding) -> None:
@@ -83,10 +105,8 @@ def _restore_rightsizing_savings(finding: Finding) -> None:
         return
     if finding.estimated_monthly_savings_usd != original:
         finding.estimated_monthly_savings_usd = original
-    if _ALREADY_COUNTED_NOTE in (finding.detail or ""):
-        finding.detail = _strip_already_counted_note(finding.detail)
-    if _ALREADY_COUNTED_NOTE in (finding.recommendation or ""):
-        finding.recommendation = _strip_already_counted_note(finding.recommendation)
+    finding.detail = _strip_already_counted_notes(finding.detail)
+    finding.recommendation = _strip_already_counted_notes(finding.recommendation)
 
 
 def dedupe_cost_and_finops_savings(findings: Iterable[Finding]) -> None:
@@ -102,16 +122,17 @@ def dedupe_cost_and_finops_savings(findings: Iterable[Finding]) -> None:
         elif f.tool == "finops_cost_auditor" and f.category in _FINOPS_RIGHTSIZING:
             finops_by_key.setdefault(key, []).append(f)
 
-    priced_keys = {
-        key
+    cost_amount_by_key = {
+        key: max((f.estimated_monthly_savings_usd for f in cost_fs), default=0.0)
         for key, cost_fs in cost_by_key.items()
         if any(f.estimated_monthly_savings_usd > 0 for f in cost_fs)
     }
 
     for key, finops_fs in finops_by_key.items():
-        if key in priced_keys:
+        cost_amount = cost_amount_by_key.get(key)
+        if cost_amount is not None and cost_amount > 0:
             for f in finops_fs:
-                _mark_rightsizing_already_counted(f)
+                _mark_rightsizing_already_counted(f, cost_amount)
         else:
             for f in finops_fs:
                 _restore_rightsizing_savings(f)
@@ -122,15 +143,21 @@ def _refresh_tool_savings_summary(tool: str) -> None:
     if result is None:
         return
     monthly = round(sum(f.estimated_monthly_savings_usd for f in result.findings), 2)
-    # Preserve explicit "unavailable" (None) when FinOps savings checks did not complete
-    # and there are no priced findings — never rewrite that into a fake $0.
-    if (
-        tool == "finops_cost_auditor"
-        and result.summary.get("savings_checks_complete") is False
-        and monthly <= 0
-        and result.summary.get("estimated_monthly_savings_usd") is None
-    ):
-        result.summary["estimated_annual_savings_usd"] = None
+    if tool == "finops_cost_auditor":
+        complete = result.summary.get("savings_checks_complete") is not False
+        if not complete and monthly <= 0:
+            # Preserve unavailable — never rewrite a failed check into a fake $0.
+            result.summary["estimated_monthly_savings_usd"] = None
+            result.summary["estimated_annual_savings_usd"] = None
+            result.summary["savings_status"] = "unavailable"
+        elif not complete:
+            result.summary["estimated_monthly_savings_usd"] = monthly
+            result.summary["estimated_annual_savings_usd"] = round(monthly * 12, 2)
+            result.summary["savings_status"] = "partial"
+        else:
+            result.summary["estimated_monthly_savings_usd"] = monthly
+            result.summary["estimated_annual_savings_usd"] = round(monthly * 12, 2)
+            result.summary["savings_status"] = "complete"
     else:
         result.summary["estimated_monthly_savings_usd"] = monthly
         result.summary["estimated_annual_savings_usd"] = round(monthly * 12, 2)
@@ -151,10 +178,13 @@ def _refresh_tool_savings_summary(tool: str) -> None:
             if f is None:
                 continue
             item["estimated_monthly_savings_usd"] = f.estimated_monthly_savings_usd
-            if f.estimated_monthly_savings_usd <= 0 and _ALREADY_COUNTED_NOTE in (f.detail or ""):
-                item["savings_counted_elsewhere"] = True
-            else:
-                item["savings_counted_elsewhere"] = False
+            detail = f.detail or ""
+            counted_elsewhere = f.estimated_monthly_savings_usd <= 0 and (
+                _ALREADY_COUNTED_NOTE in detail
+                or "higher estimate is noted" in detail
+                or "already counted by cost_analyzer" in detail
+            )
+            item["savings_counted_elsewhere"] = counted_elsewhere
     prioritized = [
         f for f in result.findings if f.estimated_monthly_savings_usd > 0
     ]

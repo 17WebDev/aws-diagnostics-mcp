@@ -421,7 +421,16 @@ def paginate(client, operation: str, result_key: str, **kwargs) -> list[Any]:
     Huge accounts cannot exhaust process memory/time via unbounded pagination.
     Caps are configurable via ``MCP_AWS_MAX_PAGINATION_ITEMS`` /
     ``MCP_AWS_MAX_PAGINATION_PAGES``.
+
+    Optional kwargs (not forwarded to AWS):
+      ``record_incomplete_to`` — error list to append a truncation notice to
+      ``incomplete_check_label`` — service/action label for that notice
+        (e.g. ``us-east-1 ec2:DescribeSnapshots``)
     """
+    from .untrusted import sanitize_error_text
+
+    errors = kwargs.pop("record_incomplete_to", None)
+    incomplete_label = kwargs.pop("incomplete_check_label", None)
     paginator = client.get_paginator(operation)
     out: list[Any] = []
     max_items = max_pagination_items()
@@ -430,18 +439,32 @@ def paginate(client, operation: str, result_key: str, **kwargs) -> list[Any]:
     pagination_config = dict(kwargs.pop("PaginationConfig", None) or {})
     pagination_config.setdefault("MaxItems", max_items)
     pages = 0
-    for page in paginator.paginate(PaginationConfig=pagination_config, **kwargs):
+    truncated = False
+    page_iter = paginator.paginate(PaginationConfig=pagination_config, **kwargs)
+    for page in page_iter:
         pages += 1
         batch = page.get(result_key, []) or []
         remaining = max_items - len(out)
         if remaining <= 0:
+            truncated = True
             break
         if len(batch) > remaining:
             out.extend(batch[:remaining])
+            truncated = True
             break
         out.extend(batch)
-        if pages >= max_pages or len(out) >= max_items:
+        if pages >= max_pages:
+            truncated = True
             break
+        if len(out) >= max_items:
+            truncated = True
+            break
+    if truncated and isinstance(errors, list):
+        label = incomplete_label or f"{operation}/{result_key}"
+        errors.append(sanitize_error_text(
+            f"{label}: results truncated at pagination cap "
+            f"({pages} pages / {len(out)} items); scan incomplete"
+        ))
     return out
 
 

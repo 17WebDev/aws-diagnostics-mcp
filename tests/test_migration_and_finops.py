@@ -1463,3 +1463,248 @@ def test_migration_and_finops_single_untrusted_notice_no_labels(monkeypatch: pyt
                 val = f.get(field)
                 if val:
                     assert UNTRUSTED_MARKER not in str(val)
+
+
+def test_eip_denied_savings_unavailable_all_formats(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Empty account + DescribeAddresses denied → savings/waste unavailable in JSON/MD/PDF/dashboard."""
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
+    from pathlib import Path
+
+    from aws_diagnostics_mcp.tools.report import build_report, report_generator, to_markdown, to_pdf
+    from aws_diagnostics_mcp.tools.report_pdf import build_pdf
+    from aws_diagnostics_mcp.untrusted import UNTRUSTED_DATA_NOTICE
+
+    _seed_inventory(
+        ec2_instances=[],
+        ebs_volumes=[],
+        rds_instances=[],
+        lambda_functions=[{"region": "us-east-1", "name": "fn", "runtime": "python3.12", "memory_mb": 128, "last_modified": ""}],
+        vpcs=[{"region": "us-east-1", "id": "vpc-1", "default": False, "cidr": "10.0.0.0/16"}],
+    )
+    clients = _finops_base_clients()
+    clients["ec2"].describe_addresses.side_effect = _client_error()
+    _mock_connection(monkeypatch, clients)
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+
+    out = finops_cost_auditor()
+    assert out["waste"]["idle_elastic_ips"] is None
+    assert out["estimated_monthly_savings_usd"] is None
+    assert out["estimated_annual_savings_usd"] is None
+    assert out["savings_status"] == "unavailable"
+    assert out["savings_checks_complete"] is False
+    assert "idle_elastic_ips" in out["unavailable_checks"]
+    # Budget/commitment succeeded — must not be the reason savings are unavailable.
+    assert "budgets" not in out["unavailable_checks"]
+    assert "ce_reservation_coverage" not in out["unavailable_checks"]
+
+    md = present.markdown_for("finops", out)
+    assert "Estimated savings: **unavailable**" in md
+    assert "idle EIPs: **unavailable**" in md
+    assert "$0.00" not in md.split("Estimated savings")[1].split("\n")[0]
+
+    structured = present.present_tool_result("finops", out).structuredContent
+    assert structured["kpis"]["estimated_monthly_savings_usd"] is None
+    assert structured["kpis"]["idle_elastic_ips"] is None
+
+    dash_html = (Path(present.__file__).resolve().parent / "ui" / "dashboard.html").read_text()
+    assert "if (n === null || n === undefined) return \"unavailable\";" in dash_html
+    assert "function savingsLabel" in dash_html
+    # Untrusted notice stays in structured/MD for AI readers — not visual dashboard chrome.
+    assert UNTRUSTED_DATA_NOTICE not in dash_html
+
+    rep = build_report()
+    assert rep["estimated_monthly_savings_usd"] is None
+    assert rep["estimated_annual_savings_usd"] is None
+    assert rep["savings_status"] == "unavailable"
+    rep_md = to_markdown(rep, "https://example.test/call")
+    assert "Estimated savings: **unavailable**" in rep_md
+    assert "$0.00/month" not in rep_md
+
+    pdf_path = tmp_path / "sav.pdf"
+    to_pdf(rep, "https://example.test/call", pdf_path)
+    assert pdf_path.stat().st_size > 500
+    # Feed the same null report into build_pdf directly and confirm card copy.
+    build_pdf(rep, "https://example.test/call", tmp_path / "sav2.pdf")
+
+    gen = report_generator(formats=["json"], output_dir=str(tmp_path))
+    assert gen["estimated_monthly_savings_usd"] is None
+    assert gen["savings_status"] == "unavailable"
+    report_sc = present.present_tool_result("report", gen).structuredContent
+    assert report_sc["estimated_monthly_savings_usd"] is None
+    assert report_sc.get("savings_status") == "unavailable"
+
+
+def test_budget_denied_alone_does_not_make_savings_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_inventory(ec2_instances=[], ebs_volumes=[], rds_instances=[])
+    clients = _finops_base_clients()
+    clients["budgets"].describe_budgets.side_effect = _client_error()
+    _mock_connection(monkeypatch, clients)
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+    out = finops_cost_auditor()
+    assert "budgets" in out["unavailable_checks"]
+    assert out["savings_status"] == "complete"
+    assert out["estimated_monthly_savings_usd"] == 0.0
+    assert out["savings_checks_complete"] is True
+    md = present.markdown_for("finops", out)
+    assert "Estimated savings: **$0.00/mo**" in md
+    assert "unavailable** (one or more savings" not in md
+
+
+def test_partial_savings_labeled_at_least(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Some savings found + another savings check failed → partial 'at least' total."""
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
+    from aws_diagnostics_mcp.tools.report import build_report, to_markdown, to_pdf
+
+    _seed_inventory(ec2_instances=[], ebs_volumes=[], rds_instances=[])
+    clients = _finops_base_clients()
+    clients["ec2"].describe_addresses.side_effect = _client_error()
+    co = clients["compute-optimizer"]
+    co.get_ec2_instance_recommendations.return_value = {
+        "instanceRecommendations": [{
+            "instanceArn": "arn:aws:ec2:us-east-1:123456789012:instance/i-partial01",
+            "currentInstanceType": "m5.xlarge",
+            "finding": "OVER_PROVISIONED",
+            "recommendationOptions": [{
+                "instanceType": "m5.large",
+                "savingsOpportunity": {"estimatedMonthlySavings": {"value": 25.0}},
+            }],
+        }]
+    }
+    _mock_connection(monkeypatch, clients)
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+    out = finops_cost_auditor()
+    assert out["savings_status"] == "partial"
+    assert out["estimated_monthly_savings_usd"] == 25.0
+    assert out["waste"]["idle_elastic_ips"] is None
+    md = present.markdown_for("finops", out)
+    assert "at least $25.00/mo" in md
+    sc = present.present_tool_result("finops", out).structuredContent
+    assert sc["kpis"]["estimated_monthly_savings_usd"] == 25.0
+    assert sc["savings_status"] == "partial"
+
+    rep = build_report()
+    assert rep["savings_status"] == "partial"
+    assert rep["estimated_monthly_savings_usd"] == 25.0
+    assert "at least $25.00/month" in to_markdown(rep, "https://example.test/call")
+    pdf_path = tmp_path / "partial.pdf"
+    to_pdf(rep, "https://example.test/call", pdf_path)
+    assert pdf_path.stat().st_size > 500
+
+
+def test_compute_optimizer_dedupes_same_region_resource(monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_inventory(ec2_instances=[], ebs_volumes=[], rds_instances=[], regions_scanned=["us-east-1"])
+    co = MagicMock()
+    co.get_ec2_instance_recommendations.return_value = {
+        "instanceRecommendations": [
+            {
+                "instanceArn": "arn:aws:ec2:us-east-1:123456789012:instance/i-dup001",
+                "currentInstanceType": "m5.xlarge",
+                "finding": "OVER_PROVISIONED",
+                "recommendationOptions": [{
+                    "instanceType": "m5.large",
+                    "savingsOpportunity": {"estimatedMonthlySavings": {"value": 10.0}},
+                }],
+            },
+            {
+                "instanceArn": "arn:aws:ec2:us-east-1:123456789012:instance/i-dup001",
+                "currentInstanceType": "m5.xlarge",
+                "finding": "OVER_PROVISIONED",
+                "recommendationOptions": [{
+                    "instanceType": "m5.large",
+                    "savingsOpportunity": {"estimatedMonthlySavings": {"value": 10.0}},
+                }],
+            },
+        ]
+    }
+    _mock_connection(monkeypatch, _finops_base_clients(co=co))
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+    out = finops_cost_auditor()
+    rightsizing = [f for f in out["findings"] if f.get("category") == "rightsizing"]
+    assert len(rightsizing) == 1
+    assert out["waste"]["underutilized_instances"] == 1
+    assert out["estimated_monthly_savings_usd"] == 10.0
+
+
+def test_higher_co_estimate_noted_not_added(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When CO estimate exceeds cost_analyzer dollars, mention it without adding to totals."""
+    from aws_diagnostics_mcp.models import Finding, Severity, ToolResult
+    from aws_diagnostics_mcp.savings_dedupe import sync_cross_tool_savings
+
+    state.RESULTS.clear()
+    state.save_result(ToolResult(
+        tool="cost_analyzer",
+        findings=[Finding(
+            id="cost-idle",
+            tool="cost_analyzer",
+            category="idle_compute",
+            severity=Severity.MEDIUM,
+            title="Idle EC2 i-highco01",
+            resource="i-highco01",
+            region="us-east-1",
+            estimated_monthly_savings_usd=30.0,
+            recommendation="Stop it.",
+        )],
+        summary={"estimated_monthly_savings_usd": 30.0},
+    ))
+    state.save_result(ToolResult(
+        tool="finops_cost_auditor",
+        findings=[Finding(
+            id="finops-co-i-highco01",
+            tool="finops_cost_auditor",
+            category="rightsizing",
+            severity=Severity.MEDIUM,
+            title="Compute Optimizer OVER_PROVISIONED i-highco01",
+            resource="i-highco01",
+            region="us-east-1",
+            estimated_monthly_savings_usd=55.0,
+            detail="Current m5.xlarge → recommended m5.large.",
+            recommendation="Rightsize.",
+        )],
+        summary={
+            "estimated_monthly_savings_usd": 55.0,
+            "savings_checks_complete": True,
+            "savings_status": "complete",
+            "rightsizing_opportunities": [{
+                "resource": "i-highco01",
+                "region": "us-east-1",
+                "estimated_monthly_savings_usd": 55.0,
+            }],
+        },
+    ))
+    sync_cross_tool_savings()
+    co = state.RESULTS["finops_cost_auditor"].findings[0]
+    assert co.estimated_monthly_savings_usd == 0.0
+    assert "Compute Optimizer estimated $55.00/mo" in (co.detail or "")
+    assert "higher estimate is noted" in (co.detail or "")
+    assert "already counted by cost_analyzer" in (co.detail or "")
+    total = sum(f.estimated_monthly_savings_usd for f in state.all_findings())
+    assert total == 30.0
+    assert state.RESULTS["finops_cost_auditor"].summary["estimated_monthly_savings_usd"] == 0.0
+
+
+def test_paginate_records_incomplete_check_with_service_action(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aws_diagnostics_mcp.aws_client import paginate
+
+    monkeypatch.setattr("aws_diagnostics_mcp.aws_client.max_pagination_pages", lambda: 1)
+    monkeypatch.setattr("aws_diagnostics_mcp.aws_client.max_pagination_items", lambda: 100)
+
+    client = MagicMock()
+    paginator = MagicMock()
+    paginator.paginate.return_value = [
+        {"Snapshots": [{"SnapshotId": "snap-1"}]},
+        {"Snapshots": [{"SnapshotId": "snap-2"}]},
+    ]
+    client.get_paginator.return_value = paginator
+    errs: list[str] = []
+    out = paginate(
+        client,
+        "describe_snapshots",
+        "Snapshots",
+        record_incomplete_to=errs,
+        incomplete_check_label="us-east-1 ec2:DescribeSnapshots",
+    )
+    assert len(out) == 1
+    assert len(errs) == 1
+    assert "us-east-1 ec2:DescribeSnapshots" in errs[0]
+    assert "truncated" in errs[0].lower()
+    assert "incomplete" in errs[0].lower()

@@ -105,7 +105,11 @@ def test_security_scanner_icmp_finding_wording(monkeypatch: pytest.MonkeyPatch) 
 
 def test_rds_micro_not_flagged_for_downsize(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _is_smallest_practical_rds_class("db.t3.micro") is True
-    assert _is_smallest_practical_rds_class("db.t4g.micro") is True
+    # t4g floors at nano — micro still has a smaller step.
+    assert _is_smallest_practical_rds_class("db.t4g.micro") is False
+    assert _is_smallest_practical_rds_class("db.t4g.nano") is True
+    assert _is_smallest_practical_rds_class("db.serverless") is True
+    assert _is_smallest_practical_rds_class("db.r5.serverless") is True
     assert _is_smallest_practical_rds_class("db.t3.small") is False
     # Smallest class for non-burstable families is not always micro.
     assert _is_smallest_practical_rds_class("db.m5.large") is True
@@ -398,6 +402,58 @@ def test_rds_smallest_family_class_not_flagged(monkeypatch: pytest.MonkeyPatch) 
     def fake_safe_call(errs, label, fn, *a, **k):
         if "cloudwatch" in str(label).lower() or fn is cost._avg_cpu:
             return 2.0
+        return None
+
+    monkeypatch.setattr(cost, "get_connection", lambda: FakeConn())
+    monkeypatch.setattr(cost, "safe_call", fake_safe_call)
+    out = cost.cost_analyzer(idle_cpu_threshold=5.0)
+    oversized = [f for f in out["findings"] if f.get("category") == "oversized_database"]
+    assert oversized == []
+
+
+def test_rds_serverless_and_nano_not_flagged_for_downsize(monkeypatch: pytest.MonkeyPatch) -> None:
+    """db.serverless and db.t4g.nano must never get downsizing advice."""
+    state.set_current_session("local-stdio")
+    state.INVENTORY.clear()
+    state.INVENTORY.update(
+        {
+            "regions_scanned": ["us-east-1"],
+            "ec2_instances": [],
+            "ebs_volumes": [],
+            "rds_instances": [
+                {
+                    "region": "us-east-1",
+                    "id": "aurora-serverless",
+                    "class": "db.serverless",
+                    "status": "available",
+                    "engine": "aurora-postgresql",
+                    "engine_version": "15.4",
+                    "encrypted": True,
+                    "public": False,
+                    "tags": {},
+                },
+                {
+                    "region": "us-east-1",
+                    "id": "tiny-t4g",
+                    "class": "db.t4g.nano",
+                    "status": "available",
+                    "engine": "postgres",
+                    "engine_version": "15.4",
+                    "encrypted": True,
+                    "public": False,
+                    "tags": {},
+                },
+            ],
+        }
+    )
+
+    class FakeConn:
+        def client(self, *a, **k):
+            return MagicMock()
+
+    def fake_safe_call(errs, label, fn, *a, **k):
+        if "cloudwatch" in str(label).lower() or fn is cost._avg_cpu:
+            return 1.0
         return None
 
     monkeypatch.setattr(cost, "get_connection", lambda: FakeConn())

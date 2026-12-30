@@ -108,6 +108,14 @@ def finops_cost_auditor(
         "stopped_instances": 0,
         "underutilized_instances": 0,
     }
+    # Per-check success tracking — failed/denied/throttled → counter becomes None
+    # (unavailable), never a fake 0. Budget/commitment failures are separate.
+    eip_seen_ok = False
+    eip_attempted = False
+    snap_seen_ok = False
+    snap_attempted = False
+    lb_seen_ok = False
+    lb_attempted = False
     rightsizing: list[dict[str, Any]] = []
     commitment: dict[str, Any] = {
         "reservation_coverage_pct": None,
@@ -136,10 +144,13 @@ def finops_cost_auditor(
     # --- Live region scans: EIPs, snapshots, load balancers -----------------
     for region in regions:
         ec2 = conn.client("ec2", region)
+        eip_attempted = True
         addresses = safe_call(
             errs, f"{region} ec2:DescribeAddresses",
             ec2.describe_addresses,
         )
+        if addresses is not None:
+            eip_seen_ok = True
         for addr in (addresses or {}).get("Addresses", []) or []:
             if not addr.get("AssociationId") and not addr.get("InstanceId"):
                 waste["idle_elastic_ips"] += 1
@@ -157,10 +168,17 @@ def finops_cost_auditor(
                     recommendation="Release unused Elastic IPs or associate them with active resources.",
                 ))
 
+        snap_attempted = True
+        snap_label = f"{region} ec2:DescribeSnapshots"
         snaps = safe_call(
-            errs, f"{region} ec2:DescribeSnapshots",
+            errs, snap_label,
             paginate, ec2, "describe_snapshots", "Snapshots", OwnerIds=["self"],
-        ) or []
+            record_incomplete_to=errs,
+            incomplete_check_label=snap_label,
+        )
+        if snaps is not None:
+            snap_seen_ok = True
+        snaps = snaps or []
         for snap in snaps:
             start = _parse_time(snap.get("StartTime"))
             if start is None:
@@ -187,10 +205,17 @@ def finops_cost_auditor(
 
         # Classic ELB (Marker / NextMarker — use the shared paginator).
         elb = conn.client("elb", region)
+        lb_attempted = True
+        classic_label = f"{region} elasticloadbalancing:DescribeLoadBalancers"
         classic_lbs = safe_call(
-            errs, f"{region} elasticloadbalancing:DescribeLoadBalancers",
+            errs, classic_label,
             paginate, elb, "describe_load_balancers", "LoadBalancerDescriptions",
-        ) or []
+            record_incomplete_to=errs,
+            incomplete_check_label=classic_label,
+        )
+        if classic_lbs is not None:
+            lb_seen_ok = True
+        classic_lbs = classic_lbs or []
         for lb in classic_lbs:
             name = lb.get("LoadBalancerName") or "unknown"
             instances = lb.get("Instances") or []
@@ -212,10 +237,16 @@ def finops_cost_auditor(
 
         # ALB / NLB — idle when CloudWatch shows no requests/flows over 14 days.
         elbv2 = conn.client("elbv2", region)
+        elbv2_label = f"{region} elasticloadbalancing:DescribeLoadBalancers"
         lbs = safe_call(
-            errs, f"{region} elasticloadbalancing:DescribeLoadBalancers",
+            errs, elbv2_label,
             paginate, elbv2, "describe_load_balancers", "LoadBalancers",
-        ) or []
+            record_incomplete_to=errs,
+            incomplete_check_label=elbv2_label,
+        )
+        if lbs is not None:
+            lb_seen_ok = True
+        lbs = lbs or []
         cw = conn.client("cloudwatch", region)
         for lb in lbs:
             lb_arn = lb.get("LoadBalancerArn") or ""
@@ -255,8 +286,17 @@ def finops_cost_auditor(
                     recommendation="Remove unused load balancers or consolidate listeners onto shared ALBs.",
                 ))
 
+    # Finalize waste counters: denied/throttled/timeout → None (unavailable), not 0.
+    if eip_attempted and not eip_seen_ok:
+        waste["idle_elastic_ips"] = None
+    if snap_attempted and not snap_seen_ok:
+        waste["old_snapshots"] = None
+    if lb_attempted and not lb_seen_ok:
+        waste["idle_load_balancers"] = None
+
     # --- Compute Optimizer rightsizing (per scanned region, paginated) ------
     priced_by_cost = cost_analyzer_priced_keys()
+    seen_co_keys: set[str] = set()
     co_page_cap = max(1, max_pagination_pages())
     co_regions_attempted = 0
     co_regions_ok = 0
@@ -310,15 +350,20 @@ def finops_cost_auditor(
                     parts = instance_arn.split(":")
                     if len(parts) > 3 and _REGION_RE.fullmatch(parts[3]):
                         rec_region = parts[3]
-                if finding_code == "OVER_PROVISIONED":
-                    waste["underutilized_instances"] += 1
                 safe_resource = sanitize_untrusted(instance_id or current, mark=False)
                 safe_current = sanitize_untrusted(current, mark=False)
                 safe_recommended = sanitize_untrusted(recommended, mark=False)
+                co_key = resource_key(safe_resource, rec_region)
+                if not co_key or co_key in seen_co_keys:
+                    # Same region+resource already recorded — count once.
+                    continue
+                seen_co_keys.add(co_key)
+                if finding_code == "OVER_PROVISIONED":
+                    waste["underutilized_instances"] += 1
                 # Always keep CO dollars on the finding; sync_cross_tool_savings
                 # zeros/restores by resource+region so re-runs stay stable.
                 priced = round(savings, 2)
-                already = resource_key(safe_resource, rec_region) in priced_by_cost
+                already = co_key in priced_by_cost
                 detail = f"Current {safe_current} → recommended {safe_recommended}."
                 recommendation = (
                     "Validate performance, then apply the rightsizing recommendation in a change window."
@@ -335,7 +380,7 @@ def finops_cost_auditor(
                     "savings_counted_elsewhere": already,
                 })
                 findings.append(Finding(
-                    id=f"finops-co-{sanitize_id_component(instance_id or current)}",
+                    id=f"finops-co-{sanitize_id_component(instance_id or current)}-{sanitize_id_component(rec_region)}",
                     tool="finops_cost_auditor",
                     category="rightsizing",
                     severity=Severity.MEDIUM if finding_code == "OVER_PROVISIONED" else Severity.LOW,
@@ -580,6 +625,13 @@ def finops_cost_auditor(
         f.id == "finops-co-no-regions" for f in findings
     ):
         unavailable_checks.append("compute_optimizer_rightsizing")
+    if waste.get("idle_elastic_ips") is None:
+        unavailable_checks.append("idle_elastic_ips")
+    if waste.get("old_snapshots") is None:
+        unavailable_checks.append("old_snapshots")
+    if waste.get("idle_load_balancers") is None:
+        unavailable_checks.append("idle_load_balancers")
+    # Commitment / budgets are informational — list them but they do not gate savings.
     if ri_cov_denied:
         unavailable_checks.append("ce_reservation_coverage")
     if sp_cov_denied:
@@ -590,28 +642,29 @@ def finops_cost_auditor(
         unavailable_checks.append("ce_savings_plans_utilization")
     if budget_resp is None:
         unavailable_checks.append("budgets")
-    # Live waste priced by this tool (EIP / snapshots / LBs) — if every region call failed.
-    if regions and not any(f.category == "cost_waste" for f in findings):
-        waste_labels = (
-            "ec2:DescribeAddresses",
-            "ec2:DescribeSnapshots",
-            "elasticloadbalancing:DescribeLoadBalancers",
-        )
-        if any(any(label in e for label in waste_labels) for e in errs):
-            unavailable_checks.append("idle_resource_waste_scan")
 
+    _SAVINGS_GATING = frozenset({
+        "compute_optimizer_rightsizing",
+        "idle_elastic_ips",
+        "old_snapshots",
+        "idle_load_balancers",
+    })
     priced_findings = [f for f in findings if f.estimated_monthly_savings_usd > 0]
     monthly_savings = round(sum(f.estimated_monthly_savings_usd for f in findings), 2)
-    # Never present $0 savings as if rightsizing/waste were fully checked when they were not.
-    savings_complete = "compute_optimizer_rightsizing" not in unavailable_checks and (
-        "idle_resource_waste_scan" not in unavailable_checks
-    )
+    # Budget/commitment-only failures must not make savings unavailable.
+    savings_complete = not any(c in _SAVINGS_GATING for c in unavailable_checks)
     savings_value: float | None
     annual_value: float | None
     if not savings_complete and not priced_findings:
+        savings_status = "unavailable"
         savings_value = None
         annual_value = None
+    elif not savings_complete and priced_findings:
+        savings_status = "partial"
+        savings_value = monthly_savings
+        annual_value = round(monthly_savings * 12, 2)
     else:
+        savings_status = "complete"
         savings_value = monthly_savings
         annual_value = round(monthly_savings * 12, 2)
 
@@ -638,6 +691,7 @@ def finops_cost_auditor(
         "estimated_monthly_savings_usd": savings_value,
         "estimated_annual_savings_usd": annual_value,
         "savings_checks_complete": savings_complete,
+        "savings_status": savings_status,
         "unavailable_checks": unavailable_checks,
         "savings_note": (
             "Estimates use approximate on-demand list prices and Compute Optimizer figures when available; "

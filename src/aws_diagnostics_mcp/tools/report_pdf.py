@@ -777,9 +777,24 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
             spend_sub = f"{ml} net AWS spend"
     else:
         spend_val, spend_sub = "unavailable", "Cost Explorer spend data unavailable"
-    monthly_sav = rep.get("estimated_monthly_savings_usd") or 0.0
-    sav_sub = (f"{_money(rep.get('estimated_annual_savings_usd') or 0, 0)} per year"
-               if monthly_sav else "No priced savings identified")
+    monthly_sav = rep.get("estimated_monthly_savings_usd")
+    annual_sav = rep.get("estimated_annual_savings_usd")
+    savings_status = str(rep.get("savings_status") or "")
+    if monthly_sav is None and annual_sav is None:
+        sav_val = "unavailable"
+        sav_sub = "One or more savings checks could not run"
+    elif savings_status == "partial" and monthly_sav is not None:
+        sav_val = f"at least {_money(float(monthly_sav), 0)}/mo"
+        ann = annual_sav if annual_sav is not None else round(float(monthly_sav) * 12, 2)
+        sav_sub = f"at least {_money(float(ann), 0)} per year (partial scan)"
+    else:
+        m = float(monthly_sav or 0.0)
+        sav_val = f"{_money(m, 0)}/mo"
+        sav_sub = (
+            f"{_money(float(annual_sav if annual_sav is not None else m * 12), 0)} per year"
+            if m
+            else "No priced savings identified"
+        )
     cards = [
         {"label": "Total findings", "value": str(total),
          "sub": f"Across {len(rep.get('tools_run') or [])} diagnostic tools", "accent": ACCENT},
@@ -787,7 +802,7 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
          "sub": f"{counts.get('critical', 0)} critical · {counts.get('high', 0)} high",
          "accent": "#E5484D", "value_color": "#B42318" if crit_high else INK},
         {"label": "Monthly AWS spend", "value": spend_val, "sub": spend_sub, "accent": ACCENT},
-        {"label": "Estimated savings", "value": f"{_money(monthly_sav, 0)}/mo", "sub": sav_sub, "accent": "#1FB89A"},
+        {"label": "Estimated savings", "value": sav_val, "sub": sav_sub, "accent": "#1FB89A"},
     ]
 
     story: list[Any] = [NextPageTemplate("inner")]

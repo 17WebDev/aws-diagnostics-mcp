@@ -33,6 +33,32 @@ def _monthly_savings(findings: list[Finding]) -> float:
     return round(sum(f.estimated_monthly_savings_usd for f in findings), 2)
 
 
+def _report_savings(findings: list[Finding]) -> tuple[float | None, float | None, str, bool]:
+    """Aggregate savings with FinOps check completeness.
+
+    Returns (monthly, annual, savings_status, savings_checks_complete).
+    Denied/throttled/timed-out *savings* checks → unavailable (null) when
+    nothing was priced, or partial ("at least") when some dollars are known.
+    Budget/commitment-only failures do not gate savings.
+    """
+    monthly = _monthly_savings(findings)
+    finops = state.RESULTS.get("finops_cost_auditor")
+    if finops is None:
+        return monthly, round(monthly * 12, 2), "complete", True
+    status = str(finops.summary.get("savings_status") or "")
+    complete = finops.summary.get("savings_checks_complete")
+    if complete is False or status in {"unavailable", "partial"}:
+        # Cross-tool sum includes cost_analyzer dollars even when FinOps checks failed.
+        finops_monthly = finops.summary.get("estimated_monthly_savings_usd")
+        known = monthly
+        if known <= 0 and isinstance(finops_monthly, (int, float)) and finops_monthly > 0:
+            known = float(finops_monthly)
+        if known <= 0:
+            return None, None, "unavailable", False
+        return known, round(known * 12, 2), "partial", False
+    return monthly, round(monthly * 12, 2), "complete", True
+
+
 def _severity_counts(findings: list[Finding]) -> dict[str, int]:
     c = Counter(f.severity.value for f in findings)
     return {s.value: c.get(s.value, 0) for s in SEVERITY_ORDER}
@@ -50,6 +76,7 @@ def book_a_fix_link(company: str | None = None, email: str | None = None) -> str
     if cats:
         params["top_gaps"] = ",".join(cats)
     savings = _monthly_savings(findings)
+    # CTA link only when a concrete positive amount is known (skip unavailable/null).
     if savings:
         params["est_monthly_savings"] = str(savings)
     return f"{BOOK_URL}?{urllib.parse.urlencode(params)}"
@@ -64,7 +91,7 @@ def build_report() -> dict[str, Any]:
     sync_cross_tool_savings()
     findings = sorted(state.all_findings(), key=lambda f: SEVERITY_ORDER.index(f.severity))
     inv_summary = state.RESULTS.get("connect_and_inventory")
-    monthly = _monthly_savings(findings)
+    monthly, annual, savings_status, savings_complete = _report_savings(findings)
     roadmap = []
     for n, f in enumerate([f for f in findings if f.severity.value != "info"][:15], start=1):
         safe = sanitize_finding_fields(f.model_dump(mode="json"))
@@ -89,7 +116,9 @@ def build_report() -> dict[str, Any]:
         "severity_counts": _severity_counts(findings),
         "top_gap_categories": [c for c, _ in Counter(f.category for f in findings).most_common(5)],
         "estimated_monthly_savings_usd": monthly,
-        "estimated_annual_savings_usd": round(monthly * 12, 2),
+        "estimated_annual_savings_usd": annual,
+        "savings_status": savings_status,
+        "savings_checks_complete": savings_complete,
         "findings": [sanitize_finding_fields(f.model_dump(mode="json")) for f in findings],
         "remediation_roadmap": roadmap,
         "errors": [
@@ -123,10 +152,31 @@ def to_markdown(rep: dict[str, Any], link: str) -> str:
     ]
     for sev, n in rep["severity_counts"].items():
         lines.append(f"| {sev.title()} | {n} |")
+    monthly = rep.get("estimated_monthly_savings_usd")
+    annual = rep.get("estimated_annual_savings_usd")
+    status = str(rep.get("savings_status") or "")
+    if monthly is None and annual is None:
+        savings_md = (
+            "Estimated savings: **unavailable** "
+            "(one or more savings checks could not run)"
+        )
+    elif status == "partial" and monthly is not None:
+        ann = annual if annual is not None else round(float(monthly) * 12, 2)
+        savings_md = (
+            f"Estimated savings: **at least ${float(monthly):,.2f}/month** "
+            f"(**at least ${float(ann):,.2f}/year**; "
+            "partial — some savings checks could not run)"
+        )
+    else:
+        m = float(monthly or 0.0)
+        a = float(annual if annual is not None else round(m * 12, 2))
+        savings_md = (
+            f"Estimated savings: **${m:,.2f}/month** "
+            f"(**${a:,.2f}/year**)"
+        )
     lines += [
         "",
-        f"Estimated savings: **${rep['estimated_monthly_savings_usd']:,.2f}/month** "
-        f"(**${rep['estimated_annual_savings_usd']:,.2f}/year**)",
+        savings_md,
         "",
         "## Findings",
         "",
@@ -370,6 +420,8 @@ def report_generator(
         "severity_counts": rep["severity_counts"],
         "estimated_monthly_savings_usd": rep["estimated_monthly_savings_usd"],
         "estimated_annual_savings_usd": rep["estimated_annual_savings_usd"],
+        "savings_status": rep.get("savings_status"),
+        "savings_checks_complete": rep.get("savings_checks_complete"),
         "top_gap_categories": rep["top_gap_categories"],
         "remediation_roadmap": rep["remediation_roadmap"],
         "spend": rep.get("spend") or {},

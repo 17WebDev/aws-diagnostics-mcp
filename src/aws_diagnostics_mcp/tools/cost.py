@@ -50,10 +50,11 @@ def _avg_cpu(conn, region: str, namespace: str, dim_name: str, dim_value: str, d
 
 # Smallest practical on-demand size token per RDS instance-family prefix.
 # Families without a micro/small start at ``large`` (e.g. db.m5.large).
+# t4g includes ``nano`` (smaller than micro).
 _RDS_FAMILY_SMALLEST_SIZE: dict[str, str] = {
     "t2": "micro",
     "t3": "micro",
-    "t4g": "micro",
+    "t4g": "nano",
     "m1": "small",
     "m2": "xlarge",
     "m3": "medium",
@@ -91,24 +92,36 @@ _RDS_FAMILY_SMALLEST_SIZE: dict[str, str] = {
     "z1d": "large",
 }
 
+# Size tokens with no smaller on-demand step (skip downsizing advice).
+_RDS_FLOOR_SIZES = frozenset({"nano", "micro", "small", "medium", "large", "xlarge", "16xlarge"})
+
 
 def _is_smallest_practical_rds_class(class_name: Any) -> bool:
-    """True when the instance is already on the smallest class for its family.
+    """True when downsizing advice should be skipped.
 
-    Covers burstable micros (db.t3.micro) and families whose floor is larger
-    (e.g. db.m5.large). Unknown families fall back to a ``.micro`` suffix check.
+    Skips Aurora/Serverless classes, the smallest class for known families
+    (e.g. db.t4g.nano, db.m5.large), and any class whose size token is already
+    a floor size for an unknown family (no smaller practical step).
     """
     c = str(class_name or "").lower().strip()
+    if not c:
+        return False
+    if "serverless" in c:
+        return True
     if c.startswith("db."):
         c = c[3:]
-    if not c or "." not in c:
-        return c.endswith("micro") if c else False
+    if "." not in c:
+        # e.g. bare "serverless" already handled; treat lone floor tokens as smallest.
+        return c in _RDS_FLOOR_SIZES or c.endswith("micro") or c.endswith("nano")
     family, _, size = c.rpartition(".")
     family = family.split("-", 1)[0]  # drop capacity-variant suffixes like m5-metal
+    if size == "nano":
+        return True
     smallest = _RDS_FAMILY_SMALLEST_SIZE.get(family)
-    if smallest is None:
-        return size == "micro"
-    return size == smallest
+    if smallest is not None:
+        return size == smallest
+    # Unknown family: skip when already on a floor size (no smaller step to suggest).
+    return size in {"nano", "micro"}
 
 
 def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:

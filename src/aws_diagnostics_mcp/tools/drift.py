@@ -63,7 +63,9 @@ def config_drift_checker() -> dict[str, Any]:
     stack_summary: list[dict[str, Any]] = []
     for region in inv.get("regions_scanned", []):
         cfn = conn.client("cloudformation", region)
-        stacks = safe_call(errs, f"{region} cloudformation:ListStacks", paginate, cfn, "list_stacks", "StackSummaries") or []
+        _lbl = f"{region} cloudformation:ListStacks"
+        stacks = safe_call(errs, _lbl, paginate, cfn, "list_stacks", "StackSummaries",
+                           record_incomplete_to=errs, incomplete_check_label=_lbl) or []
         for st in stacks:
             if st.get("StackStatus") == "DELETE_COMPLETE":
                 continue
@@ -86,9 +88,11 @@ def config_drift_checker() -> dict[str, Any]:
                     resource=stack_name, region=region,
                     recommendation="Fix or remove the failed stack.",
                 ))
+            _res_lbl = f"{region} cloudformation:ListStackResources"
             resources = safe_call(
-                errs, f"{region} cloudformation:ListStackResources", paginate, cfn, "list_stack_resources",
+                errs, _res_lbl, paginate, cfn, "list_stack_resources",
                 "StackResourceSummaries", StackName=st.get("StackName"),
+                record_incomplete_to=errs, incomplete_check_label=_res_lbl,
             ) or []
             for r in resources:
                 if r.get("PhysicalResourceId"):
