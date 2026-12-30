@@ -118,19 +118,62 @@ def _error_stats(data: dict[str, Any]) -> tuple[int, bool]:
     return total, truncated
 
 
+def _pagination_cap_labels(errors: list[Any]) -> list[str]:
+    """Extract service/action labels from pagination-cap truncation errors."""
+    import re
+
+    labels: list[str] = []
+    seen: set[str] = set()
+    for e in errors:
+        text = str(e or "")
+        if "truncated" not in text.lower() or "pagination" not in text.lower():
+            continue
+        # Prefer "region service:Action" then fall back to service:Action.
+        m = re.search(
+            r"((?:[a-z0-9-]+\s+)?[a-z0-9-]+:[A-Za-z0-9]+)",
+            text,
+        )
+        if not m:
+            continue
+        label = m.group(1).strip()
+        if label not in seen:
+            seen.add(label)
+            labels.append(label)
+    return labels
+
+
 def _incomplete_scan_message(data: dict[str, Any]) -> str | None:
     """Plain notice when some AWS checks failed — never imply a clean scan.
 
     Uses the true error total when present (even if the list itself was capped).
+    Names service:Action when a pagination cap truncated results.
     """
     n, truncated = _error_stats(data)
     if n <= 0:
         return None
     unit = "error" if n == 1 else "errors"
     msg = f"Some checks could not be completed ({n} {unit})."
+    errs = data.get("errors") if isinstance(data.get("errors"), list) else []
+    caps = _pagination_cap_labels(errs)
+    if caps:
+        msg += " Pagination cap hit for " + ", ".join(caps) + "."
     if truncated:
         msg += " Error list shortened."
     return msg
+
+
+def _fmt_waste(value: Any, status: str | None = None) -> str:
+    """Format a waste counter: unavailable / at least N / N."""
+    st = (status or "").lower()
+    if value is None or st == "unavailable":
+        return "unavailable"
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return "unavailable"
+    if st == "partial":
+        return f"at least {n:,}"
+    return f"{n:,}"
 
 
 def _findings_empty_row(data: dict[str, Any]) -> str:
@@ -295,6 +338,9 @@ def _cost_structured(data: dict[str, Any]) -> dict[str, Any]:
         "findings_count": data.get("findings_count", len(findings)),
         "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
         "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
+        "savings_status": data.get("savings_status"),
+        "savings_checks_complete": data.get("savings_checks_complete"),
+        "unavailable_checks": list(data.get("unavailable_checks") or []),
         "kpis": _cost_kpis(spend),
         "months": _spend_months(spend),
         "record_type_fallback": bool(spend.get("record_type_fallback") or data.get("record_type_fallback")),
@@ -368,6 +414,7 @@ def _finops_structured(data: dict[str, Any]) -> dict[str, Any]:
         "unavailable_checks": list(data.get("unavailable_checks") or []),
         "savings_checks_complete": data.get("savings_checks_complete"),
         "savings_status": data.get("savings_status"),
+        "waste_status": data.get("waste_status") if isinstance(data.get("waste_status"), dict) else {},
         "kpis": {
             "findings_count": data.get("findings_count", len(findings)),
             "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
@@ -376,6 +423,7 @@ def _finops_structured(data: dict[str, Any]) -> dict[str, Any]:
             "idle_elastic_ips": waste.get("idle_elastic_ips"),
             "old_snapshots": waste.get("old_snapshots"),
             "idle_load_balancers": waste.get("idle_load_balancers"),
+            "waste_status": data.get("waste_status") if isinstance(data.get("waste_status"), dict) else {},
             "reservation_coverage_pct": commitment.get("reservation_coverage_pct"),
             "savings_plans_coverage_pct": commitment.get("savings_plans_coverage_pct"),
         },
@@ -525,8 +573,11 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             f"Net spend ({_escape_md(month_label)} only): **{_spend_usd(kpis['net_spend_usd'])}**  ",
             f"MoM net change: **{_fmt_pct(kpis['mom_net_change_pct']) if spend_available else 'unavailable'}**",
             "",
-            f"Estimated savings: **{_fmt_usd(data.get('estimated_monthly_savings_usd'))}/mo** "
-            f"(**{_fmt_usd(data.get('estimated_annual_savings_usd'))}/yr**)",
+            _savings_display_line(
+                data.get("estimated_monthly_savings_usd"),
+                data.get("estimated_annual_savings_usd"),
+                savings_status=data.get("savings_status"),
+            ),
             "",
         ]
         # Notices go above the table so rows stay contiguous with the header.
@@ -667,15 +718,16 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             savings_status=data.get("savings_status"),
         )
         unavailable = data.get("unavailable_checks") or []
+        wst = data.get("waste_status") if isinstance(data.get("waste_status"), dict) else {}
         lines = [
             "## Cloud Cost / FinOps Audit",
             "",
             *_untrusted_notice_lines(),
             f"{savings_line}  ",
-            f"Waste signals — unattached EBS: **{_fmt_int(waste.get('unattached_ebs'))}** · "
-            f"idle EIPs: **{_fmt_int(waste.get('idle_elastic_ips'))}** · "
-            f"old snapshots: **{_fmt_int(waste.get('old_snapshots'))}** · "
-            f"idle LBs: **{_fmt_int(waste.get('idle_load_balancers'))}**  ",
+            f"Waste signals — unattached EBS: **{_fmt_waste(waste.get('unattached_ebs'), wst.get('unattached_ebs'))}** · "
+            f"idle EIPs: **{_fmt_waste(waste.get('idle_elastic_ips'), wst.get('idle_elastic_ips'))}** · "
+            f"old snapshots: **{_fmt_waste(waste.get('old_snapshots'), wst.get('old_snapshots'))}** · "
+            f"idle LBs: **{_fmt_waste(waste.get('idle_load_balancers'), wst.get('idle_load_balancers'))}**  ",
             (
                 f"RI coverage: **{_fmt_pct(commitment['reservation_coverage_pct']) if commitment.get('reservation_coverage_pct') is not None else 'unavailable'}** · "
                 f"SP coverage: **{_fmt_pct(commitment['savings_plans_coverage_pct']) if commitment.get('savings_plans_coverage_pct') is not None else 'unavailable'}**"

@@ -108,14 +108,25 @@ def finops_cost_auditor(
         "stopped_instances": 0,
         "underutilized_instances": 0,
     }
-    # Per-check success tracking — failed/denied/throttled → counter becomes None
-    # (unavailable), never a fake 0. Budget/commitment failures are separate.
-    eip_seen_ok = False
-    eip_attempted = False
-    snap_seen_ok = False
-    snap_attempted = False
-    lb_seen_ok = False
-    lb_attempted = False
+    # Per-check / per-region / per-sub-check completeness.
+    # A single failed region or classic-vs-v2 sub-check makes that savings check incomplete.
+    eip_ok: set[str] = set()
+    eip_failed: set[str] = set()
+    snap_ok: set[str] = set()
+    snap_failed: set[str] = set()
+    # Load balancers: classic and elbv2 tracked separately.
+    classic_ok: set[str] = set()
+    classic_failed: set[str] = set()
+    elbv2_ok: set[str] = set()
+    elbv2_failed: set[str] = set()
+    waste_status: dict[str, str] = {
+        "unattached_ebs": "complete",
+        "idle_elastic_ips": "complete",
+        "old_snapshots": "complete",
+        "idle_load_balancers": "complete",
+        "stopped_instances": "complete",
+        "underutilized_instances": "complete",
+    }
     rightsizing: list[dict[str, Any]] = []
     commitment: dict[str, Any] = {
         "reservation_coverage_pct": None,
@@ -141,34 +152,45 @@ def finops_cost_auditor(
             if age_days is None or age_days >= STOPPED_DAYS_THRESHOLD:
                 waste["stopped_instances"] += 1
 
+    def _label_truncated(label: str) -> bool:
+        return any(label in e and "truncated" in e.lower() for e in errs)
+
+    def _record_check(ok: set[str], failed: set[str], region: str, result: Any, label: str) -> Any:
+        """Record per-region outcome; truncation counts as incomplete (failed+ok)."""
+        if result is None:
+            failed.add(region)
+            return [] if isinstance(result, list) or result is None else result
+        ok.add(region)
+        if _label_truncated(label):
+            failed.add(region)
+        return result
+
     # --- Live region scans: EIPs, snapshots, load balancers -----------------
     for region in regions:
         ec2 = conn.client("ec2", region)
-        eip_attempted = True
-        addresses = safe_call(
-            errs, f"{region} ec2:DescribeAddresses",
-            ec2.describe_addresses,
-        )
-        if addresses is not None:
-            eip_seen_ok = True
-        for addr in (addresses or {}).get("Addresses", []) or []:
-            if not addr.get("AssociationId") and not addr.get("InstanceId"):
-                waste["idle_elastic_ips"] += 1
-                alloc = addr.get("AllocationId") or addr.get("PublicIp") or "unknown"
-                findings.append(Finding(
-                    id=f"finops-eip-idle-{region}-{sanitize_id_component(alloc)}",
-                    tool="finops_cost_auditor",
-                    category="cost_waste",
-                    severity=Severity.LOW,
-                    title=f"Unassociated Elastic IP {sanitize_untrusted(addr.get('PublicIp') or alloc, mark=False)}",
-                    detail="Idle Elastic IPs incur hourly charges.",
-                    resource=sanitize_untrusted(alloc, mark=False),
-                    region=region,
-                    estimated_monthly_savings_usd=EIP_MONTHLY,
-                    recommendation="Release unused Elastic IPs or associate them with active resources.",
-                ))
+        eip_label = f"{region} ec2:DescribeAddresses"
+        addresses = safe_call(errs, eip_label, ec2.describe_addresses)
+        if addresses is None:
+            eip_failed.add(region)
+        else:
+            eip_ok.add(region)
+            for addr in addresses.get("Addresses", []) or []:
+                if not addr.get("AssociationId") and not addr.get("InstanceId"):
+                    waste["idle_elastic_ips"] += 1
+                    alloc = addr.get("AllocationId") or addr.get("PublicIp") or "unknown"
+                    findings.append(Finding(
+                        id=f"finops-eip-idle-{region}-{sanitize_id_component(alloc)}",
+                        tool="finops_cost_auditor",
+                        category="cost_waste",
+                        severity=Severity.LOW,
+                        title=f"Unassociated Elastic IP {sanitize_untrusted(addr.get('PublicIp') or alloc, mark=False)}",
+                        detail="Idle Elastic IPs incur hourly charges.",
+                        resource=sanitize_untrusted(alloc, mark=False),
+                        region=region,
+                        estimated_monthly_savings_usd=EIP_MONTHLY,
+                        recommendation="Release unused Elastic IPs or associate them with active resources.",
+                    ))
 
-        snap_attempted = True
         snap_label = f"{region} ec2:DescribeSnapshots"
         snaps = safe_call(
             errs, snap_label,
@@ -176,9 +198,7 @@ def finops_cost_auditor(
             record_incomplete_to=errs,
             incomplete_check_label=snap_label,
         )
-        if snaps is not None:
-            snap_seen_ok = True
-        snaps = snaps or []
+        snaps = _record_check(snap_ok, snap_failed, region, snaps, snap_label) or []
         for snap in snaps:
             start = _parse_time(snap.get("StartTime"))
             if start is None:
@@ -205,7 +225,6 @@ def finops_cost_auditor(
 
         # Classic ELB (Marker / NextMarker — use the shared paginator).
         elb = conn.client("elb", region)
-        lb_attempted = True
         classic_label = f"{region} elasticloadbalancing:DescribeLoadBalancers"
         classic_lbs = safe_call(
             errs, classic_label,
@@ -213,9 +232,7 @@ def finops_cost_auditor(
             record_incomplete_to=errs,
             incomplete_check_label=classic_label,
         )
-        if classic_lbs is not None:
-            lb_seen_ok = True
-        classic_lbs = classic_lbs or []
+        classic_lbs = _record_check(classic_ok, classic_failed, region, classic_lbs, classic_label) or []
         for lb in classic_lbs:
             name = lb.get("LoadBalancerName") or "unknown"
             instances = lb.get("Instances") or []
@@ -244,9 +261,7 @@ def finops_cost_auditor(
             record_incomplete_to=errs,
             incomplete_check_label=elbv2_label,
         )
-        if lbs is not None:
-            lb_seen_ok = True
-        lbs = lbs or []
+        lbs = _record_check(elbv2_ok, elbv2_failed, region, lbs, elbv2_label) or []
         cw = conn.client("cloudwatch", region)
         for lb in lbs:
             lb_arn = lb.get("LoadBalancerArn") or ""
@@ -286,13 +301,24 @@ def finops_cost_auditor(
                     recommendation="Remove unused load balancers or consolidate listeners onto shared ALBs.",
                 ))
 
-    # Finalize waste counters: denied/throttled/timeout → None (unavailable), not 0.
-    if eip_attempted and not eip_seen_ok:
-        waste["idle_elastic_ips"] = None
-    if snap_attempted and not snap_seen_ok:
-        waste["old_snapshots"] = None
-    if lb_attempted and not lb_seen_ok:
-        waste["idle_load_balancers"] = None
+    def _finalize_waste(key: str, ok: set[str], failed: set[str]) -> None:
+        """null if fully unknown; keep known count with partial/complete status."""
+        if failed and not ok:
+            waste[key] = None
+            waste_status[key] = "unavailable"
+        elif failed and ok:
+            waste_status[key] = "partial"
+        elif ok or not regions:
+            waste_status[key] = "complete"
+        else:
+            waste_status[key] = "complete"
+
+    _finalize_waste("idle_elastic_ips", eip_ok, eip_failed)
+    _finalize_waste("old_snapshots", snap_ok, snap_failed)
+    # Classic and elbv2 are separate sub-checks — either failing incompletes LBs.
+    lb_ok = classic_ok | elbv2_ok
+    lb_failed = classic_failed | elbv2_failed
+    _finalize_waste("idle_load_balancers", lb_ok, lb_failed)
 
     # --- Compute Optimizer rightsizing (per scanned region, paginated) ------
     priced_by_cost = cost_analyzer_priced_keys()
@@ -300,25 +326,37 @@ def finops_cost_auditor(
     co_page_cap = max(1, max_pagination_pages())
     co_regions_attempted = 0
     co_regions_ok = 0
+    co_regions_incomplete: set[str] = set()
     for region in regions:
         co = conn.client("compute-optimizer", region)
         next_token: str | None = None
         pages = 0
         truncated = False
         region_ok = False
+        region_incomplete = False
         co_regions_attempted += 1
+        co_label = f"{region} compute-optimizer:GetEC2InstanceRecommendations"
         while pages < co_page_cap:
             pages += 1
             kwargs: dict[str, Any] = {"maxResults": _CO_PAGE_SIZE}
             if next_token:
                 kwargs["nextToken"] = next_token
             co_resp = safe_call(
-                errs, f"{region} compute-optimizer:GetEC2InstanceRecommendations",
+                errs, co_label,
                 co.get_ec2_instance_recommendations,
                 **kwargs,
             )
             if co_resp is None:
-                # Permission / not enrolled / unsupported → unavailable (not $0 savings).
+                # First-page deny → region failed; later-page deny → incomplete
+                # (partial findings kept, savings still gated).
+                if region_ok or pages > 1:
+                    region_incomplete = True
+                    errs.append(sanitize_error_text(
+                        f"{co_label}: pagination stopped after page {pages - 1}; "
+                        "subsequent page failed — scan incomplete"
+                    ))
+                else:
+                    region_incomplete = True
                 break
             region_ok = True
             for item_err in co_resp.get("errors") or []:
@@ -397,13 +435,19 @@ def finops_cost_auditor(
         else:
             truncated = bool(next_token)
         if truncated:
+            region_incomplete = True
             errs.append(sanitize_error_text(
-                f"{region} compute-optimizer:GetEC2InstanceRecommendations: "
+                f"{co_label}: "
                 f"results truncated after {co_page_cap} pages "
                 f"({co_page_cap * _CO_PAGE_SIZE} max recommendations); scan incomplete"
             ))
-        if region_ok:
+        if region_ok and not region_incomplete:
             co_regions_ok += 1
+        elif region_ok and region_incomplete:
+            co_regions_ok += 1  # partial findings still count as a response
+            co_regions_incomplete.add(region)
+        elif region_incomplete:
+            co_regions_incomplete.add(region)
 
     if co_regions_attempted and co_regions_ok == 0:
         # Every scanned region failed — do not imply rightsizing was checked at $0.
@@ -621,16 +665,32 @@ def finops_cost_auditor(
         ))
 
     unavailable_checks: list[str] = []
-    if any(f.id == "finops-co-unavailable" for f in findings) or any(
-        f.id == "finops-co-no-regions" for f in findings
-    ):
+    # Savings-gating incompleteness: any failed/truncated region or sub-check.
+    eip_incomplete = bool(eip_failed) or waste_status.get("idle_elastic_ips") != "complete"
+    snap_incomplete = bool(snap_failed) or waste_status.get("old_snapshots") != "complete"
+    lb_incomplete = (
+        bool(classic_failed)
+        or bool(elbv2_failed)
+        or waste_status.get("idle_load_balancers") != "complete"
+    )
+    co_incomplete = (
+        bool(co_regions_incomplete)
+        or any(f.id == "finops-co-unavailable" for f in findings)
+        or any(f.id == "finops-co-no-regions" for f in findings)
+        or (co_regions_attempted > 0 and co_regions_ok < co_regions_attempted)
+    )
+    if co_incomplete:
         unavailable_checks.append("compute_optimizer_rightsizing")
-    if waste.get("idle_elastic_ips") is None:
+    if eip_incomplete:
         unavailable_checks.append("idle_elastic_ips")
-    if waste.get("old_snapshots") is None:
+    if snap_incomplete:
         unavailable_checks.append("old_snapshots")
-    if waste.get("idle_load_balancers") is None:
+    if lb_incomplete:
         unavailable_checks.append("idle_load_balancers")
+        if classic_failed:
+            unavailable_checks.append("idle_classic_load_balancers")
+        if elbv2_failed:
+            unavailable_checks.append("idle_elbv2_load_balancers")
     # Commitment / budgets are informational — list them but they do not gate savings.
     if ri_cov_denied:
         unavailable_checks.append("ce_reservation_coverage")
@@ -648,10 +708,13 @@ def finops_cost_auditor(
         "idle_elastic_ips",
         "old_snapshots",
         "idle_load_balancers",
+        "idle_classic_load_balancers",
+        "idle_elbv2_load_balancers",
     })
     priced_findings = [f for f in findings if f.estimated_monthly_savings_usd > 0]
     monthly_savings = round(sum(f.estimated_monthly_savings_usd for f in findings), 2)
     # Budget/commitment-only failures must not make savings unavailable.
+    # Derive from every recorded failure / truncation / pagination cap.
     savings_complete = not any(c in _SAVINGS_GATING for c in unavailable_checks)
     savings_value: float | None
     annual_value: float | None
@@ -700,6 +763,7 @@ def finops_cost_auditor(
             "instance was already priced so report totals never double-count."
         ),
         "waste": waste,
+        "waste_status": waste_status,
         "rightsizing_opportunities": rightsizing[:25],
         "commitment_discounts": commitment,
         "governance": governance,

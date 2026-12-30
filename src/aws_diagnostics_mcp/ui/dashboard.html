@@ -580,11 +580,18 @@
     var riCov = (k.reservation_coverage_pct == null) ? "unavailable" : pct(k.reservation_coverage_pct);
     var spCov = (k.savings_plans_coverage_pct == null) ? "unavailable" : pct(k.savings_plans_coverage_pct);
     var savStatus = k.savings_status || data.savings_status || "";
+    var wst = k.waste_status || data.waste_status || {};
+    function wasteLabel(val, key) {
+      var st = String((wst && wst[key]) || "");
+      if (val === null || val === undefined || st === "unavailable") return "unavailable";
+      if (st === "partial") return "at least " + num(val);
+      return num(val);
+    }
     var boxes =
       '<div class="kpi-grid">' +
         kpiBox("Est. monthly savings", esc(savingsLabel(k.estimated_monthly_savings_usd, savStatus)), { green: true }) +
-        kpiBox("Idle EIPs / old snaps", esc(num(k.idle_elastic_ips)) + " / " + esc(num(k.old_snapshots))) +
-        kpiBox("Idle load balancers", esc(num(k.idle_load_balancers))) +
+        kpiBox("Idle EIPs / old snaps", esc(wasteLabel(k.idle_elastic_ips, "idle_elastic_ips")) + " / " + esc(wasteLabel(k.old_snapshots, "old_snapshots"))) +
+        kpiBox("Idle load balancers", esc(wasteLabel(k.idle_load_balancers, "idle_load_balancers"))) +
         kpiBox("RI / SP coverage", esc(riCov) + " / " + esc(spCov), { accent: true }) +
       "</div>";
     return header("Cloud Cost / FinOps Audit", "Waste, rightsizing, and commitments") + incompleteNotice(data) + boxes +
@@ -605,6 +612,7 @@
         kpiBox("Total findings", esc(num(total)), { accent: true }) +
         kpiBox("Critical", esc(num(crit))) +
         kpiBox("High", esc(num(high))) +
+        kpiBox("Medium / Low", esc(num(med + low))) +
         kpiBox(
           "Est. monthly savings",
           esc(savingsLabel(data.estimated_monthly_savings_usd, data.savings_status)),

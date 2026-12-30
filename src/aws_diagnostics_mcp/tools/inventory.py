@@ -156,8 +156,9 @@ def connect_and_inventory(
                 "name": sg.get("GroupName"),
                 "ingress": sg.get("IpPermissions", []),
             })
-        vpcs = safe_call(errs, f"{region} ec2:DescribeVpcs", ec2.describe_vpcs)
-        for vpc in (vpcs or {}).get("Vpcs", []):
+        _lbl = f"{region} ec2:DescribeVpcs"
+        for vpc in safe_call(errs, _lbl, paginate, ec2, "describe_vpcs", "Vpcs",
+                             record_incomplete_to=errs, incomplete_check_label=_lbl) or []:
             inv["vpcs"].append({"region": region, "id": vpc["VpcId"], "default": vpc.get("IsDefault"), "cidr": vpc.get("CidrBlock")})
 
         rds = conn.client("rds", region)

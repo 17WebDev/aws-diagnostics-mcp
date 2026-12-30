@@ -481,6 +481,15 @@ def _incomplete_scan_plain(rep: dict[str, Any]) -> str | None:
         return None
     unit = "error" if n == 1 else "errors"
     msg = f"Some checks could not be completed ({n} {unit})."
+    # Surface pagination-cap service:Action names (same rule as Markdown).
+    try:
+        from ..present import _pagination_cap_labels
+
+        caps = _pagination_cap_labels(rep.get("errors") or [])
+        if caps:
+            msg += " Pagination cap hit for " + ", ".join(caps) + "."
+    except Exception:
+        pass
     truncated = bool(rep.get("errors_truncated")) or (
         isinstance(rep.get("errors"), list) and n > len(rep.get("errors") or [])
     )

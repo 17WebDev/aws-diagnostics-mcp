@@ -105,9 +105,10 @@ def test_security_scanner_icmp_finding_wording(monkeypatch: pytest.MonkeyPatch) 
 
 def test_rds_micro_not_flagged_for_downsize(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _is_smallest_practical_rds_class("db.t3.micro") is True
-    # t4g floors at nano — micro still has a smaller step.
-    assert _is_smallest_practical_rds_class("db.t4g.micro") is False
-    assert _is_smallest_practical_rds_class("db.t4g.nano") is True
+    # AWS RDS docs: t4g floor is micro (no nano class).
+    assert _is_smallest_practical_rds_class("db.t4g.micro") is True
+    assert _is_smallest_practical_rds_class("db.t4g.nano") is True  # at/below floor
+    assert _is_smallest_practical_rds_class("db.t4g.small") is False
     assert _is_smallest_practical_rds_class("db.serverless") is True
     assert _is_smallest_practical_rds_class("db.r5.serverless") is True
     assert _is_smallest_practical_rds_class("db.t3.small") is False
@@ -461,3 +462,148 @@ def test_rds_serverless_and_nano_not_flagged_for_downsize(monkeypatch: pytest.Mo
     out = cost.cost_analyzer(idle_cpu_threshold=5.0)
     oversized = [f for f in out["findings"] if f.get("category") == "oversized_database"]
     assert oversized == []
+
+
+def test_t4g_micro_is_rds_floor_no_downsize(monkeypatch: pytest.MonkeyPatch) -> None:
+    """db.t4g.micro is the real AWS floor — must not get downsizing advice."""
+    assert _is_smallest_practical_rds_class("db.t4g.micro") is True
+    state.set_current_session("local-stdio")
+    state.INVENTORY.clear()
+    state.INVENTORY.update(
+        {
+            "regions_scanned": ["us-east-1"],
+            "ec2_instances": [],
+            "ebs_volumes": [],
+            "rds_instances": [
+                {
+                    "region": "us-east-1",
+                    "id": "tiny-t4g-micro",
+                    "class": "db.t4g.micro",
+                    "status": "available",
+                    "engine": "postgres",
+                    "engine_version": "15.4",
+                    "encrypted": True,
+                    "public": False,
+                    "tags": {},
+                }
+            ],
+        }
+    )
+
+    class FakeConn:
+        def client(self, *a, **k):
+            return MagicMock()
+
+    def fake_safe_call(errs, label, fn, *a, **k):
+        if "cloudwatch" in str(label).lower() or fn is cost._avg_cpu:
+            return 1.0
+        return None
+
+    monkeypatch.setattr(cost, "get_connection", lambda: FakeConn())
+    monkeypatch.setattr(cost, "safe_call", fake_safe_call)
+    out = cost.cost_analyzer(idle_cpu_threshold=5.0)
+    oversized = [f for f in out["findings"] if f.get("category") == "oversized_database"]
+    assert oversized == []
+
+
+def test_null_results_by_time_does_not_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    state.set_current_session("local-stdio")
+    state.INVENTORY.clear()
+    state.INVENTORY.update(
+        {"regions_scanned": ["us-east-1"], "ec2_instances": [], "ebs_volumes": [], "rds_instances": []}
+    )
+
+    class FakeCE:
+        def get_cost_and_usage(self, **kwargs):
+            return {"ResultsByTime": None}
+
+    class FakeConn:
+        def client(self, name, *a, **k):
+            if name == "ce":
+                return FakeCE()
+            return MagicMock()
+
+    monkeypatch.setattr(cost, "get_connection", lambda: FakeConn())
+    out = cost.cost_analyzer()
+    assert "error" not in out
+    assert out.get("spend", {}).get("months") == []
+
+
+def test_inventory_paginates_vpcs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aws_diagnostics_mcp.tools import inventory as inv_mod
+
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+    state.set_demo_mode(False)
+    seen: list[tuple[str, str, str | None]] = []
+
+    def fake_paginate(client, operation, result_key, **kwargs):
+        seen.append((operation, result_key, kwargs.get("incomplete_check_label")))
+        if result_key == "Vpcs":
+            return [
+                {"VpcId": "vpc-1", "IsDefault": True, "CidrBlock": "10.0.0.0/16"},
+                {"VpcId": "vpc-2", "IsDefault": False, "CidrBlock": "10.1.0.0/16"},
+            ]
+        return []
+
+    class FakeConn:
+        account_id = "123456789012"
+        account_hash = "h"
+        principal_arn = "arn:aws:iam::123456789012:role/r"
+        principal_type = "assumed-role"
+        session = MagicMock(region_name="us-east-1")
+
+        def client(self, *a, **k):
+            return MagicMock()
+
+    def realish_safe_call(errs, label, fn, *a, **k):
+        try:
+            return fn(*a, **k)
+        except Exception as exc:
+            errs.append(str(exc))
+            return None
+
+    monkeypatch.setattr(inv_mod, "connect", lambda **kw: FakeConn())
+    monkeypatch.setattr(inv_mod, "paginate", fake_paginate)
+    monkeypatch.setattr(inv_mod, "enabled_regions", lambda conn: ["us-east-1"])
+    monkeypatch.setattr(inv_mod, "safe_call", realish_safe_call)
+    monkeypatch.setattr(inv_mod.state, "is_remote_mode", lambda: False)
+    state.INVENTORY.clear()
+    state.RESULTS.clear()
+    out = inv_mod.connect_and_inventory()
+    assert out.get("connected") is not False
+    assert any(op == "describe_vpcs" and key == "Vpcs" for op, key, _ in seen)
+    assert any(
+        lbl and "ec2:DescribeVpcs" in lbl
+        for _, _, lbl in seen
+    )
+    assert any(v.get("id") == "vpc-1" for v in state.INVENTORY.get("vpcs") or [])
+    assert any(v.get("id") == "vpc-2" for v in state.INVENTORY.get("vpcs") or [])
+
+
+def test_pagination_cap_named_in_markdown_and_pdf(tmp_path) -> None:
+    from aws_diagnostics_mcp.present import _incomplete_scan_message, _pagination_cap_labels
+    from aws_diagnostics_mcp.tools.report_pdf import _incomplete_scan_plain
+
+    errs = [
+        "us-east-1 ec2:DescribeSnapshots: results truncated at pagination cap (1 pages / 1 items); scan incomplete"
+    ]
+    assert _pagination_cap_labels(errs) == ["us-east-1 ec2:DescribeSnapshots"]
+    msg = _incomplete_scan_message({"errors": errs, "errors_total": 1})
+    assert msg is not None
+    assert "Pagination cap hit for us-east-1 ec2:DescribeSnapshots" in msg
+    pdf_msg = _incomplete_scan_plain({"errors": errs, "errors_total": 1})
+    assert pdf_msg is not None
+    assert "Pagination cap hit for us-east-1 ec2:DescribeSnapshots" in pdf_msg
+
+
+def test_report_dashboard_keeps_medium_low_and_savings() -> None:
+    from pathlib import Path
+    from aws_diagnostics_mcp import present as present_mod
+
+    html = (Path(present_mod.__file__).resolve().parent / "ui" / "dashboard.html").read_text()
+    # Both Medium/Low and Est. monthly savings must appear in renderReport.
+    idx = html.find("function renderReport")
+    chunk = html[idx: idx + 1200]
+    assert 'kpiBox("Medium / Low"' in chunk
+    assert "Est. monthly savings" in chunk
+    assert "savingsLabel" in chunk

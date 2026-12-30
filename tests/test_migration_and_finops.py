@@ -1708,3 +1708,181 @@ def test_paginate_records_incomplete_check_with_service_action(monkeypatch: pyte
     assert "us-east-1 ec2:DescribeSnapshots" in errs[0]
     assert "truncated" in errs[0].lower()
     assert "incomplete" in errs[0].lower()
+
+
+def test_eip_denied_in_one_of_two_regions_partial_or_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DescribeAddresses denied in one of two regions → savings not complete."""
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
+    from aws_diagnostics_mcp.tools.report import build_report, to_markdown
+
+    _seed_inventory(
+        ec2_instances=[], ebs_volumes=[], rds_instances=[],
+        regions_scanned=["us-east-1", "us-west-2"],
+    )
+    clients = _finops_base_clients()
+
+    def _describe_addresses():
+        # Bound per-call via side_effect list below.
+        pass
+
+    # First region ok (empty), second denied — use a counter via side_effect.
+    responses = [
+        {"Addresses": []},
+        _client_error(),
+    ]
+    clients["ec2"].describe_addresses.side_effect = responses
+    # Connection returns same ec2 mock for both regions — side_effect advances.
+    _mock_connection(monkeypatch, clients)
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+    out = finops_cost_auditor()
+    assert out["savings_checks_complete"] is False
+    assert "idle_elastic_ips" in out["unavailable_checks"]
+    assert out["waste_status"]["idle_elastic_ips"] == "partial"
+    assert out["waste"]["idle_elastic_ips"] == 0
+    assert out["savings_status"] == "unavailable"  # no priced findings
+    assert out["estimated_monthly_savings_usd"] is None
+    md = present.markdown_for("finops", out)
+    assert "unavailable" in md.lower()
+    assert "at least 0" in md or "idle EIPs: **at least 0**" in md
+    sc = present.present_tool_result("finops", out).structuredContent
+    assert sc["kpis"]["estimated_monthly_savings_usd"] is None
+    rep = build_report()
+    assert rep["savings_status"] == "unavailable"
+    assert "unavailable" in to_markdown(rep, "https://example.test/call").lower()
+
+
+def test_classic_lb_only_denied_marks_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_inventory(ec2_instances=[], ebs_volumes=[], rds_instances=[], regions_scanned=["us-east-1"])
+    clients = _finops_base_clients()
+    _mock_connection(monkeypatch, clients)
+
+    def _paginate(client, operation, result_key, **kwargs):
+        label = kwargs.get("incomplete_check_label") or ""
+        if result_key == "LoadBalancerDescriptions":
+            # Classic denied
+            raise _client_error()
+        if result_key == "LoadBalancers":
+            return []  # v2 ok empty
+        return []
+
+    # safe_call catches exceptions from paginate — need side_effect via safe path.
+    # Instead mark classic paginate returning None through safe_call by raising.
+    from botocore.exceptions import ClientError
+
+    def _paginate2(client, operation, result_key, **kwargs):
+        if result_key == "LoadBalancerDescriptions":
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "DescribeLoadBalancers")
+        return []
+
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", _paginate2)
+    out = finops_cost_auditor()
+    assert out["savings_checks_complete"] is False
+    assert "idle_classic_load_balancers" in out["unavailable_checks"] or "idle_load_balancers" in out["unavailable_checks"]
+    assert out["savings_status"] == "unavailable"
+    assert out["estimated_monthly_savings_usd"] is None
+    assert out["waste_status"]["idle_load_balancers"] in {"partial", "unavailable"}
+
+
+def test_co_denied_one_region_at_least_40(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """CO denied in one region, $40 in another → partial at least $40 across formats."""
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
+    from aws_diagnostics_mcp.tools.report import build_report, to_markdown, to_pdf
+
+    _seed_inventory(
+        ec2_instances=[], ebs_volumes=[], rds_instances=[],
+        regions_scanned=["us-east-1", "eu-west-1"],
+    )
+    call_regions: list[str | None] = []
+
+    class TrackingConn:
+        account_id = "123456789012"
+
+        def client(self, service, region=None):
+            if service == "compute-optimizer":
+                call_regions.append(region)
+                m = MagicMock()
+                if region == "eu-west-1":
+                    m.get_ec2_instance_recommendations.side_effect = _client_error()
+                else:
+                    m.get_ec2_instance_recommendations.return_value = {
+                        "instanceRecommendations": [{
+                            "instanceArn": "arn:aws:ec2:us-east-1:123456789012:instance/i-co40",
+                            "currentInstanceType": "m5.xlarge",
+                            "finding": "OVER_PROVISIONED",
+                            "recommendationOptions": [{
+                                "instanceType": "m5.large",
+                                "savingsOpportunity": {"estimatedMonthlySavings": {"value": 40.0}},
+                            }],
+                        }]
+                    }
+                return m
+            base = _finops_base_clients()
+            return base.get(service, MagicMock())
+
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.get_connection", lambda: TrackingConn())
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+    out = finops_cost_auditor()
+    assert out["savings_status"] == "partial"
+    assert out["estimated_monthly_savings_usd"] == 40.0
+    assert "compute_optimizer_rightsizing" in out["unavailable_checks"]
+    md = present.markdown_for("finops", out)
+    assert "at least $40.00/mo" in md
+    sc = present.present_tool_result("finops", out).structuredContent
+    assert sc["savings_status"] == "partial"
+    assert sc["kpis"]["estimated_monthly_savings_usd"] == 40.0
+    rep = build_report()
+    assert rep["savings_status"] == "partial"
+    assert rep["estimated_monthly_savings_usd"] == 40.0
+    assert "at least $40.00/month" in to_markdown(rep, "https://example.test/call")
+    to_pdf(rep, "https://example.test/call", tmp_path / "co40.pdf")
+    assert (tmp_path / "co40.pdf").stat().st_size > 500
+
+
+def test_co_page_fail_after_first_marks_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_inventory(ec2_instances=[], ebs_volumes=[], rds_instances=[], regions_scanned=["us-east-1"])
+    co = MagicMock()
+    co.get_ec2_instance_recommendations.side_effect = [
+        {
+            "instanceRecommendations": [{
+                "instanceArn": "arn:aws:ec2:us-east-1:123456789012:instance/i-page1ok",
+                "currentInstanceType": "m5.xlarge",
+                "finding": "OVER_PROVISIONED",
+                "recommendationOptions": [{
+                    "instanceType": "m5.large",
+                    "savingsOpportunity": {"estimatedMonthlySavings": {"value": 12.0}},
+                }],
+            }],
+            "nextToken": "page-2",
+        },
+        _client_error("Throttling"),
+    ]
+    _mock_connection(monkeypatch, _finops_base_clients(co=co))
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+    out = finops_cost_auditor()
+    assert out["savings_status"] == "partial"
+    assert out["estimated_monthly_savings_usd"] == 12.0
+    assert "compute_optimizer_rightsizing" in out["unavailable_checks"]
+    assert any("pagination stopped" in e.lower() or "incomplete" in e.lower() for e in out["errors"])
+
+
+def test_successful_rerun_clears_unavailable_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Failed run then clean rerun must restore complete $0 (no sticky unavailable)."""
+    _seed_inventory(ec2_instances=[], ebs_volumes=[], rds_instances=[])
+    clients = _finops_base_clients()
+    clients["ec2"].describe_addresses.side_effect = _client_error()
+    _mock_connection(monkeypatch, clients)
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+    bad = finops_cost_auditor()
+    assert bad["savings_status"] == "unavailable"
+    assert bad["estimated_monthly_savings_usd"] is None
+
+    # Rerun with healthy clients — must clear.
+    clients2 = _finops_base_clients()
+    _mock_connection(monkeypatch, clients2)
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+    good = finops_cost_auditor()
+    assert good["savings_status"] == "complete"
+    assert good["estimated_monthly_savings_usd"] == 0.0
+    assert good["savings_checks_complete"] is True
+    assert good["waste"]["idle_elastic_ips"] == 0
+    assert good["waste_status"]["idle_elastic_ips"] == "complete"

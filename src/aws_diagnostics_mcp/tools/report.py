@@ -43,20 +43,21 @@ def _report_savings(findings: list[Finding]) -> tuple[float | None, float | None
     """
     monthly = _monthly_savings(findings)
     finops = state.RESULTS.get("finops_cost_auditor")
-    if finops is None:
+    cost = state.RESULTS.get("cost_analyzer")
+    incomplete = False
+    if finops is not None:
+        f_status = str(finops.summary.get("savings_status") or "")
+        if finops.summary.get("savings_checks_complete") is False or f_status in {"unavailable", "partial"}:
+            incomplete = True
+    if cost is not None:
+        c_status = str(cost.summary.get("savings_status") or "")
+        if cost.summary.get("savings_checks_complete") is False or c_status in {"unavailable", "partial"}:
+            incomplete = True
+    if not incomplete:
         return monthly, round(monthly * 12, 2), "complete", True
-    status = str(finops.summary.get("savings_status") or "")
-    complete = finops.summary.get("savings_checks_complete")
-    if complete is False or status in {"unavailable", "partial"}:
-        # Cross-tool sum includes cost_analyzer dollars even when FinOps checks failed.
-        finops_monthly = finops.summary.get("estimated_monthly_savings_usd")
-        known = monthly
-        if known <= 0 and isinstance(finops_monthly, (int, float)) and finops_monthly > 0:
-            known = float(finops_monthly)
-        if known <= 0:
-            return None, None, "unavailable", False
-        return known, round(known * 12, 2), "partial", False
-    return monthly, round(monthly * 12, 2), "complete", True
+    if monthly <= 0:
+        return None, None, "unavailable", False
+    return monthly, round(monthly * 12, 2), "partial", False
 
 
 def _severity_counts(findings: list[Finding]) -> dict[str, int]:
@@ -190,6 +191,14 @@ def to_markdown(rep: dict[str, Any], link: str) -> str:
     if err_total > 0:
         unit = "error" if err_total == 1 else "errors"
         notice = f"Some checks could not be completed ({err_total} {unit})."
+        try:
+            from ..present import _pagination_cap_labels
+
+            caps = _pagination_cap_labels(rep.get("errors") or [])
+            if caps:
+                notice += " Pagination cap hit for " + ", ".join(caps) + "."
+        except Exception:
+            pass
         if err_truncated:
             notice += " Error list shortened."
         lines += [f"**Note:** {notice}", ""]

@@ -143,7 +143,7 @@ def _refresh_tool_savings_summary(tool: str) -> None:
     if result is None:
         return
     monthly = round(sum(f.estimated_monthly_savings_usd for f in result.findings), 2)
-    if tool == "finops_cost_auditor":
+    if tool in {"finops_cost_auditor", "cost_analyzer"}:
         complete = result.summary.get("savings_checks_complete") is not False
         if not complete and monthly <= 0:
             # Preserve unavailable — never rewrite a failed check into a fake $0.

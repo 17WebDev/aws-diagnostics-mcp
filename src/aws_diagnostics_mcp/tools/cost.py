@@ -49,12 +49,12 @@ def _avg_cpu(conn, region: str, namespace: str, dim_name: str, dim_value: str, d
 
 
 # Smallest practical on-demand size token per RDS instance-family prefix.
+# Sourced from AWS RDS DB instance class docs (no db.t4g.nano — floor is micro).
 # Families without a micro/small start at ``large`` (e.g. db.m5.large).
-# t4g includes ``nano`` (smaller than micro).
 _RDS_FAMILY_SMALLEST_SIZE: dict[str, str] = {
     "t2": "micro",
     "t3": "micro",
-    "t4g": "nano",
+    "t4g": "micro",
     "m1": "small",
     "m2": "xlarge",
     "m3": "medium",
@@ -100,8 +100,8 @@ def _is_smallest_practical_rds_class(class_name: Any) -> bool:
     """True when downsizing advice should be skipped.
 
     Skips Aurora/Serverless classes, the smallest class for known families
-    (e.g. db.t4g.nano, db.m5.large), and any class whose size token is already
-    a floor size for an unknown family (no smaller practical step).
+    (e.g. db.t4g.micro, db.m5.large), and any class whose size token is already
+    at or below the family floor (no smaller practical step).
     """
     c = str(class_name or "").lower().strip()
     if not c:
@@ -115,11 +115,22 @@ def _is_smallest_practical_rds_class(class_name: Any) -> bool:
         return c in _RDS_FLOOR_SIZES or c.endswith("micro") or c.endswith("nano")
     family, _, size = c.rpartition(".")
     family = family.split("-", 1)[0]  # drop capacity-variant suffixes like m5-metal
-    if size == "nano":
-        return True
+    # Size order for "at or below floor" comparisons within a family.
+    _SIZE_RANK = {
+        "nano": 0, "micro": 1, "small": 2, "medium": 3, "large": 4,
+        "xlarge": 5, "2xlarge": 6, "4xlarge": 7, "8xlarge": 8,
+        "12xlarge": 9, "16xlarge": 10, "24xlarge": 11, "32xlarge": 12,
+    }
     smallest = _RDS_FAMILY_SMALLEST_SIZE.get(family)
     if smallest is not None:
-        return size == smallest
+        if size == smallest:
+            return True
+        # Anything at or below the documented floor (e.g. fictional nano under micro).
+        s_rank = _SIZE_RANK.get(size)
+        f_rank = _SIZE_RANK.get(smallest)
+        if s_rank is not None and f_rank is not None and s_rank <= f_rank:
+            return True
+        return False
     # Unknown family: skip when already on a floor size (no smaller step to suggest).
     return size in {"nano", "micro"}
 
@@ -150,6 +161,10 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
     findings = result.findings
     now = datetime.now(timezone.utc)
 
+    savings_check_failures = 0
+    idle_ec2_checks = 0
+    idle_ec2_ok = 0
+
     for i in inv.get("ec2_instances", []):
         price = EC2_MONTHLY.get(i.get("type", ""), 0.0)
         if i.get("state") == "stopped":
@@ -168,8 +183,13 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
                     recommendation="Snapshot and terminate instances that are no longer needed.",
                 ))
         elif i.get("state") == "running":
+            idle_ec2_checks += 1
             cpu = safe_call(errs, f"{i['region']} cloudwatch:GetMetricStatistics", _avg_cpu, conn, i["region"], "AWS/EC2", "InstanceId", i["id"])
-            if cpu is not None and cpu < idle_cpu_threshold:
+            if cpu is None:
+                savings_check_failures += 1
+                continue
+            idle_ec2_ok += 1
+            if cpu < idle_cpu_threshold:
                 i_id = sanitize_untrusted(i["id"], mark=False)
                 findings.append(Finding(
                     id=f"cost-ec2-idle-{sanitize_id_component(i['id'])}", tool="cost_analyzer", category="idle_compute",
@@ -200,7 +220,10 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
             # Already on the smallest practical class — do not suggest downsizing.
             continue
         cpu = safe_call(errs, f"{db['region']} cloudwatch:GetMetricStatistics", _avg_cpu, conn, db["region"], "AWS/RDS", "DBInstanceIdentifier", db["id"])
-        if cpu is not None and cpu < idle_cpu_threshold:
+        if cpu is None:
+            savings_check_failures += 1
+            continue
+        if cpu < idle_cpu_threshold:
             db_id = sanitize_untrusted(db["id"], mark=False)
             findings.append(Finding(
                 id=f"cost-rds-oversized-{sanitize_id_component(db['id'])}", tool="cost_analyzer", category="oversized_database",
@@ -241,20 +264,30 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
             errs.extend(ce_primary_errs)
     if resp:
         months = []
-        for period in resp.get("ResultsByTime", []):
+        # Null ResultsByTime must not crash — treat as empty spend months.
+        for period in resp.get("ResultsByTime") or []:
+            if not isinstance(period, dict):
+                continue
             net = 0.0
             gross = 0.0
             refunds = 0.0
             credits = 0.0
             by_service: dict[str, float] = {}
             adjustments: list[dict[str, Any]] = []
-            for g in period.get("Groups", []):
-                keys = g["Keys"]
+            for g in period.get("Groups") or []:
+                if not isinstance(g, dict):
+                    continue
+                keys = g.get("Keys") or []
+                if not keys:
+                    continue
                 # Aggregate on the raw CE key so totals stay exact; sanitize for output.
                 service_raw = str(keys[0])
                 service = sanitize_untrusted(service_raw, mark=False)
                 record_type = keys[1] if len(keys) > 1 else ""
-                amt = float(g["Metrics"]["UnblendedCost"]["Amount"])
+                try:
+                    amt = float(((g.get("Metrics") or {}).get("UnblendedCost") or {}).get("Amount") or 0)
+                except (TypeError, ValueError):
+                    amt = 0.0
                 net += amt
                 kind = str(record_type).lower()
                 if kind in ("refund", "credit") or (not record_type and amt < 0):
@@ -303,10 +336,31 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
             ))
 
     monthly_savings = round(sum(f.estimated_monthly_savings_usd for f in findings), 2)
+    priced = [f for f in findings if f.estimated_monthly_savings_usd > 0]
+    # CloudWatch failures for idle EC2 / oversized RDS gate savings completeness.
+    savings_complete = savings_check_failures == 0
+    if not savings_complete and not priced:
+        savings_status = "unavailable"
+        savings_value: float | None = None
+        annual_value: float | None = None
+    elif not savings_complete and priced:
+        savings_status = "partial"
+        savings_value = monthly_savings
+        annual_value = round(monthly_savings * 12, 2)
+    else:
+        savings_status = "complete"
+        savings_value = monthly_savings
+        annual_value = round(monthly_savings * 12, 2)
+    unavailable_checks: list[str] = []
+    if savings_check_failures:
+        unavailable_checks.append("cloudwatch_idle_metrics")
     result.summary = {
         "findings_count": len(findings),
-        "estimated_monthly_savings_usd": monthly_savings,
-        "estimated_annual_savings_usd": round(monthly_savings * 12, 2),
+        "estimated_monthly_savings_usd": savings_value,
+        "estimated_annual_savings_usd": annual_value,
+        "savings_checks_complete": savings_complete,
+        "savings_status": savings_status,
+        "unavailable_checks": unavailable_checks,
         "savings_note": "Estimates use approximate on-demand list prices; RDS rightsizing savings are not priced.",
         "spend": spend,
     }
