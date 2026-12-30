@@ -14,6 +14,7 @@ from typing import Any
 
 from .. import __version__, state
 from ..models import SEVERITY_ORDER, Finding
+from ..savings_dedupe import sync_cross_tool_savings
 from ..untrusted import sanitize_error_list, sanitize_finding_fields, sanitize_finding_text
 
 BOOK_URL = "https://www.oneseventech.com/call"
@@ -54,6 +55,7 @@ def _top_findings(findings: list[Finding], limit: int = _TOP_FINDINGS_LIMIT) -> 
 
 
 def build_report() -> dict[str, Any]:
+    sync_cross_tool_savings()
     findings = sorted(state.all_findings(), key=lambda f: SEVERITY_ORDER.index(f.severity))
     inv_summary = state.RESULTS.get("connect_and_inventory")
     monthly = _monthly_savings(findings)

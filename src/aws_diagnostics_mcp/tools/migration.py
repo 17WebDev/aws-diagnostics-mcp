@@ -125,12 +125,15 @@ def migration_readiness_assessor(
     context = _normalize_workload_context(workload_context)
     result = ToolResult(tool="migration_readiness_assessor")
     findings = result.findings
-    # This assessment reads the inventory, so failed inventory calls make it incomplete too.
-    # They stay out of result.errors so the report counts each failure once.
-    errs: list[str] = []
+    # Assessment gaps (empty VPC / IAM) go into result.errors so build_report counts them.
+    # Inventory API failures stay only on connect_and_inventory (no double-count) but are
+    # still echoed to the caller and used for readiness capping.
+    assessment_errors = result.errors
+    inv_errors: list[str] = []
     inv_result = state.RESULTS.get("connect_and_inventory")
     if inv_result is not None:
-        errs.extend(sanitize_error_list(inv_result.errors, limit=len(inv_result.errors)))
+        inv_errors.extend(sanitize_error_list(inv_result.errors, limit=len(inv_result.errors)))
+    errs = assessment_errors  # append assessment gaps here; return merges inv_errors
 
     ec2 = inv.get("ec2_instances") or []
     rds = inv.get("rds_instances") or []
@@ -350,7 +353,7 @@ def migration_readiness_assessor(
     score = max(0, min(100, score))
 
     # Incomplete inventory, missing foundations, or on-prem blockers must never read as "ready".
-    if errs or foundation_blocked or context["on_prem_blockers"]:
+    if assessment_errors or inv_errors or foundation_blocked or context["on_prem_blockers"]:
         score = min(score, _NEEDS_WORK_CAP)
 
     modernization_opportunities = [
@@ -388,9 +391,11 @@ def migration_readiness_assessor(
         "modernization_opportunities": modernization_opportunities[:25],
     }
     state.save_result(result)
+    # Caller sees assessment gaps + inventory errors; report only counts result.errors
+    # (assessment) plus inventory's own errors once.
     return {
         **result.summary,
         "findings": [f.model_dump(mode="json") for f in findings],
-        "errors": errs,
+        "errors": list(assessment_errors) + list(inv_errors),
         "next_step": "Run finops_cost_auditor.",
     }

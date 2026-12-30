@@ -209,6 +209,22 @@ aws cloudformation deploy \
 
 The role only allows describe, list, and get calls. It cannot create, change, or delete anything in the account. The trust policy always includes a `sts:ExternalId` condition so the role cannot be assumed without the shared secret (confused-deputy mitigation). Delete the stack at any time to revoke access.
 
+### Extra FinOps IAM actions
+
+These nine read-only actions were added for `finops_cost_auditor` and appear in both [`iam/read-only-policy.json`](iam/read-only-policy.json) and [`iam/cloudformation-readonly-role.yaml`](iam/cloudformation-readonly-role.yaml):
+
+- `ec2:DescribeAddresses`
+- `ec2:DescribeSnapshots`
+- `elasticloadbalancing:DescribeLoadBalancers`
+- `ce:GetReservationCoverage`
+- `ce:GetReservationUtilization`
+- `ce:GetSavingsPlansCoverage`
+- `ce:GetSavingsPlansUtilization`
+- `budgets:DescribeBudgets`
+- `compute-optimizer:GetEC2InstanceRecommendations`
+
+The AssumeRole session policy keeps `ce:Get*` and `compute-optimizer:Get*` wildcards. Expanding them to the specific Cost Explorer / Compute Optimizer actions used (duplicated in the Deny `NotAction` list) exceeds the STS 2048-byte session-policy limit (~2199 bytes with ~1887 bytes today). The managed policy JSON above still lists each action explicitly.
+
 ## Privacy and trust
 
 - **Read-only.** Every AWS call is a describe/list/get action. The source is small and can be audited.

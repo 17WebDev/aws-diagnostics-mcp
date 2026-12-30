@@ -19,8 +19,9 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from .. import state
-from ..aws_client import get_connection, paginate, safe_call
+from ..aws_client import get_connection, max_pagination_pages, paginate, safe_call
 from ..models import Finding, Severity, ToolResult
+from ..savings_dedupe import cost_analyzer_priced_keys, resource_key, sync_cross_tool_savings
 from ..untrusted import sanitize_error_text, sanitize_id_component, sanitize_untrusted
 
 # Region parsed out of a Compute Optimizer ARN; anything else is dropped.
@@ -32,6 +33,11 @@ IDLE_LB_MONTHLY = 16.0
 OLD_SNAPSHOT_DAYS = 90
 STOPPED_DAYS_THRESHOLD = 7
 COST_ALLOCATION_TAGS = ("Owner", "Environment", "CostCenter", "Project", "Application")
+_CO_PAGE_SIZE = 50
+_ALREADY_COUNTED_NOTE = (
+    "Savings for this instance are already counted by cost_analyzer; "
+    "this rightsizing recommendation is informational only."
+)
 
 
 def _missing_cost_tags(tags: dict[str, str]) -> list[str]:
@@ -178,13 +184,13 @@ def finops_cost_auditor(
                 recommendation="Verify retention needs, then delete or lifecycle-expire aged snapshots.",
             ))
 
-        # Classic ELB
+        # Classic ELB (Marker / NextMarker — use the shared paginator).
         elb = conn.client("elb", region)
-        classic = safe_call(
+        classic_lbs = safe_call(
             errs, f"{region} elasticloadbalancing:DescribeLoadBalancers",
-            elb.describe_load_balancers,
-        )
-        for lb in (classic or {}).get("LoadBalancerDescriptions", []) or []:
+            paginate, elb, "describe_load_balancers", "LoadBalancerDescriptions",
+        ) or []
+        for lb in classic_lbs:
             name = lb.get("LoadBalancerName") or "unknown"
             instances = lb.get("Instances") or []
             if instances:
@@ -248,60 +254,104 @@ def finops_cost_auditor(
                     recommendation="Remove unused load balancers or consolidate listeners onto shared ALBs.",
                 ))
 
-    # --- Compute Optimizer rightsizing (optional) ---------------------------
-    co = conn.client("compute-optimizer", "us-east-1")
-    co_resp = safe_call(
-        errs, "compute-optimizer:GetEC2InstanceRecommendations",
-        co.get_ec2_instance_recommendations,
-        maxResults=50,
-    )
-    for rec in (co_resp or {}).get("instanceRecommendations", []) or []:
-        finding_code = (rec.get("finding") or "").upper()
-        if finding_code not in {"OVER_PROVISIONED", "UNDER_PROVISIONED"}:
-            continue
-        current = ((rec.get("currentInstanceType")) or "unknown")
-        options = rec.get("recommendationOptions") or []
-        recommended = (options[0].get("instanceType") if options else None) or "n/a"
-        savings = 0.0
-        if options:
-            sav = (options[0].get("savingsOpportunity") or {}).get("estimatedMonthlySavings") or {}
-            try:
-                savings = float(sav.get("value") or 0)
-            except (TypeError, ValueError):
+    # --- Compute Optimizer rightsizing (per scanned region, paginated) ------
+    priced_by_cost = cost_analyzer_priced_keys()
+    co_page_cap = max(1, max_pagination_pages())
+    for region in regions:
+        co = conn.client("compute-optimizer", region)
+        next_token: str | None = None
+        pages = 0
+        truncated = False
+        while pages < co_page_cap:
+            pages += 1
+            kwargs: dict[str, Any] = {"maxResults": _CO_PAGE_SIZE}
+            if next_token:
+                kwargs["nextToken"] = next_token
+            co_resp = safe_call(
+                errs, f"{region} compute-optimizer:GetEC2InstanceRecommendations",
+                co.get_ec2_instance_recommendations,
+                **kwargs,
+            )
+            if co_resp is None:
+                # Permission / not enrolled / unsupported → unavailable (not $0 savings).
+                break
+            for item_err in co_resp.get("errors") or []:
+                code = item_err.get("code") or item_err.get("errorCode") or "Error"
+                ident = item_err.get("identifier") or item_err.get("resourceId") or ""
+                msg = item_err.get("message") or ""
+                errs.append(sanitize_error_text(
+                    f"{region} compute-optimizer:GetEC2InstanceRecommendations item: "
+                    f"{code} {sanitize_untrusted(ident)} {sanitize_untrusted(msg)}"
+                ))
+            for rec in co_resp.get("instanceRecommendations") or []:
+                finding_code = (rec.get("finding") or "").upper()
+                if finding_code not in {"OVER_PROVISIONED", "UNDER_PROVISIONED"}:
+                    continue
+                current = ((rec.get("currentInstanceType")) or "unknown")
+                options = rec.get("recommendationOptions") or []
+                recommended = (options[0].get("instanceType") if options else None) or "n/a"
                 savings = 0.0
-        instance_arn = rec.get("instanceArn") or ""
-        instance_id = instance_arn.split("/")[-1] if "/" in instance_arn else instance_arn
-        region = None
-        if ":instance/" in instance_arn:
-            # arn:aws:ec2:region:acct:instance/i-...
-            parts = instance_arn.split(":")
-            region = parts[3] if len(parts) > 3 and _REGION_RE.fullmatch(parts[3]) else None
-        if finding_code == "OVER_PROVISIONED":
-            waste["underutilized_instances"] += 1
-        safe_resource = sanitize_untrusted(instance_id or current)
-        safe_current = sanitize_untrusted(current)
-        safe_recommended = sanitize_untrusted(recommended)
-        rightsizing.append({
-            "resource": safe_resource,
-            "region": region,
-            "current_type": safe_current,
-            "recommended_type": safe_recommended,
-            "finding": finding_code,
-            "source": "compute_optimizer",
-            "estimated_monthly_savings_usd": round(savings, 2),
-        })
-        findings.append(Finding(
-            id=f"finops-co-{sanitize_id_component(instance_id or current)}",
-            tool="finops_cost_auditor",
-            category="rightsizing",
-            severity=Severity.MEDIUM if finding_code == "OVER_PROVISIONED" else Severity.LOW,
-            title=f"Compute Optimizer: {finding_code.replace('_', ' ').title()} {safe_resource}",
-            detail=f"Current {safe_current} → recommended {safe_recommended}.",
-            resource=safe_resource,
-            region=region,
-            estimated_monthly_savings_usd=round(savings, 2),
-            recommendation="Validate performance, then apply the rightsizing recommendation in a change window.",
-        ))
+                if options:
+                    sav = (options[0].get("savingsOpportunity") or {}).get("estimatedMonthlySavings") or {}
+                    try:
+                        savings = float(sav.get("value") or 0)
+                    except (TypeError, ValueError):
+                        savings = 0.0
+                instance_arn = rec.get("instanceArn") or ""
+                instance_id = instance_arn.split("/")[-1] if "/" in instance_arn else instance_arn
+                rec_region = region
+                if ":instance/" in instance_arn:
+                    parts = instance_arn.split(":")
+                    if len(parts) > 3 and _REGION_RE.fullmatch(parts[3]):
+                        rec_region = parts[3]
+                if finding_code == "OVER_PROVISIONED":
+                    waste["underutilized_instances"] += 1
+                safe_resource = sanitize_untrusted(instance_id or current)
+                safe_current = sanitize_untrusted(current)
+                safe_recommended = sanitize_untrusted(recommended)
+                already = resource_key(safe_resource) in priced_by_cost
+                priced = 0.0 if already else round(savings, 2)
+                detail = f"Current {safe_current} → recommended {safe_recommended}."
+                recommendation = (
+                    "Validate performance, then apply the rightsizing recommendation in a change window."
+                )
+                if already:
+                    detail = f"{detail} {_ALREADY_COUNTED_NOTE}"
+                    recommendation = f"{recommendation} {_ALREADY_COUNTED_NOTE}"
+                rightsizing.append({
+                    "resource": safe_resource,
+                    "region": rec_region,
+                    "current_type": safe_current,
+                    "recommended_type": safe_recommended,
+                    "finding": finding_code,
+                    "source": "compute_optimizer",
+                    "estimated_monthly_savings_usd": priced,
+                    "compute_optimizer_monthly_savings_usd": round(savings, 2),
+                    "savings_counted_elsewhere": already,
+                })
+                findings.append(Finding(
+                    id=f"finops-co-{sanitize_id_component(instance_id or current)}",
+                    tool="finops_cost_auditor",
+                    category="rightsizing",
+                    severity=Severity.MEDIUM if finding_code == "OVER_PROVISIONED" else Severity.LOW,
+                    title=f"Compute Optimizer: {finding_code.replace('_', ' ').title()} {safe_resource}",
+                    detail=detail,
+                    resource=safe_resource,
+                    region=rec_region,
+                    estimated_monthly_savings_usd=priced,
+                    recommendation=recommendation,
+                ))
+            next_token = co_resp.get("nextToken") or None
+            if not next_token:
+                break
+        else:
+            truncated = bool(next_token)
+        if truncated:
+            errs.append(sanitize_error_text(
+                f"{region} compute-optimizer:GetEC2InstanceRecommendations: "
+                f"results truncated after {co_page_cap} pages "
+                f"({co_page_cap * _CO_PAGE_SIZE} max recommendations); scan incomplete"
+            ))
 
     # --- Savings Plans & RI coverage (Cost Explorer) ------------------------
     ce = conn.client("ce", "us-east-1")
@@ -407,11 +457,15 @@ def finops_cost_auditor(
             detail="Committed SP spend is not fully utilized.",
             recommendation="Reduce commitment or broaden eligible usage before the next renewal.",
         ))
-    if (
+    ri_cov_denied = (
         commitment["reservation_coverage_pct"] is None
-        and commitment["savings_plans_coverage_pct"] is None
-        and any("ce:Get" in e for e in errs)
-    ):
+        and any("ce:GetReservationCoverage" in e for e in errs)
+    )
+    sp_cov_denied = (
+        commitment["savings_plans_coverage_pct"] is None
+        and any("ce:GetSavingsPlansCoverage" in e for e in errs)
+    )
+    if ri_cov_denied and sp_cov_denied:
         findings.append(Finding(
             id="finops-ce-commitment-unavailable",
             tool="finops_cost_auditor",
@@ -419,7 +473,27 @@ def finops_cost_auditor(
             severity=Severity.INFO,
             title="Savings Plans / RI coverage data unavailable",
             detail="Cost Explorer commitment APIs were not accessible; waste and rightsizing checks still ran.",
-            recommendation="Grant ce:GetReservation* and ce:GetSavingsPlans* (or ce:Get*) on the read-only role.",
+            recommendation="Grant ce:GetReservationCoverage and ce:GetSavingsPlansCoverage on the read-only role.",
+        ))
+    elif ri_cov_denied:
+        findings.append(Finding(
+            id="finops-ce-ri-coverage-unavailable",
+            tool="finops_cost_auditor",
+            category="commitment_discounts",
+            severity=Severity.INFO,
+            title="Reserved Instance coverage data unavailable",
+            detail="ce:GetReservationCoverage was denied or failed; Savings Plans coverage may still be present.",
+            recommendation="Grant ce:GetReservationCoverage on the read-only role.",
+        ))
+    elif sp_cov_denied:
+        findings.append(Finding(
+            id="finops-ce-sp-coverage-unavailable",
+            tool="finops_cost_auditor",
+            category="commitment_discounts",
+            severity=Severity.INFO,
+            title="Savings Plans coverage data unavailable",
+            detail="ce:GetSavingsPlansCoverage was denied or failed; Reserved Instance coverage may still be present.",
+            recommendation="Grant ce:GetSavingsPlansCoverage on the read-only role.",
         ))
 
     # --- FinOps governance: budgets + tagging -------------------------------
@@ -492,7 +566,8 @@ def finops_cost_auditor(
         "savings_note": (
             "Estimates use approximate on-demand list prices and Compute Optimizer figures when available; "
             "directional only. Unattached EBS / stopped / CloudWatch-idle EC2 dollars are owned by "
-            "cost_analyzer to avoid double-counting in the report."
+            "cost_analyzer; overlapping Compute Optimizer rightsizing dollars are zeroed when that "
+            "instance was already priced so report totals never double-count."
         ),
         "waste": waste,
         "rightsizing_opportunities": rightsizing[:25],
@@ -501,9 +576,11 @@ def finops_cost_auditor(
         "prioritized_savings": prioritized_savings,
     }
     state.save_result(result)
+    sync_cross_tool_savings()
+    result = state.RESULTS["finops_cost_auditor"]
     return {
         **result.summary,
-        "findings": [f.model_dump(mode="json") for f in findings],
-        "errors": errs,
+        "findings": [f.model_dump(mode="json") for f in result.findings],
+        "errors": result.errors,
         "next_step": "Run report_generator.",
     }

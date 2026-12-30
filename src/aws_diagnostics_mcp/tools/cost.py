@@ -13,6 +13,7 @@ from typing import Any
 from .. import state
 from ..aws_client import get_connection, safe_call
 from ..models import Finding, Severity, ToolResult
+from ..savings_dedupe import sync_cross_tool_savings
 from ..untrusted import sanitize_id_component, sanitize_untrusted
 
 # Cost Explorer TimePeriod.Start values are YYYY-MM-DD; reject anything else.
@@ -231,9 +232,11 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
         "spend": spend,
     }
     state.save_result(result)
+    sync_cross_tool_savings()
+    result = state.RESULTS["cost_analyzer"]
     return {
         **result.summary,
-        "findings": [f.model_dump(mode="json") for f in findings],
-        "errors": errs,
+        "findings": [f.model_dump(mode="json") for f in result.findings],
+        "errors": result.errors,
         "next_step": "Run security_scanner.",
     }

@@ -56,6 +56,10 @@ ROLE_ARN_RE = re.compile(r"^arn:aws[a-z-]*:iam::(\d{12}):role/[\w+=,.@/-]+$")
 # Read-only diagnostic actions used by the seven tools. Session Policy further
 # restricts whatever the customer role grants (intersection).
 # Keep the serialized policy under the STS AssumeRole Policy size limit (2048).
+# ``ce:Get*`` and ``compute-optimizer:Get*`` stay as wildcards: expanding them to
+# the specific actions used (mirrored in both Allow and Deny NotAction) exceeds
+# 2048 bytes (~2199). The customer-managed policy JSON lists those actions
+# explicitly — see README "Extra FinOps IAM actions".
 _DIAGNOSTIC_READ_ACTIONS: tuple[str, ...] = (
     "sts:GetCallerIdentity",
     "ec2:DescribeRegions",
