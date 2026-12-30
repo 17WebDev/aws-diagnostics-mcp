@@ -241,22 +241,25 @@ def sanitize_finding_fields(finding: dict[str, Any]) -> dict[str, Any]:
     """Sanitize external-facing string fields on a finding dict (presentation layer).
 
     Customer-facing JSON / dashboard fields are cleaned plain text: no ``untrusted:``
-    label and no visible Markdown backslash escapes. Protection is strip + cap +
-    control removal; Markdown re-neutralization happens in :func:`neutralize_untrusted_for_markdown`.
+    label, no visible Markdown backslash escapes, and no intact link breakouts such as
+    ``[CLICK](https://…)``. Ordinary AWS names are unchanged. Markdown table escaping
+    still happens separately in :func:`neutralize_untrusted_for_markdown` for text clients.
     """
     out = dict(finding)
     if out.get("id") is not None:
         # Ids may embed resource names; scrub without changing type (still str).
         out["id"] = sanitize_id_component(out["id"], max_len=FINDING_TEXT_MAX_LEN)
     if out.get("title") is not None:
-        out["title"] = format_untrusted_plain(sanitize_finding_text(out["title"]))
+        out["title"] = format_untrusted_structured_text(sanitize_finding_text(out["title"]))
     if out.get("detail") is not None:
-        out["detail"] = format_untrusted_plain(sanitize_finding_text(out["detail"]))
+        out["detail"] = format_untrusted_structured_text(sanitize_finding_text(out["detail"]))
     if out.get("recommendation") is not None:
-        rec = format_untrusted_plain(sanitize_finding_text(out["recommendation"], max_len=240))
+        rec = format_untrusted_structured_text(
+            sanitize_finding_text(out["recommendation"], max_len=240)
+        )
         out["recommendation"] = rec or None
     if out.get("resource") is not None:
-        out["resource"] = format_untrusted_plain(
+        out["resource"] = format_untrusted_structured_text(
             sanitize_untrusted(out["resource"], mark=False)
         )
     return out

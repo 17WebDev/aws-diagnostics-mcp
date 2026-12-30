@@ -48,10 +48,67 @@ def _avg_cpu(conn, region: str, namespace: str, dim_name: str, dim_value: str, d
     return sum(p["Average"] for p in pts) / len(pts)
 
 
+# Smallest practical on-demand size token per RDS instance-family prefix.
+# Families without a micro/small start at ``large`` (e.g. db.m5.large).
+_RDS_FAMILY_SMALLEST_SIZE: dict[str, str] = {
+    "t2": "micro",
+    "t3": "micro",
+    "t4g": "micro",
+    "m1": "small",
+    "m2": "xlarge",
+    "m3": "medium",
+    "m4": "large",
+    "m5": "large",
+    "m5d": "large",
+    "m6g": "large",
+    "m6gd": "large",
+    "m6i": "large",
+    "m6id": "large",
+    "m6idn": "large",
+    "m6in": "large",
+    "m7g": "large",
+    "m7i": "large",
+    "c5": "large",
+    "c5d": "large",
+    "c6g": "large",
+    "c6gd": "large",
+    "c6i": "large",
+    "c7g": "large",
+    "r3": "large",
+    "r4": "large",
+    "r5": "large",
+    "r5d": "large",
+    "r5b": "large",
+    "r6g": "large",
+    "r6gd": "large",
+    "r6i": "large",
+    "r7g": "large",
+    "x1": "16xlarge",
+    "x1e": "xlarge",
+    "x2g": "large",
+    "x2iedn": "xlarge",
+    "x2idn": "16xlarge",
+    "z1d": "large",
+}
+
+
 def _is_smallest_practical_rds_class(class_name: Any) -> bool:
-    """True for the smallest common on-demand classes (e.g. db.t3.micro, db.t4g.micro)."""
+    """True when the instance is already on the smallest class for its family.
+
+    Covers burstable micros (db.t3.micro) and families whose floor is larger
+    (e.g. db.m5.large). Unknown families fall back to a ``.micro`` suffix check.
+    """
     c = str(class_name or "").lower().strip()
-    return c.endswith(".micro")
+    if c.startswith("db."):
+        c = c[3:]
+    if not c or "." not in c:
+        return c.endswith("micro") if c else False
+    family, _, size = c.rpartition(".")
+    family = family.split("-", 1)[0]  # drop capacity-variant suffixes like m5-metal
+    smallest = _RDS_FAMILY_SMALLEST_SIZE.get(family)
+    if smallest is None:
+        return size == "micro"
+    return size == smallest
 
 
 def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:

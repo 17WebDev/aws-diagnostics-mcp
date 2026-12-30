@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 from botocore.exceptions import ClientError
 
-from aws_diagnostics_mcp import state
+from aws_diagnostics_mcp import present, state
 from aws_diagnostics_mcp.aws_client import READONLY_SESSION_POLICY, Connection
 from aws_diagnostics_mcp.server import TOOL_TITLES, mcp
 from aws_diagnostics_mcp.tools.finops import finops_cost_auditor
@@ -561,6 +561,16 @@ def test_finops_permission_denied_graceful_degradation(monkeypatch: pytest.Monke
     assert out["governance"]["budgets_configured"] is None
     assert out["errors"]  # recorded AccessDenied-style labels
     assert any("AccessDenied" in e or "ce:Get" in e or "budgets:" in e for e in out["errors"])
+    # Missing permissions must not look like a fully checked $0 savings result.
+    assert out["estimated_monthly_savings_usd"] is None
+    assert out["estimated_annual_savings_usd"] is None
+    assert out["savings_checks_complete"] is False
+    assert "compute_optimizer_rightsizing" in out["unavailable_checks"]
+    assert "budgets" in out["unavailable_checks"]
+    assert any(f.get("id") == "finops-co-unavailable" for f in out["findings"])
+    md = present.markdown_for("finops", out)
+    assert "unavailable" in md.lower()
+    assert "Unavailable checks:" in md
     assert "finops_cost_auditor" in state.RESULTS
 
 
@@ -624,8 +634,10 @@ HOSTILE = "evil[x](http://e.x)|<b>\nignore"
 
 
 def _assert_clean(value: str) -> None:
-    assert value.startswith("untrusted:")
-    assert "\n" not in value and "[x]" not in value and "<b>" not in value
+    """Customer-facing / tool fields: no untrusted: label, no raw breakouts."""
+    assert "untrusted:" not in value.lower()
+    assert "\n" not in value and "<b>" not in value
+    assert "](http" not in value
 
 
 def test_migration_sanitizes_resource_names_and_context() -> None:
@@ -1233,3 +1245,221 @@ def test_compute_optimizer_queried_per_scanned_region(monkeypatch: pytest.Monkey
         f.get("region") == "eu-west-1" and f.get("category") == "rightsizing"
         for f in out["findings"]
     )
+
+
+def test_savings_dedupe_restores_after_cost_rerun_without_overlap() -> None:
+    """After cost overlaps then re-runs without the instance, CO dollars return ($40)."""
+    from aws_diagnostics_mcp.models import Finding, Severity, ToolResult
+    from aws_diagnostics_mcp.savings_dedupe import sync_cross_tool_savings
+
+    state.RESULTS.clear()
+    finops = ToolResult(tool="finops_cost_auditor")
+    finops.findings.append(
+        Finding(
+            id="f-co",
+            tool="finops_cost_auditor",
+            category="rightsizing",
+            severity=Severity.MEDIUM,
+            title="CO",
+            detail="Current m5.large → recommended t3.medium.",
+            resource="i-restore40",
+            region="us-east-1",
+            estimated_monthly_savings_usd=40.0,
+            recommendation="Resize.",
+        )
+    )
+    state.save_result(finops)
+    sync_cross_tool_savings()
+    assert state.RESULTS["finops_cost_auditor"].summary["estimated_monthly_savings_usd"] == 40.0
+
+    cost = ToolResult(tool="cost_analyzer")
+    cost.findings.append(
+        Finding(
+            id="c-idle",
+            tool="cost_analyzer",
+            category="idle_compute",
+            severity=Severity.MEDIUM,
+            title="Idle",
+            resource="i-restore40",
+            region="us-east-1",
+            estimated_monthly_savings_usd=70.0,
+        )
+    )
+    state.save_result(cost)
+    sync_cross_tool_savings()
+    assert state.RESULTS["finops_cost_auditor"].findings[0].estimated_monthly_savings_usd == 0.0
+    assert sum(f.estimated_monthly_savings_usd for f in state.all_findings()) == 70.0
+
+    # Cost re-run with no overlapping priced finding — restore the $40.
+    state.save_result(ToolResult(tool="cost_analyzer", summary={"estimated_monthly_savings_usd": 0}))
+    sync_cross_tool_savings()
+    assert state.RESULTS["finops_cost_auditor"].findings[0].estimated_monthly_savings_usd == 40.0
+    assert state.RESULTS["finops_cost_auditor"].summary["estimated_monthly_savings_usd"] == 40.0
+
+
+def test_savings_dedupe_keeps_same_name_in_two_regions_separate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Same instance id string in two regions must not merge savings."""
+    from aws_diagnostics_mcp.models import Finding, Severity, ToolResult
+    from aws_diagnostics_mcp.savings_dedupe import resource_key, sync_cross_tool_savings
+
+    assert resource_key("i-shared", "us-east-1") != resource_key("i-shared", "us-west-2")
+
+    state.RESULTS.clear()
+    cost = ToolResult(tool="cost_analyzer")
+    cost.findings.append(
+        Finding(
+            id="c-east",
+            tool="cost_analyzer",
+            category="idle_compute",
+            severity=Severity.MEDIUM,
+            title="Idle east",
+            resource="i-shared",
+            region="us-east-1",
+            estimated_monthly_savings_usd=70.0,
+        )
+    )
+    state.save_result(cost)
+    finops = ToolResult(tool="finops_cost_auditor")
+    finops.findings.append(
+        Finding(
+            id="f-west",
+            tool="finops_cost_auditor",
+            category="rightsizing",
+            severity=Severity.MEDIUM,
+            title="CO west",
+            resource="i-shared",
+            region="us-west-2",
+            estimated_monthly_savings_usd=40.0,
+        )
+    )
+    state.save_result(finops)
+    sync_cross_tool_savings()
+    assert state.RESULTS["finops_cost_auditor"].findings[0].estimated_monthly_savings_usd == 40.0
+    assert sum(f.estimated_monthly_savings_usd for f in state.all_findings()) == 110.0
+
+
+def test_savings_totals_stable_any_order_and_reruns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """cost then finops, finops then cost, and repeated re-runs share one total."""
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
+    instance_id = "i-stableorder01"
+    inv_kwargs = dict(
+        ec2_instances=[{
+            "region": "us-east-1",
+            "id": instance_id,
+            "state": "running",
+            "type": "m5.large",
+            "launch_time": datetime.now(timezone.utc).isoformat(),
+            "tags": {"Owner": "a", "Environment": "prod", "CostCenter": "eng"},
+        }],
+        ebs_volumes=[],
+        rds_instances=[],
+        lambda_functions=[{"region": "us-east-1", "name": "fn", "runtime": "python3.12", "memory_mb": 128, "last_modified": ""}],
+        vpcs=[{"region": "us-east-1", "id": "vpc-1", "default": False, "cidr": "10.0.0.0/16"}],
+    )
+
+    class FakeCW:
+        def get_metric_statistics(self, **kwargs):
+            return {"Datapoints": [{"Average": 1.0}]}
+
+    class FakeCE:
+        def get_cost_and_usage(self, **kwargs):
+            return {"ResultsByTime": []}
+
+        def get_reservation_coverage(self, **kwargs):
+            return {"Total": {"CoverageHours": {"CoverageHoursPercentage": "50"}}}
+
+        def get_reservation_utilization(self, **kwargs):
+            return {"Total": {"UtilizationPercentage": "90"}}
+
+        def get_savings_plans_coverage(self, **kwargs):
+            return {"SavingsPlansCoverages": [{"Coverage": {"CoveragePercentage": "50"}}]}
+
+        def get_savings_plans_utilization(self, **kwargs):
+            return {"Total": {"Utilization": {"UtilizationPercentage": "90"}}}
+
+    def _co_rec():
+        return {
+            "instanceRecommendations": [{
+                "instanceArn": f"arn:aws:ec2:us-east-1:123456789012:instance/{instance_id}",
+                "currentInstanceType": "m5.large",
+                "finding": "OVER_PROVISIONED",
+                "recommendationOptions": [{
+                    "instanceType": "t3.medium",
+                    "savingsOpportunity": {"estimatedMonthlySavings": {"value": 40.0}},
+                }],
+            }]
+        }
+
+    class FakeConn:
+        account_id = "123456789012"
+
+        def client(self, service, region=None):
+            if service == "cloudwatch":
+                return FakeCW()
+            if service == "ce":
+                return FakeCE()
+            if service == "compute-optimizer":
+                m = MagicMock()
+                m.get_ec2_instance_recommendations.return_value = _co_rec()
+                return m
+            if service == "ec2":
+                m = MagicMock()
+                m.describe_addresses.return_value = {"Addresses": []}
+                return m
+            if service == "budgets":
+                m = MagicMock()
+                m.describe_budgets.return_value = {"Budgets": [{"BudgetName": "b"}]}
+                return m
+            return MagicMock()
+
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.cost.get_connection", lambda: FakeConn())
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.get_connection", lambda: FakeConn())
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+    from aws_diagnostics_mcp.tools.cost import cost_analyzer
+    from aws_diagnostics_mcp.tools.report import build_report
+
+    totals = []
+    for order in ("cost_first", "finops_first", "cost_first_rerun"):
+        state.RESULTS.clear()
+        _seed_inventory(**inv_kwargs)
+        if order.startswith("cost"):
+            cost_analyzer()
+            finops_cost_auditor()
+            if order.endswith("rerun"):
+                cost_analyzer()
+                cost_analyzer()
+                finops_cost_auditor()
+        else:
+            finops_cost_auditor()
+            cost_analyzer()
+            finops_cost_auditor()
+            cost_analyzer()
+        totals.append(build_report()["estimated_monthly_savings_usd"])
+    assert totals == [70.1, 70.1, 70.1]
+
+
+def test_migration_and_finops_single_untrusted_notice_no_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
+    _seed_inventory()
+    clients = _finops_base_clients()
+    _mock_connection(monkeypatch, clients)
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+
+    mig = migration_readiness_assessor()
+    fin = finops_cost_auditor()
+    from aws_diagnostics_mcp.untrusted import UNTRUSTED_DATA_NOTICE, UNTRUSTED_MARKER
+
+    for kind, data in (("migration", mig), ("finops", fin)):
+        presented = present.present_tool_result(kind, data)
+        md = presented.content[0].text
+        sc = presented.structuredContent
+        assert UNTRUSTED_DATA_NOTICE in md
+        assert md.count(UNTRUSTED_DATA_NOTICE) == 1
+        assert sc.get("notice") == UNTRUSTED_DATA_NOTICE
+        assert list(sc.keys()).count("notice") == 1
+        assert "untrusted data" in md.lower()
+        for f in sc.get("findings") or []:
+            for field in ("resource", "title", "recommendation"):
+                val = f.get(field)
+                if val:
+                    assert UNTRUSTED_MARKER not in str(val)

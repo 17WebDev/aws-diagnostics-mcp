@@ -81,6 +81,7 @@ def build_report() -> dict[str, Any]:
         "generator": "OneSeven Tech AWS Diagnostics MCP",
         "demo_mode": demo,
         **({"demo_note": "[DEMO] Sample AWS audit — no live credentials used."} if demo else {}),
+        "notice": UNTRUSTED_DATA_NOTICE,
         "account_hash": state.INVENTORY.get("account_hash"),
         "tools_run": list(state.RESULTS.keys()),
         "inventory_summary": inv_summary.summary if inv_summary else {},

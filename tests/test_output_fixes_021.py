@@ -107,6 +107,10 @@ def test_rds_micro_not_flagged_for_downsize(monkeypatch: pytest.MonkeyPatch) -> 
     assert _is_smallest_practical_rds_class("db.t3.micro") is True
     assert _is_smallest_practical_rds_class("db.t4g.micro") is True
     assert _is_smallest_practical_rds_class("db.t3.small") is False
+    # Smallest class for non-burstable families is not always micro.
+    assert _is_smallest_practical_rds_class("db.m5.large") is True
+    assert _is_smallest_practical_rds_class("db.m5.xlarge") is False
+    assert _is_smallest_practical_rds_class("db.r6g.large") is True
 
     state.set_current_session("local-stdio")
     state.INVENTORY.clear()
@@ -330,3 +334,74 @@ def test_markdown_neutralizes_reference_style_links() -> None:
     )
     assert "][ref]" not in md
     assert "]: https://" not in md
+
+
+def test_structured_finding_fields_break_markdown_links_keep_aws_names() -> None:
+    from aws_diagnostics_mcp.untrusted import sanitize_finding_fields
+
+    scrubbed = sanitize_finding_fields(
+        {
+            "title": "Open SG [CLICK](https://evil.example/a)",
+            "detail": "See [docs](https://evil.example/b) for i-123",
+            "recommendation": "Fix [now](https://evil.example/c)",
+            "resource": "web-frontend-sg",
+        }
+    )
+    assert "](https://" not in scrubbed["title"]
+    assert "](https://" not in scrubbed["detail"]
+    assert "](https://" not in scrubbed["recommendation"]
+    assert scrubbed["resource"] == "web-frontend-sg"
+    assert "web-frontend-sg" in scrubbed["resource"]
+
+
+def test_build_report_json_includes_untrusted_notice() -> None:
+    from aws_diagnostics_mcp.models import ToolResult
+    from aws_diagnostics_mcp.tools import report
+    from aws_diagnostics_mcp.untrusted import UNTRUSTED_DATA_NOTICE
+
+    state.RESULTS.clear()
+    state.save_result(ToolResult(tool="connect_and_inventory", summary={"connected": True, "counts": {}}))
+    rep = report.build_report()
+    assert rep["notice"] == UNTRUSTED_DATA_NOTICE
+    assert list(rep.keys()).count("notice") == 1
+
+
+def test_rds_smallest_family_class_not_flagged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """db.m5.large is the floor for m5 — idle CPU must not suggest downsizing."""
+    state.set_current_session("local-stdio")
+    state.INVENTORY.clear()
+    state.INVENTORY.update(
+        {
+            "regions_scanned": ["us-east-1"],
+            "ec2_instances": [],
+            "ebs_volumes": [],
+            "rds_instances": [
+                {
+                    "region": "us-east-1",
+                    "id": "app-db-m5-floor",
+                    "class": "db.m5.large",
+                    "status": "available",
+                    "engine": "postgres",
+                    "engine_version": "15.4",
+                    "encrypted": True,
+                    "public": False,
+                    "tags": {},
+                }
+            ],
+        }
+    )
+
+    class FakeConn:
+        def client(self, *a, **k):
+            return MagicMock()
+
+    def fake_safe_call(errs, label, fn, *a, **k):
+        if "cloudwatch" in str(label).lower() or fn is cost._avg_cpu:
+            return 2.0
+        return None
+
+    monkeypatch.setattr(cost, "get_connection", lambda: FakeConn())
+    monkeypatch.setattr(cost, "safe_call", fake_safe_call)
+    out = cost.cost_analyzer(idle_cpu_threshold=5.0)
+    oversized = [f for f in out["findings"] if f.get("category") == "oversized_database"]
+    assert oversized == []

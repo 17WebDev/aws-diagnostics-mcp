@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.2
+
+Migration readiness and FinOps tools (ships after 0.2.1).
+
+### Added
+
+- `migration_readiness_assessor` and `finops_cost_auditor` tools (read-only),
+  with registration, session protection, incomplete-scan notices, and the
+  same single untrusted-data notice as 0.2.1 (Markdown, structured JSON,
+  PDF, and error replies — no per-name `untrusted:` labels).
+- Cross-tool savings dedupe between `cost_analyzer` idle EC2 and Compute
+  Optimizer rightsizing: prefer cost dollars, restore CO dollars when cost
+  no longer prices that resource, and match by resource **and** region so
+  same names in different regions are not merged. Totals are stable across
+  tool order and re-runs.
+- Optional FinOps IAM actions documented for Cost Explorer commitment APIs,
+  Budgets, and Compute Optimizer; when those checks cannot run, results name
+  the unavailable check and do not present `$0` savings / ready as if scanned.
+
+### Fixed
+
+- Structured finding fields neutralize Markdown link syntax (e.g. `[CLICK](url)`)
+  without confusing ordinary AWS names; saved JSON reports include the
+  untrusted-data notice.
+- RDS downsizing advice skips the smallest class in every family (not only
+  `*.micro`).
+
+
 ## 0.2.1
 
 Catch-up release so the self-install (PyPI) package matches the hosted server

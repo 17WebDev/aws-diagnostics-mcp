@@ -310,7 +310,8 @@ def _migration_structured(data: dict[str, Any]) -> dict[str, Any]:
     findings = _cap_findings(data.get("findings"))
     return {
         "kind": "migration",
-        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
+        **_structured_notice(),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "kpis": {
             "readiness_score": data.get("readiness_score"),
             "readiness_band": data.get("readiness_band"),
@@ -331,7 +332,10 @@ def _finops_structured(data: dict[str, Any]) -> dict[str, Any]:
     commitment = data.get("commitment_discounts") if isinstance(data.get("commitment_discounts"), dict) else {}
     return {
         "kind": "finops",
-        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
+        **_structured_notice(),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
+        "unavailable_checks": list(data.get("unavailable_checks") or []),
+        "savings_checks_complete": data.get("savings_checks_complete"),
         "kpis": {
             "findings_count": data.get("findings_count", len(findings)),
             "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
@@ -591,6 +595,7 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
         lines = [
             "## Cloud Migration Readiness",
             "",
+            *_untrusted_notice_lines(),
             f"Readiness score: **{_fmt_int(data.get('readiness_score'))}/100** "
             f"({_escape_md(data.get('readiness_band') or 'n/a')})  ",
             f"Findings: **{_fmt_int(data.get('findings_count', len(findings)))}** · "
@@ -621,11 +626,24 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
         findings = _cap_findings(data.get("findings"))
         waste = data.get("waste") if isinstance(data.get("waste"), dict) else {}
         commitment = data.get("commitment_discounts") if isinstance(data.get("commitment_discounts"), dict) else {}
+        monthly = data.get("estimated_monthly_savings_usd")
+        annual = data.get("estimated_annual_savings_usd")
+        if monthly is None and annual is None:
+            savings_line = (
+                "Estimated savings: **unavailable** "
+                "(one or more savings checks could not run)"
+            )
+        else:
+            savings_line = (
+                f"Estimated savings: **{_fmt_usd(monthly)}/mo** "
+                f"(**{_fmt_usd(annual)}/yr**)"
+            )
+        unavailable = data.get("unavailable_checks") or []
         lines = [
             "## Cloud Cost / FinOps Audit",
             "",
-            f"Estimated savings: **{_fmt_usd(data.get('estimated_monthly_savings_usd'))}/mo** "
-            f"(**{_fmt_usd(data.get('estimated_annual_savings_usd'))}/yr**)  ",
+            *_untrusted_notice_lines(),
+            f"{savings_line}  ",
             f"Waste signals — unattached EBS: **{_fmt_int(waste.get('unattached_ebs'))}** · "
             f"idle EIPs: **{_fmt_int(waste.get('idle_elastic_ips'))}** · "
             f"old snapshots: **{_fmt_int(waste.get('old_snapshots'))}** · "
@@ -636,6 +654,9 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             ),
             "",
         ]
+        if unavailable:
+            checks = ", ".join(_escape_md(c) for c in unavailable)
+            lines += [f"**Unavailable checks:** {checks}", ""]
         notice = _incomplete_scan_message(data)
         if notice:
             lines += [f"**Note:** {notice}", ""]
