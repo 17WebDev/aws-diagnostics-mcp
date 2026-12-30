@@ -584,7 +584,12 @@
     function wasteLabel(val, key) {
       var st = String((wst && wst[key]) || "");
       if (val === null || val === undefined || st === "unavailable") return "unavailable";
-      if (st === "partial") return "at least " + num(val);
+      if (st === "partial") {
+        // Never show "at least 0" — unknown overall when nothing was counted.
+        var n = Number(val);
+        if (!isFinite(n) || n <= 0) return "unavailable";
+        return "at least " + num(val);
+      }
       return num(val);
     }
     var boxes =

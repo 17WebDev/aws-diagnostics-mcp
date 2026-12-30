@@ -422,6 +422,10 @@ def paginate(client, operation: str, result_key: str, **kwargs) -> list[Any]:
     Caps are configurable via ``MCP_AWS_MAX_PAGINATION_ITEMS`` /
     ``MCP_AWS_MAX_PAGINATION_PAGES``.
 
+    When a later page fails after earlier pages succeeded, keep the collected
+    items and record an incomplete notice (when ``record_incomplete_to`` is set)
+    instead of discarding the first-page results.
+
     Optional kwargs (not forwarded to AWS):
       ``record_incomplete_to`` — error list to append a truncation notice to
       ``incomplete_check_label`` — service/action label for that notice
@@ -441,24 +445,40 @@ def paginate(client, operation: str, result_key: str, **kwargs) -> list[Any]:
     pages = 0
     truncated = False
     page_iter = paginator.paginate(PaginationConfig=pagination_config, **kwargs)
-    for page in page_iter:
-        pages += 1
-        batch = page.get(result_key, []) or []
-        remaining = max_items - len(out)
-        if remaining <= 0:
-            truncated = True
-            break
-        if len(batch) > remaining:
-            out.extend(batch[:remaining])
-            truncated = True
-            break
-        out.extend(batch)
-        if pages >= max_pages:
-            truncated = True
-            break
-        if len(out) >= max_items:
-            truncated = True
-            break
+    try:
+        for page in page_iter:
+            pages += 1
+            batch = page.get(result_key, []) or []
+            remaining = max_items - len(out)
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(batch) > remaining:
+                out.extend(batch[:remaining])
+                truncated = True
+                break
+            out.extend(batch)
+            if pages >= max_pages:
+                truncated = True
+                break
+            if len(out) >= max_items:
+                truncated = True
+                break
+    except (ClientError, BotoCoreError) as exc:
+        # Keep earlier pages (snapshots / load balancers / inventory lists).
+        if out:
+            if isinstance(errors, list):
+                label = incomplete_label or f"{operation}/{result_key}"
+                if isinstance(exc, ClientError):
+                    code = exc.response.get("Error", {}).get("Code", "ClientError")
+                else:
+                    code = type(exc).__name__
+                errors.append(sanitize_error_text(
+                    f"{label}: pagination stopped after collecting {len(out)} items "
+                    f"({code}); scan incomplete"
+                ))
+            return out
+        raise
     if truncated and isinstance(errors, list):
         label = incomplete_label or f"{operation}/{result_key}"
         errors.append(sanitize_error_text(

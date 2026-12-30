@@ -119,14 +119,21 @@ def _error_stats(data: dict[str, Any]) -> tuple[int, bool]:
 
 
 def _pagination_cap_labels(errors: list[Any]) -> list[str]:
-    """Extract service/action labels from pagination-cap truncation errors."""
+    """Extract service/action labels from pagination-cap truncation errors.
+
+    Matches both shared ``paginate()`` notices and Compute Optimizer's
+    ``truncated at pagination cap after N pages`` wording.
+    """
     import re
 
     labels: list[str] = []
     seen: set[str] = set()
     for e in errors:
         text = str(e or "")
-        if "truncated" not in text.lower() or "pagination" not in text.lower():
+        lower = text.lower()
+        if "truncated" not in lower:
+            continue
+        if "pagination" not in lower and "pagination cap" not in lower:
             continue
         # Prefer "region service:Action" then fall back to service:Action.
         m = re.search(
@@ -163,7 +170,10 @@ def _incomplete_scan_message(data: dict[str, Any]) -> str | None:
 
 
 def _fmt_waste(value: Any, status: str | None = None) -> str:
-    """Format a waste counter: unavailable / at least N / N."""
+    """Format a waste counter: unavailable / at least N / N.
+
+    Never renders ``at least 0`` — a partial scan with no known waste is unavailable.
+    """
     st = (status or "").lower()
     if value is None or st == "unavailable":
         return "unavailable"
@@ -172,6 +182,8 @@ def _fmt_waste(value: Any, status: str | None = None) -> str:
     except (TypeError, ValueError):
         return "unavailable"
     if st == "partial":
+        if n <= 0:
+            return "unavailable"
         return f"at least {n:,}"
     return f"{n:,}"
 

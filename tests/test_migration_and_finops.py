@@ -1737,13 +1737,14 @@ def test_eip_denied_in_one_of_two_regions_partial_or_unavailable(monkeypatch: py
     out = finops_cost_auditor()
     assert out["savings_checks_complete"] is False
     assert "idle_elastic_ips" in out["unavailable_checks"]
-    assert out["waste_status"]["idle_elastic_ips"] == "partial"
-    assert out["waste"]["idle_elastic_ips"] == 0
+    # Partial scan with zero known waste → unavailable (never "at least 0").
+    assert out["waste_status"]["idle_elastic_ips"] == "unavailable"
+    assert out["waste"]["idle_elastic_ips"] is None
     assert out["savings_status"] == "unavailable"  # no priced findings
     assert out["estimated_monthly_savings_usd"] is None
     md = present.markdown_for("finops", out)
     assert "unavailable" in md.lower()
-    assert "at least 0" in md or "idle EIPs: **at least 0**" in md
+    assert "at least 0" not in md.lower()
     sc = present.present_tool_result("finops", out).structuredContent
     assert sc["kpis"]["estimated_monthly_savings_usd"] is None
     rep = build_report()
@@ -1886,3 +1887,427 @@ def test_successful_rerun_clears_unavailable_state(monkeypatch: pytest.MonkeyPat
     assert good["savings_checks_complete"] is True
     assert good["waste"]["idle_elastic_ips"] == 0
     assert good["waste_status"]["idle_elastic_ips"] == "complete"
+
+
+# ---------------------------------------------------------------------------
+# Retest of 0d37312 — inventory completeness + same-pass fixes
+# ---------------------------------------------------------------------------
+
+
+def _seed_inventory_completeness(completeness: dict[str, dict[str, str]]) -> None:
+    """Attach structured inventory completeness to INVENTORY + RESULTS."""
+    from aws_diagnostics_mcp.models import ToolResult
+
+    state.INVENTORY["inventory_completeness"] = completeness
+    tr = ToolResult(tool="connect_and_inventory")
+    tr.summary = {
+        "connected": True,
+        "counts": {},
+        "regions_scanned": list(state.INVENTORY.get("regions_scanned") or []),
+        "inventory_completeness": completeness,
+    }
+    state.save_result(tr)
+
+
+def _cost_conn_for_tests(monkeypatch: pytest.MonkeyPatch, *, cpu: float | None = 1.0, cw_error: bool = False):
+    """Minimal cost_analyzer connection: optional CW avg or AccessDenied."""
+    from botocore.exceptions import ClientError
+
+    class FakeCW:
+        def get_metric_statistics(self, **kwargs):
+            if cw_error:
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "GetMetricStatistics")
+            if cpu is None:
+                return {"Datapoints": []}
+            return {"Datapoints": [{"Average": float(cpu)}]}
+
+    class FakeCE:
+        def get_cost_and_usage(self, **kwargs):
+            return {"ResultsByTime": []}
+
+    class FakeConn:
+        account_id = "123456789012"
+
+        def client(self, service, region=None):
+            if service == "cloudwatch":
+                return FakeCW()
+            if service == "ce":
+                return FakeCE()
+            return MagicMock()
+
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.cost.get_connection", lambda: FakeConn())
+    return FakeConn()
+
+
+def test_incomplete_inventory_gates_cost_and_report_formats(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """DescribeVolumes failed in one region → cost/report unavailable or at least $N across formats."""
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
+    from aws_diagnostics_mcp.tools.cost import cost_analyzer
+    from aws_diagnostics_mcp.tools.report import build_report, to_markdown, to_pdf
+
+    # Case A: incomplete inventory, no savings → unavailable (not complete $0).
+    _seed_inventory(
+        ec2_instances=[],
+        ebs_volumes=[],
+        rds_instances=[],
+        regions_scanned=["us-east-1", "eu-west-1"],
+    )
+    _seed_inventory_completeness({
+        "ec2:DescribeInstances": {"us-east-1": "complete", "eu-west-1": "complete"},
+        "ec2:DescribeVolumes": {"us-east-1": "complete", "eu-west-1": "unavailable"},
+        "rds:DescribeDBInstances": {"us-east-1": "complete", "eu-west-1": "complete"},
+        "iam:ListUsers": {"global": "complete"},
+    })
+    _cost_conn_for_tests(monkeypatch, cpu=1.0)
+    out = cost_analyzer()
+    assert out["savings_checks_complete"] is False
+    assert out["savings_status"] == "unavailable"
+    assert out["estimated_monthly_savings_usd"] is None
+    assert "inventory_savings_inputs" in out["unavailable_checks"]
+    md = present.markdown_for("cost", out)
+    assert "unavailable" in md.lower()
+    sc = present.present_tool_result("cost", out).structuredContent
+    assert sc.get("estimated_monthly_savings_usd") is None
+    assert sc.get("savings_status") == "unavailable"
+    rep = build_report()
+    assert rep["savings_status"] == "unavailable"
+    assert rep["estimated_monthly_savings_usd"] is None
+    assert "unavailable" in to_markdown(rep, "https://example.test/call").lower()
+    report_view = present.present_tool_result("report", {
+        "severity_counts": rep.get("severity_counts") or {},
+        "estimated_monthly_savings_usd": rep.get("estimated_monthly_savings_usd"),
+        "estimated_annual_savings_usd": rep.get("estimated_annual_savings_usd"),
+        "savings_status": rep.get("savings_status"),
+        "findings": [],
+        "errors": [],
+    })
+    assert report_view.structuredContent.get("estimated_monthly_savings_usd") is None
+    assert report_view.structuredContent.get("savings_status") == "unavailable"
+
+    pdf_path = tmp_path / "inv-incomplete.pdf"
+    to_pdf(rep, "https://example.test/call", pdf_path)
+    assert pdf_path.exists() and pdf_path.stat().st_size > 0
+
+    # Case B: one $10 unattached volume + incomplete other region → partial at least $10.
+    _seed_inventory(
+        ec2_instances=[],
+        ebs_volumes=[{
+            "region": "us-east-1",
+            "id": "vol-ten",
+            "state": "available",
+            "size_gb": 100,
+            "type": "gp2",
+            "encrypted": False,
+            "tags": {},
+        }],
+        rds_instances=[],
+        regions_scanned=["us-east-1", "eu-west-1"],
+    )
+    _seed_inventory_completeness({
+        "ec2:DescribeInstances": {"us-east-1": "complete", "eu-west-1": "unavailable"},
+        "ec2:DescribeVolumes": {"us-east-1": "complete", "eu-west-1": "unavailable"},
+        "rds:DescribeDBInstances": {"us-east-1": "complete", "eu-west-1": "complete"},
+    })
+    _cost_conn_for_tests(monkeypatch, cpu=1.0)
+    out2 = cost_analyzer()
+    assert out2["savings_status"] == "partial"
+    assert out2["estimated_monthly_savings_usd"] == 10.0
+    assert out2["savings_checks_complete"] is False
+    md2 = present.markdown_for("cost", out2)
+    assert "at least" in md2.lower() and "$10" in md2.replace(",", "")
+    rep2 = build_report()
+    assert rep2["savings_status"] == "partial"
+    assert rep2["estimated_monthly_savings_usd"] == 10.0
+    assert "at least" in to_markdown(rep2, "https://example.test/call").lower()
+
+    # IAM-only failure must NOT gate savings.
+    _seed_inventory(ec2_instances=[], ebs_volumes=[], rds_instances=[], regions_scanned=["us-east-1"])
+    _seed_inventory_completeness({
+        "ec2:DescribeInstances": {"us-east-1": "complete"},
+        "ec2:DescribeVolumes": {"us-east-1": "complete"},
+        "rds:DescribeDBInstances": {"us-east-1": "complete"},
+        "iam:ListUsers": {"global": "unavailable"},
+        "iam:ListRoles": {"global": "unavailable"},
+    })
+    _cost_conn_for_tests(monkeypatch, cpu=1.0)
+    out3 = cost_analyzer()
+    assert out3["savings_status"] == "complete"
+    assert out3["estimated_monthly_savings_usd"] == 0.0
+    assert out3["savings_checks_complete"] is True
+
+    # Successful complete inventory clears the gate.
+    _seed_inventory_completeness({
+        "ec2:DescribeInstances": {"us-east-1": "complete"},
+        "ec2:DescribeVolumes": {"us-east-1": "complete"},
+        "rds:DescribeDBInstances": {"us-east-1": "complete"},
+    })
+    out4 = cost_analyzer()
+    assert out4["savings_status"] == "complete"
+    assert out4["estimated_monthly_savings_usd"] == 0.0
+
+
+def test_incomplete_rds_inventory_gates_cost_savings(monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_inventory(ec2_instances=[], ebs_volumes=[], rds_instances=[], regions_scanned=["us-east-1", "eu-west-1"])
+    _seed_inventory_completeness({
+        "ec2:DescribeInstances": {"us-east-1": "complete", "eu-west-1": "complete"},
+        "ec2:DescribeVolumes": {"us-east-1": "complete", "eu-west-1": "complete"},
+        "rds:DescribeDBInstances": {"us-east-1": "complete", "eu-west-1": "partial"},
+    })
+    _cost_conn_for_tests(monkeypatch)
+    from aws_diagnostics_mcp.tools.cost import cost_analyzer
+
+    out = cost_analyzer()
+    assert out["savings_status"] == "unavailable"
+    assert "inventory_savings_inputs" in out["unavailable_checks"]
+
+
+def test_paginate_keeps_first_page_on_later_page_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Later-page ClientError must keep page-1 snapshots / LBs and mark incomplete."""
+    from aws_diagnostics_mcp.aws_client import paginate
+
+    monkeypatch.setenv("MCP_AWS_MAX_PAGINATION_PAGES", "50")
+    monkeypatch.setenv("MCP_AWS_MAX_PAGINATION_ITEMS", "5000")
+
+    client = MagicMock()
+    paginator = MagicMock()
+
+    def _page_iter(**kwargs):
+        yield {"Snapshots": [{"SnapshotId": "snap-page1", "VolumeSize": 100, "StartTime": datetime.now(timezone.utc)}]}
+        raise _client_error("Throttling")
+
+    paginator.paginate.side_effect = lambda **kw: _page_iter(**kw)
+    client.get_paginator.return_value = paginator
+    errs: list[str] = []
+    out = paginate(
+        client,
+        "describe_snapshots",
+        "Snapshots",
+        record_incomplete_to=errs,
+        incomplete_check_label="us-east-1 ec2:DescribeSnapshots",
+    )
+    assert len(out) == 1
+    assert out[0]["SnapshotId"] == "snap-page1"
+    assert errs and "incomplete" in errs[0].lower()
+    assert "us-east-1 ec2:DescribeSnapshots" in errs[0]
+
+
+def test_finops_keeps_first_page_snapshot_savings_on_later_fail(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """FinOps snapshots: page-1 old snap priced; later page fail → at least $N."""
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
+    from aws_diagnostics_mcp.tools.report import build_report, to_markdown, to_pdf
+
+    now = datetime.now(timezone.utc)
+    _seed_inventory(ec2_instances=[], ebs_volumes=[], rds_instances=[], regions_scanned=["us-east-1"])
+    clients = _finops_base_clients()
+
+    def _paginate(client, operation, result_key, **kwargs):
+        errs = kwargs.get("record_incomplete_to")
+        label = kwargs.get("incomplete_check_label") or ""
+        if result_key == "Snapshots":
+            if isinstance(errs, list):
+                errs.append(f"{label}: pagination stopped after collecting 1 items (Throttling); scan incomplete")
+            return [{
+                "SnapshotId": "snap-kept",
+                "VolumeSize": 100,
+                "StartTime": now - timedelta(days=120),
+            }]
+        return []
+
+    _mock_connection(monkeypatch, clients)
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", _paginate)
+    out = finops_cost_auditor()
+    assert out["savings_status"] == "partial"
+    assert out["estimated_monthly_savings_usd"] == 5.0  # 100 GB * 0.05
+    assert out["waste_status"]["old_snapshots"] == "partial"
+    assert out["waste"]["old_snapshots"] == 1
+    md = present.markdown_for("finops", out)
+    assert "at least" in md.lower()
+    assert "at least 0" not in md.lower()
+    sc = present.present_tool_result("finops", out).structuredContent
+    assert sc["kpis"]["estimated_monthly_savings_usd"] == 5.0
+    rep = build_report()
+    assert rep["savings_status"] == "partial"
+    assert "at least" in to_markdown(rep, "https://example.test/call").lower()
+    pdf_path = tmp_path / "snap-partial.pdf"
+    to_pdf(rep, "https://example.test/call", pdf_path)
+    assert pdf_path.stat().st_size > 0
+
+
+def test_waste_never_at_least_zero_and_co_underutilized_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Waste counters: unavailable when nothing known; underutilized reflects CO partial."""
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
+    _seed_inventory(
+        ec2_instances=[], ebs_volumes=[], rds_instances=[],
+        regions_scanned=["us-east-1", "eu-west-1"],
+    )
+
+    call_n = {"n": 0}
+
+    class TrackingConn:
+        account_id = "123456789012"
+
+        def client(self, service, region=None):
+            if service == "compute-optimizer":
+                m = MagicMock()
+                call_n["n"] += 1
+                if region == "eu-west-1":
+                    m.get_ec2_instance_recommendations.side_effect = _client_error()
+                else:
+                    m.get_ec2_instance_recommendations.return_value = {"instanceRecommendations": []}
+                return m
+            if service == "ec2":
+                m = MagicMock()
+                m.describe_addresses.return_value = {"Addresses": []}
+                return m
+            if service == "ce":
+                ce = MagicMock()
+                ce.get_reservation_coverage.return_value = {
+                    "Total": {"CoverageHours": {"CoverageHoursPercentage": "50"}}
+                }
+                ce.get_reservation_utilization.return_value = {"Total": {"UtilizationPercentage": "90"}}
+                ce.get_savings_plans_coverage.return_value = {
+                    "SavingsPlansCoverages": [{"Coverage": {"CoveragePercentage": "50"}}]
+                }
+                ce.get_savings_plans_utilization.return_value = {
+                    "Total": {"Utilization": {"UtilizationPercentage": "90"}}
+                }
+                return ce
+            if service == "budgets":
+                b = MagicMock()
+                b.describe_budgets.return_value = {"Budgets": [{"BudgetName": "b"}]}
+                return b
+            if service == "cloudwatch":
+                cw = MagicMock()
+                cw.get_metric_statistics.return_value = {"Datapoints": []}
+                return cw
+            return MagicMock()
+
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.get_connection", lambda: TrackingConn())
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+    out = finops_cost_auditor()
+    assert out["waste_status"]["underutilized_instances"] == "unavailable"
+    assert out["waste"]["underutilized_instances"] is None
+    md = present.markdown_for("finops", out)
+    assert "at least 0" not in md.lower()
+    # EIP denied one region / empty other already covered — assert formatter guard.
+    assert present._fmt_waste(0, "partial") == "unavailable"
+    assert present._fmt_waste(3, "partial") == "at least 3"
+
+
+def test_cloudwatch_empty_datapoints_not_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Successful CW response with no datapoints must not make savings unavailable."""
+    _seed_inventory(
+        ec2_instances=[{
+            "region": "us-east-1",
+            "id": "i-brandnew",
+            "state": "running",
+            "type": "m5.large",
+            "launch_time": datetime.now(timezone.utc).isoformat(),
+            "tags": {},
+        }],
+        ebs_volumes=[],
+        rds_instances=[],
+        regions_scanned=["us-east-1"],
+    )
+    _seed_inventory_completeness({
+        "ec2:DescribeInstances": {"us-east-1": "complete"},
+        "ec2:DescribeVolumes": {"us-east-1": "complete"},
+        "rds:DescribeDBInstances": {"us-east-1": "complete"},
+    })
+    _cost_conn_for_tests(monkeypatch, cpu=None)  # empty datapoints
+    from aws_diagnostics_mcp.tools.cost import cost_analyzer
+
+    out = cost_analyzer()
+    assert out["savings_status"] == "complete"
+    assert out["estimated_monthly_savings_usd"] == 0.0
+    assert out["savings_checks_complete"] is True
+    assert "cloudwatch_idle_metrics" not in (out.get("unavailable_checks") or [])
+    assert not any(f.get("category") == "idle_compute" and "Idle" in f.get("title", "") for f in out["findings"])
+
+    # Real CW error still incompletes.
+    _cost_conn_for_tests(monkeypatch, cw_error=True)
+    bad = cost_analyzer()
+    assert bad["savings_status"] == "unavailable"
+    assert "cloudwatch_idle_metrics" in bad["unavailable_checks"]
+
+
+def test_both_tool_orders_with_incomplete_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """cost↔finops either order: incomplete inventory + $10 volume → at least $10."""
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
+    from aws_diagnostics_mcp.tools.cost import cost_analyzer
+    from aws_diagnostics_mcp.tools.report import build_report
+
+    inv_kwargs = dict(
+        ec2_instances=[],
+        ebs_volumes=[{
+            "region": "us-east-1", "id": "vol-ten", "state": "available",
+            "size_gb": 100, "type": "gp2", "encrypted": False, "tags": {},
+        }],
+        rds_instances=[],
+        regions_scanned=["us-east-1", "eu-west-1"],
+    )
+    completeness = {
+        "ec2:DescribeInstances": {"us-east-1": "complete", "eu-west-1": "unavailable"},
+        "ec2:DescribeVolumes": {"us-east-1": "complete", "eu-west-1": "unavailable"},
+        "rds:DescribeDBInstances": {"us-east-1": "complete", "eu-west-1": "complete"},
+    }
+
+    class FakeCW:
+        def get_metric_statistics(self, **kwargs):
+            return {"Datapoints": [{"Average": 1.0}]}
+
+    class FakeCE:
+        def get_cost_and_usage(self, **kwargs):
+            return {"ResultsByTime": []}
+
+        def get_reservation_coverage(self, **kwargs):
+            return {"Total": {"CoverageHours": {"CoverageHoursPercentage": "50"}}}
+
+        def get_reservation_utilization(self, **kwargs):
+            return {"Total": {"UtilizationPercentage": "90"}}
+
+        def get_savings_plans_coverage(self, **kwargs):
+            return {"SavingsPlansCoverages": [{"Coverage": {"CoveragePercentage": "50"}}]}
+
+        def get_savings_plans_utilization(self, **kwargs):
+            return {"Total": {"Utilization": {"UtilizationPercentage": "90"}}}
+
+    class FakeConn:
+        account_id = "123456789012"
+
+        def client(self, service, region=None):
+            if service == "cloudwatch":
+                return FakeCW()
+            if service == "ce":
+                return FakeCE()
+            if service == "ec2":
+                m = MagicMock()
+                m.describe_addresses.return_value = {"Addresses": []}
+                return m
+            if service == "budgets":
+                b = MagicMock()
+                b.describe_budgets.return_value = {"Budgets": [{"BudgetName": "b"}]}
+                return b
+            if service == "compute-optimizer":
+                m = MagicMock()
+                m.get_ec2_instance_recommendations.return_value = {"instanceRecommendations": []}
+                return m
+            return MagicMock()
+
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.cost.get_connection", lambda: FakeConn())
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.get_connection", lambda: FakeConn())
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+
+    for order in ("cost_first", "finops_first"):
+        state.RESULTS.clear()
+        _seed_inventory(**inv_kwargs)
+        _seed_inventory_completeness(completeness)
+        if order == "cost_first":
+            cost_analyzer()
+            finops_cost_auditor()
+        else:
+            finops_cost_auditor()
+            cost_analyzer()
+        rep = build_report()
+        assert rep["savings_status"] == "partial", order
+        assert rep["estimated_monthly_savings_usd"] == 10.0, order

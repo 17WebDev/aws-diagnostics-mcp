@@ -10,11 +10,13 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from botocore.exceptions import BotoCoreError, ClientError
+
 from .. import state
 from ..aws_client import get_connection, safe_call
 from ..models import Finding, Severity, ToolResult
 from ..savings_dedupe import sync_cross_tool_savings
-from ..untrusted import sanitize_id_component, sanitize_untrusted
+from ..untrusted import sanitize_error_text, sanitize_id_component, sanitize_untrusted
 
 # Cost Explorer TimePeriod.Start values are YYYY-MM-DD; reject anything else.
 _CE_MONTH_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -49,8 +51,9 @@ def _avg_cpu(conn, region: str, namespace: str, dim_name: str, dim_value: str, d
 
 
 # Smallest practical on-demand size token per RDS instance-family prefix.
-# Sourced from AWS RDS DB instance class docs (no db.t4g.nano — floor is micro).
-# Families without a micro/small start at ``large`` (e.g. db.m5.large).
+# Sourced from AWS RDS DB instance class Summary + Support docs
+# (https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.DBInstanceClass.Support.html).
+# Notable floors: db.t4g.micro (no nano), db.c6gd.medium (not large).
 _RDS_FAMILY_SMALLEST_SIZE: dict[str, str] = {
     "t2": "micro",
     "t3": "micro",
@@ -69,10 +72,16 @@ _RDS_FAMILY_SMALLEST_SIZE: dict[str, str] = {
     "m6in": "large",
     "m7g": "large",
     "m7i": "large",
+    "m8a": "large",
+    "m8g": "large",
+    "m8gd": "large",
+    "m8i": "large",
+    "m8id": "large",
+    "m9g": "large",
     "c5": "large",
     "c5d": "large",
     "c6g": "large",
-    "c6gd": "large",
+    "c6gd": "medium",
     "c6i": "large",
     "c7g": "large",
     "r3": "large",
@@ -83,25 +92,72 @@ _RDS_FAMILY_SMALLEST_SIZE: dict[str, str] = {
     "r6g": "large",
     "r6gd": "large",
     "r6i": "large",
+    "r6id": "large",
+    "r6idn": "large",
+    "r6in": "large",
     "r7g": "large",
+    "r7i": "large",
+    "r8a": "large",
+    "r8g": "large",
+    "r8gd": "large",
+    "r8i": "large",
+    "r8id": "large",
+    "r9g": "large",
     "x1": "16xlarge",
     "x1e": "xlarge",
     "x2g": "large",
     "x2iedn": "xlarge",
     "x2idn": "16xlarge",
+    "x2iezn": "2xlarge",
+    "x2m": "xlarge",
     "z1d": "large",
 }
 
 # Size tokens with no smaller on-demand step (skip downsizing advice).
-_RDS_FLOOR_SIZES = frozenset({"nano", "micro", "small", "medium", "large", "xlarge", "16xlarge"})
+_RDS_FLOOR_SIZES = frozenset({
+    "nano", "micro", "small", "medium", "large", "xlarge", "2xlarge", "16xlarge",
+})
+
+# Inventory API checks that feed cost_analyzer savings / downsizing advice.
+SAVINGS_INVENTORY_CHECKS = frozenset({
+    "ec2:DescribeInstances",
+    "ec2:DescribeVolumes",
+    "rds:DescribeDBInstances",
+})
+
+
+def inventory_savings_incomplete() -> bool:
+    """True when a savings-feeding inventory check failed or was truncated.
+
+    Non-savings inventory failures (IAM, SGs, VPCs, Lambda, ECS, S3) are ignored.
+    """
+    completeness: dict[str, Any] = {}
+    inv_result = state.RESULTS.get("connect_and_inventory")
+    if inv_result is not None:
+        raw = inv_result.summary.get("inventory_completeness")
+        if isinstance(raw, dict):
+            completeness = raw
+    if not completeness:
+        raw = state.INVENTORY.get("inventory_completeness")
+        if isinstance(raw, dict):
+            completeness = raw
+    for check in SAVINGS_INVENTORY_CHECKS:
+        regions = completeness.get(check) or {}
+        if not isinstance(regions, dict):
+            continue
+        for status in regions.values():
+            if str(status).lower() in {"unavailable", "partial"}:
+                return True
+    return False
 
 
 def _is_smallest_practical_rds_class(class_name: Any) -> bool:
     """True when downsizing advice should be skipped.
 
     Skips Aurora/Serverless classes, the smallest class for known families
-    (e.g. db.t4g.micro, db.m5.large), and any class whose size token is already
-    at or below the family floor (no smaller practical step).
+    (e.g. db.t4g.micro, db.m5.large, db.c6gd.medium), classes at or below the
+    family floor, and **any unknown family** (no downsizing advice without a
+    documented floor).
     """
     c = str(class_name or "").lower().strip()
     if not c:
@@ -110,29 +166,58 @@ def _is_smallest_practical_rds_class(class_name: Any) -> bool:
         return True
     if c.startswith("db."):
         c = c[3:]
-    if "." not in c:
+    parts = c.split(".")
+    if len(parts) < 2:
         # e.g. bare "serverless" already handled; treat lone floor tokens as smallest.
         return c in _RDS_FLOOR_SIZES or c.endswith("micro") or c.endswith("nano")
-    family, _, size = c.rpartition(".")
-    family = family.split("-", 1)[0]  # drop capacity-variant suffixes like m5-metal
+    # db.<family>.<size>[.tpcN.memNx…] — family may include a metal suffix marker.
+    family = parts[0].split("-", 1)[0]
+    size = parts[1]
     # Size order for "at or below floor" comparisons within a family.
     _SIZE_RANK = {
         "nano": 0, "micro": 1, "small": 2, "medium": 3, "large": 4,
-        "xlarge": 5, "2xlarge": 6, "4xlarge": 7, "8xlarge": 8,
-        "12xlarge": 9, "16xlarge": 10, "24xlarge": 11, "32xlarge": 12,
+        "xlarge": 5, "2xlarge": 6, "3xlarge": 6, "4xlarge": 7, "6xlarge": 7,
+        "8xlarge": 8, "12xlarge": 9, "16xlarge": 10, "24xlarge": 11,
+        "32xlarge": 12, "48xlarge": 13,
     }
     smallest = _RDS_FAMILY_SMALLEST_SIZE.get(family)
-    if smallest is not None:
-        if size == smallest:
-            return True
-        # Anything at or below the documented floor (e.g. fictional nano under micro).
-        s_rank = _SIZE_RANK.get(size)
-        f_rank = _SIZE_RANK.get(smallest)
-        if s_rank is not None and f_rank is not None and s_rank <= f_rank:
-            return True
-        return False
-    # Unknown family: skip when already on a floor size (no smaller step to suggest).
-    return size in {"nano", "micro"}
+    if smallest is None:
+        # Unknown family: never invent downsizing advice.
+        return True
+    if size == smallest:
+        return True
+    # Anything at or below the documented floor (e.g. fictional nano under micro).
+    s_rank = _SIZE_RANK.get(size)
+    f_rank = _SIZE_RANK.get(smallest)
+    if s_rank is not None and f_rank is not None and s_rank <= f_rank:
+        return True
+    return False
+
+
+def _safe_avg_cpu(
+    errors: list[str],
+    label: str,
+    conn,
+    region: str,
+    namespace: str,
+    dim_name: str,
+    dim_value: str,
+) -> tuple[float | None, bool]:
+    """Return (avg_or_None, aws_ok).
+
+    Empty CloudWatch datapoints are success with ``None`` (new/idle metrics —
+    not an AWS failure). Real ClientError / BotoCoreError set ``aws_ok=False``.
+    """
+    try:
+        return _avg_cpu(conn, region, namespace, dim_name, dim_value), True
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "ClientError")
+        errors.append(sanitize_error_text(f"{label}: {code}"))
+    except BotoCoreError as exc:
+        errors.append(sanitize_error_text(f"{label}: {type(exc).__name__}"))
+    except Exception as exc:  # pragma: no cover - defensive
+        errors.append(sanitize_error_text(f"{label}: {type(exc).__name__}"))
+    return None, False
 
 
 def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
@@ -164,6 +249,7 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
     savings_check_failures = 0
     idle_ec2_checks = 0
     idle_ec2_ok = 0
+    inv_incomplete = inventory_savings_incomplete()
 
     for i in inv.get("ec2_instances", []):
         price = EC2_MONTHLY.get(i.get("type", ""), 0.0)
@@ -184,12 +270,14 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
                 ))
         elif i.get("state") == "running":
             idle_ec2_checks += 1
-            cpu = safe_call(errs, f"{i['region']} cloudwatch:GetMetricStatistics", _avg_cpu, conn, i["region"], "AWS/EC2", "InstanceId", i["id"])
-            if cpu is None:
+            cw_label = f"{i['region']} cloudwatch:GetMetricStatistics"
+            cpu, cw_ok = _safe_avg_cpu(errs, cw_label, conn, i["region"], "AWS/EC2", "InstanceId", i["id"])
+            if not cw_ok:
                 savings_check_failures += 1
                 continue
             idle_ec2_ok += 1
-            if cpu < idle_cpu_threshold:
+            # Empty datapoints (None) are not a failure — skip idle finding only.
+            if cpu is not None and cpu < idle_cpu_threshold:
                 i_id = sanitize_untrusted(i["id"], mark=False)
                 findings.append(Finding(
                     id=f"cost-ec2-idle-{sanitize_id_component(i['id'])}", tool="cost_analyzer", category="idle_compute",
@@ -219,11 +307,12 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
         if _is_smallest_practical_rds_class(db.get("class")):
             # Already on the smallest practical class — do not suggest downsizing.
             continue
-        cpu = safe_call(errs, f"{db['region']} cloudwatch:GetMetricStatistics", _avg_cpu, conn, db["region"], "AWS/RDS", "DBInstanceIdentifier", db["id"])
-        if cpu is None:
+        cw_label = f"{db['region']} cloudwatch:GetMetricStatistics"
+        cpu, cw_ok = _safe_avg_cpu(errs, cw_label, conn, db["region"], "AWS/RDS", "DBInstanceIdentifier", db["id"])
+        if not cw_ok:
             savings_check_failures += 1
             continue
-        if cpu < idle_cpu_threshold:
+        if cpu is not None and cpu < idle_cpu_threshold:
             db_id = sanitize_untrusted(db["id"], mark=False)
             findings.append(Finding(
                 id=f"cost-rds-oversized-{sanitize_id_component(db['id'])}", tool="cost_analyzer", category="oversized_database",
@@ -337,8 +426,9 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
 
     monthly_savings = round(sum(f.estimated_monthly_savings_usd for f in findings), 2)
     priced = [f for f in findings if f.estimated_monthly_savings_usd > 0]
-    # CloudWatch failures for idle EC2 / oversized RDS gate savings completeness.
-    savings_complete = savings_check_failures == 0
+    # CloudWatch API failures and incomplete savings-feeding inventory gate completeness.
+    # Empty CloudWatch datapoints do not. Non-savings inventory failures do not.
+    savings_complete = savings_check_failures == 0 and not inv_incomplete
     if not savings_complete and not priced:
         savings_status = "unavailable"
         savings_value: float | None = None
@@ -354,6 +444,8 @@ def cost_analyzer(idle_cpu_threshold: float = 5.0) -> dict[str, Any]:
     unavailable_checks: list[str] = []
     if savings_check_failures:
         unavailable_checks.append("cloudwatch_idle_metrics")
+    if inv_incomplete:
+        unavailable_checks.append("inventory_savings_inputs")
     result.summary = {
         "findings_count": len(findings),
         "estimated_monthly_savings_usd": savings_value,

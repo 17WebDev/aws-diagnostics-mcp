@@ -34,13 +34,16 @@ def _monthly_savings(findings: list[Finding]) -> float:
 
 
 def _report_savings(findings: list[Finding]) -> tuple[float | None, float | None, str, bool]:
-    """Aggregate savings with FinOps check completeness.
+    """Aggregate savings with FinOps / cost / inventory check completeness.
 
     Returns (monthly, annual, savings_status, savings_checks_complete).
     Denied/throttled/timed-out *savings* checks → unavailable (null) when
     nothing was priced, or partial ("at least") when some dollars are known.
+    Incomplete savings-feeding inventory (EC2/EBS/RDS) also gates.
     Budget/commitment-only failures do not gate savings.
     """
+    from .cost import inventory_savings_incomplete
+
     monthly = _monthly_savings(findings)
     finops = state.RESULTS.get("finops_cost_auditor")
     cost = state.RESULTS.get("cost_analyzer")
@@ -53,6 +56,10 @@ def _report_savings(findings: list[Finding]) -> tuple[float | None, float | None
         c_status = str(cost.summary.get("savings_status") or "")
         if cost.summary.get("savings_checks_complete") is False or c_status in {"unavailable", "partial"}:
             incomplete = True
+    # Inventory completeness feeds cost/report even when cost_analyzer was not run,
+    # and reinforces cost when inventory inputs were incomplete.
+    if inventory_savings_incomplete():
+        incomplete = True
     if not incomplete:
         return monthly, round(monthly * 12, 2), "complete", True
     if monthly <= 0:

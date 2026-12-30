@@ -116,6 +116,13 @@ def test_rds_micro_not_flagged_for_downsize(monkeypatch: pytest.MonkeyPatch) -> 
     assert _is_smallest_practical_rds_class("db.m5.large") is True
     assert _is_smallest_practical_rds_class("db.m5.xlarge") is False
     assert _is_smallest_practical_rds_class("db.r6g.large") is True
+    assert _is_smallest_practical_rds_class("db.c6gd.medium") is True
+    assert _is_smallest_practical_rds_class("db.c6gd.large") is False
+    assert _is_smallest_practical_rds_class("db.m8g.large") is True
+    assert _is_smallest_practical_rds_class("db.m8g.xlarge") is False
+    assert _is_smallest_practical_rds_class("db.r7i.large") is True
+    assert _is_smallest_practical_rds_class("db.r8g.xlarge") is False
+    assert _is_smallest_practical_rds_class("db.unknownfamily.4xlarge") is True  # no advice
 
     state.set_current_session("local-stdio")
     state.INVENTORY.clear()
@@ -144,13 +151,9 @@ def test_rds_micro_not_flagged_for_downsize(monkeypatch: pytest.MonkeyPatch) -> 
         def client(self, *a, **k):
             return MagicMock()
 
-    def fake_safe_call(errs, label, fn, *a, **k):
-        if "cloudwatch" in str(label).lower() or fn is cost._avg_cpu:
-            return 3.5
-        return None
-
     monkeypatch.setattr(cost, "get_connection", lambda: FakeConn())
-    monkeypatch.setattr(cost, "safe_call", fake_safe_call)
+    monkeypatch.setattr(cost, "_safe_avg_cpu", lambda *a, **k: (3.5, True))
+    monkeypatch.setattr(cost, "safe_call", lambda *a, **k: None)
     out = cost.cost_analyzer(idle_cpu_threshold=5.0)
     oversized = [f for f in out["findings"] if f.get("category") == "oversized_database"]
     assert oversized == []
@@ -184,13 +187,9 @@ def test_rds_larger_class_still_flagged(monkeypatch: pytest.MonkeyPatch) -> None
         def client(self, *a, **k):
             return MagicMock()
 
-    def fake_safe_call(errs, label, fn, *a, **k):
-        if "cloudwatch" in str(label).lower() or fn is cost._avg_cpu:
-            return 3.5
-        return None
-
     monkeypatch.setattr(cost, "get_connection", lambda: FakeConn())
-    monkeypatch.setattr(cost, "safe_call", fake_safe_call)
+    monkeypatch.setattr(cost, "_safe_avg_cpu", lambda *a, **k: (3.5, True))
+    monkeypatch.setattr(cost, "safe_call", lambda *a, **k: None)
     out = cost.cost_analyzer(idle_cpu_threshold=5.0)
     oversized = [f for f in out["findings"] if f.get("category") == "oversized_database"]
     assert len(oversized) == 1
@@ -400,13 +399,9 @@ def test_rds_smallest_family_class_not_flagged(monkeypatch: pytest.MonkeyPatch) 
         def client(self, *a, **k):
             return MagicMock()
 
-    def fake_safe_call(errs, label, fn, *a, **k):
-        if "cloudwatch" in str(label).lower() or fn is cost._avg_cpu:
-            return 2.0
-        return None
-
     monkeypatch.setattr(cost, "get_connection", lambda: FakeConn())
-    monkeypatch.setattr(cost, "safe_call", fake_safe_call)
+    monkeypatch.setattr(cost, "_safe_avg_cpu", lambda *a, **k: (2.0, True))
+    monkeypatch.setattr(cost, "safe_call", lambda *a, **k: None)
     out = cost.cost_analyzer(idle_cpu_threshold=5.0)
     oversized = [f for f in out["findings"] if f.get("category") == "oversized_database"]
     assert oversized == []
@@ -452,13 +447,9 @@ def test_rds_serverless_and_nano_not_flagged_for_downsize(monkeypatch: pytest.Mo
         def client(self, *a, **k):
             return MagicMock()
 
-    def fake_safe_call(errs, label, fn, *a, **k):
-        if "cloudwatch" in str(label).lower() or fn is cost._avg_cpu:
-            return 1.0
-        return None
-
     monkeypatch.setattr(cost, "get_connection", lambda: FakeConn())
-    monkeypatch.setattr(cost, "safe_call", fake_safe_call)
+    monkeypatch.setattr(cost, "_safe_avg_cpu", lambda *a, **k: (1.0, True))
+    monkeypatch.setattr(cost, "safe_call", lambda *a, **k: None)
     out = cost.cost_analyzer(idle_cpu_threshold=5.0)
     oversized = [f for f in out["findings"] if f.get("category") == "oversized_database"]
     assert oversized == []
@@ -494,13 +485,9 @@ def test_t4g_micro_is_rds_floor_no_downsize(monkeypatch: pytest.MonkeyPatch) -> 
         def client(self, *a, **k):
             return MagicMock()
 
-    def fake_safe_call(errs, label, fn, *a, **k):
-        if "cloudwatch" in str(label).lower() or fn is cost._avg_cpu:
-            return 1.0
-        return None
-
     monkeypatch.setattr(cost, "get_connection", lambda: FakeConn())
-    monkeypatch.setattr(cost, "safe_call", fake_safe_call)
+    monkeypatch.setattr(cost, "_safe_avg_cpu", lambda *a, **k: (1.0, True))
+    monkeypatch.setattr(cost, "safe_call", lambda *a, **k: None)
     out = cost.cost_analyzer(idle_cpu_threshold=5.0)
     oversized = [f for f in out["findings"] if f.get("category") == "oversized_database"]
     assert oversized == []
@@ -594,6 +581,22 @@ def test_pagination_cap_named_in_markdown_and_pdf(tmp_path) -> None:
     pdf_msg = _incomplete_scan_plain({"errors": errs, "errors_total": 1})
     assert pdf_msg is not None
     assert "Pagination cap hit for us-east-1 ec2:DescribeSnapshots" in pdf_msg
+
+    # Compute Optimizer pagination-cap wording must also be named.
+    co_errs = [
+        "eu-west-1 compute-optimizer:GetEC2InstanceRecommendations: "
+        "results truncated at pagination cap after 50 pages "
+        "(5000 max recommendations); scan incomplete"
+    ]
+    assert _pagination_cap_labels(co_errs) == [
+        "eu-west-1 compute-optimizer:GetEC2InstanceRecommendations"
+    ]
+    co_msg = _incomplete_scan_message({"errors": co_errs, "errors_total": 1})
+    assert co_msg is not None
+    assert "Pagination cap hit for eu-west-1 compute-optimizer:GetEC2InstanceRecommendations" in co_msg
+    co_pdf = _incomplete_scan_plain({"errors": co_errs, "errors_total": 1})
+    assert co_pdf is not None
+    assert "Pagination cap hit for eu-west-1 compute-optimizer:GetEC2InstanceRecommendations" in co_pdf
 
 
 def test_report_dashboard_keeps_medium_low_and_savings() -> None:

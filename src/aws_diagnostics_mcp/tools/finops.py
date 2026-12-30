@@ -153,7 +153,14 @@ def finops_cost_auditor(
                 waste["stopped_instances"] += 1
 
     def _label_truncated(label: str) -> bool:
-        return any(label in e and "truncated" in e.lower() for e in errs)
+        """True when this check's results were truncated or pagination stopped early."""
+        for e in errs:
+            if label not in e:
+                continue
+            lower = e.lower()
+            if "truncated" in lower or "pagination stopped" in lower or "scan incomplete" in lower:
+                return True
+        return False
 
     def _record_check(ok: set[str], failed: set[str], region: str, result: Any, label: str) -> Any:
         """Record per-region outcome; truncation counts as incomplete (failed+ok)."""
@@ -302,12 +309,17 @@ def finops_cost_auditor(
                 ))
 
     def _finalize_waste(key: str, ok: set[str], failed: set[str]) -> None:
-        """null if fully unknown; keep known count with partial/complete status."""
+        """null if fully unknown; never emit partial with count 0 (no 'at least 0')."""
         if failed and not ok:
             waste[key] = None
             waste_status[key] = "unavailable"
         elif failed and ok:
-            waste_status[key] = "partial"
+            # Known-zero from a partial scan is still unknown overall — unavailable.
+            if not waste.get(key):
+                waste[key] = None
+                waste_status[key] = "unavailable"
+            else:
+                waste_status[key] = "partial"
         elif ok or not regions:
             waste_status[key] = "complete"
         else:
@@ -438,7 +450,7 @@ def finops_cost_auditor(
             region_incomplete = True
             errs.append(sanitize_error_text(
                 f"{co_label}: "
-                f"results truncated after {co_page_cap} pages "
+                f"results truncated at pagination cap after {co_page_cap} pages "
                 f"({co_page_cap * _CO_PAGE_SIZE} max recommendations); scan incomplete"
             ))
         if region_ok and not region_incomplete:
@@ -476,6 +488,19 @@ def finops_cost_auditor(
             detail="Inventory listed no scanned regions, so rightsizing was skipped.",
             recommendation="Re-run connect_and_inventory with region access, then re-run this audit.",
         ))
+
+    # underutilized_instances reflects Compute Optimizer completeness (never "at least 0").
+    if co_regions_attempted and co_regions_ok == 0:
+        waste["underutilized_instances"] = None
+        waste_status["underutilized_instances"] = "unavailable"
+    elif co_regions_incomplete:
+        if not waste.get("underutilized_instances"):
+            waste["underutilized_instances"] = None
+            waste_status["underutilized_instances"] = "unavailable"
+        else:
+            waste_status["underutilized_instances"] = "partial"
+    else:
+        waste_status["underutilized_instances"] = "complete"
 
     # --- Savings Plans & RI coverage (Cost Explorer) ------------------------
     ce = conn.client("ce", "us-east-1")
