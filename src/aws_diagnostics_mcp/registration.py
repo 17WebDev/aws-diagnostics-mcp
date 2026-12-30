@@ -13,6 +13,7 @@ registration.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -367,6 +368,55 @@ def _save_info(
     )
 
 
+def _try_lock_windows(fd: int) -> bool:
+    """Non-blocking exclusive lock via ``msvcrt.locking`` (Windows).
+
+    Untested on real Windows; covered by unit tests with a fake ``msvcrt``.
+    """
+    import msvcrt
+
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        # Ensure at least one byte exists to lock.
+        size = os.fstat(fd).st_size
+        if size < 1:
+            os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock_windows(fd: int) -> None:
+    import msvcrt
+
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:  # pragma: no cover
+        pass
+
+
+def _try_lock_posix(fd: int) -> bool:
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def _unlock_posix(fd: int) -> None:
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:  # pragma: no cover
+        pass
+
+
 @contextmanager
 def registration_submit_lock(timeout: float = LOCK_WAIT_SECONDS) -> Iterator[bool]:
     """Cross-process exclusive lock around lead submit. Yields True if lock held."""
@@ -379,31 +429,24 @@ def registration_submit_lock(timeout: float = LOCK_WAIT_SECONDS) -> Iterator[boo
         return
 
     locked = False
+    is_windows = sys.platform == "win32"
     try:
-        if sys.platform == "win32":  # pragma: no cover
-            yield True
-            return
-        import fcntl
-
         deadline = time.time() + max(0.1, timeout)
         while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ok = _try_lock_windows(fd) if is_windows else _try_lock_posix(fd)
+            if ok:
                 locked = True
                 break
-            except BlockingIOError:
-                if time.time() >= deadline:
-                    break
-                time.sleep(0.05)
+            if time.time() >= deadline:
+                break
+            time.sleep(0.05)
         yield locked
     finally:
         if locked:
-            try:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:  # pragma: no cover
-                pass
+            if is_windows:
+                _unlock_windows(fd)
+            else:
+                _unlock_posix(fd)
         try:
             os.close(fd)
         except OSError:  # pragma: no cover
@@ -939,8 +982,10 @@ ALLOWED_CLI_LEAD_FIELDS = frozenset(
 
 _cli_idempotency: dict[str, dict[str, Any]] = {}
 _cli_idempotency_lock = threading.RLock()
-_cli_idempotency_events: dict[str, threading.Event] = {}
+# Async waiters (Futures) woken without blocking the event loop.
+_cli_idempotency_waiters: dict[str, list[asyncio.Future[None]]] = {}
 _CLI_IDEMPOTENCY_MAX = 10_000
+IDEMPOTENCY_WAIT_SECONDS = 15.0
 
 
 def hash_email_for_log(email: str) -> str:
@@ -1032,8 +1077,30 @@ def idempotency_store(key: str, result: dict[str, Any]) -> None:
         if len(_cli_idempotency) >= _CLI_IDEMPOTENCY_MAX:
             for drop_key in list(_cli_idempotency.keys())[:1000]:
                 _cli_idempotency.pop(drop_key, None)
-                _cli_idempotency_events.pop(drop_key, None)
+                waiters = _cli_idempotency_waiters.pop(drop_key, [])
+                _wake_waiters(waiters)
         _cli_idempotency[key] = dict(result)
+
+
+def _wake_waiters(waiters: list[asyncio.Future[None]]) -> None:
+    """Complete waiter futures without blocking (thread-safe via call_soon_threadsafe)."""
+
+    def _safe_set(fut: asyncio.Future[None]) -> None:
+        if not fut.done():
+            fut.set_result(None)
+
+    for fut in waiters:
+        if fut.done():
+            continue
+        loop = fut.get_loop()
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _safe_set(fut)
+        else:
+            loop.call_soon_threadsafe(_safe_set, fut)
 
 
 def idempotency_begin(key: str, fingerprint: str) -> tuple[str, dict[str, Any] | None]:
@@ -1048,12 +1115,11 @@ def idempotency_begin(key: str, fingerprint: str) -> tuple[str, dict[str, Any] |
     with _cli_idempotency_lock:
         row = _cli_idempotency.get(key)
         if row is None:
-            event = threading.Event()
-            _cli_idempotency_events[key] = event
             _cli_idempotency[key] = {
                 "state": "in_flight",
                 "fingerprint": fingerprint,
             }
+            _cli_idempotency_waiters.setdefault(key, [])
             return "proceed", None
         if row.get("state") == "in_flight":
             if row.get("fingerprint") != fingerprint:
@@ -1075,9 +1141,8 @@ def idempotency_complete(key: str, fingerprint: str, response: dict[str, Any]) -
             "fingerprint": fingerprint,
             "response": dict(response),
         }
-        event = _cli_idempotency_events.pop(key, None)
-        if event is not None:
-            event.set()
+        waiters = _cli_idempotency_waiters.pop(key, [])
+    _wake_waiters(waiters)
 
 
 def idempotency_fail(key: str) -> None:
@@ -1086,25 +1151,55 @@ def idempotency_fail(key: str) -> None:
         row = _cli_idempotency.get(key)
         if row and row.get("state") == "in_flight":
             _cli_idempotency.pop(key, None)
-        event = _cli_idempotency_events.pop(key, None)
-        if event is not None:
-            event.set()
+        waiters = _cli_idempotency_waiters.pop(key, [])
+    _wake_waiters(waiters)
 
 
-def idempotency_wait(key: str, timeout: float = 10.0) -> dict[str, Any] | None:
+async def idempotency_wait_async(
+    key: str, timeout: float = IDEMPOTENCY_WAIT_SECONDS
+) -> dict[str, Any] | None:
+    """Await in-flight completion without blocking the event loop.
+
+    Many concurrent waiters share one CRM forward; each parks on its own
+    ``asyncio.Future`` (not a thread-pool worker), so waiters cannot exhaust
+    the default executor or freeze other routes like ``/health``.
+    """
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[None] = loop.create_future()
     with _cli_idempotency_lock:
-        event = _cli_idempotency_events.get(key)
-    if event is not None:
-        event.wait(timeout=timeout)
+        row = _cli_idempotency.get(key)
+        if row is None:
+            return None
+        if row.get("state") == "success":
+            return dict(row)
+        if row.get("state") != "in_flight":
+            return dict(row)
+        waiters = _cli_idempotency_waiters.setdefault(key, [])
+        waiters.append(fut)
+    try:
+        await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+    except asyncio.TimeoutError:
+        with _cli_idempotency_lock:
+            waiters = _cli_idempotency_waiters.get(key)
+            if waiters and fut in waiters:
+                waiters.remove(fut)
+    except asyncio.CancelledError:
+        with _cli_idempotency_lock:
+            waiters = _cli_idempotency_waiters.get(key)
+            if waiters and fut in waiters:
+                waiters.remove(fut)
+        raise
     return idempotency_lookup(key)
 
 
 def reset_cli_idempotency_for_tests() -> None:
     with _cli_idempotency_lock:
         _cli_idempotency.clear()
-        for event in _cli_idempotency_events.values():
-            event.set()
-        _cli_idempotency_events.clear()
+        waiters = []
+        for pending in _cli_idempotency_waiters.values():
+            waiters.extend(pending)
+        _cli_idempotency_waiters.clear()
+    _wake_waiters(waiters)
 
 
 async def forward_cli_lead_to_crm(payload: dict[str, str]) -> dict[str, Any]:
@@ -1115,12 +1210,18 @@ async def forward_cli_lead_to_crm(payload: dict[str, str]) -> dict[str, Any]:
     url = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or oauth.DEFAULT_LEAD_WEBHOOK_URL
     if not url:
         return {"sent": False, "reason": "Lead webhook unset.", "retryable": True}
-    if not str(url).startswith("https://"):
-        return {
-            "sent": False,
-            "reason": "Lead webhook must use HTTPS.",
-            "retryable": True,
-        }
+    parsed_url = urlparse(str(url))
+    if parsed_url.scheme != "https":
+        # Allow loopback HTTP for local/regression servers only.
+        if not (
+            parsed_url.scheme == "http"
+            and parsed_url.hostname in {"127.0.0.1", "localhost"}
+        ):
+            return {
+                "sent": False,
+                "reason": "Lead webhook must use HTTPS.",
+                "retryable": True,
+            }
     crm = crm_payload_for_cli_lead(payload)
     headers = {
         "Content-Type": "application/json",

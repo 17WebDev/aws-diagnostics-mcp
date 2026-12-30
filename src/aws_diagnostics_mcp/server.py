@@ -66,7 +66,7 @@ from .registration import (
     idempotency_complete,
     idempotency_fail,
     idempotency_lookup,
-    idempotency_wait,
+    idempotency_wait_async,
     is_local_runtime,
     is_strict_demo_mode,
     is_unlocked,
@@ -472,10 +472,13 @@ async def api_cli_leads(request: Request) -> Response:
     if action == "cached" and cached is not None:
         return JSONResponse(cached.get("response") or cached, status_code=200)
     if action == "wait":
-        waited = idempotency_wait(key, timeout=15.0)
+        # Never block the event loop — waiters park on asyncio Futures.
+        waited = await idempotency_wait_async(
+            key, timeout=registration.IDEMPOTENCY_WAIT_SECONDS
+        )
         if waited and waited.get("state") == "success":
             return JSONResponse(waited.get("response") or {}, status_code=200)
-        # In-flight failed or timed out — treat as retryable.
+        # In-flight failed, cancelled, or wait timed out — retryable.
         return JSONResponse(
             {"ok": False, "error": "Lead delivery still in progress. Retry shortly."},
             status_code=503,
@@ -490,7 +493,16 @@ async def api_cli_leads(request: Request) -> Response:
         payload["package_version"],
     )
 
-    fwd = await forward_cli_lead_to_crm(payload)
+    # Release waiters if this forward is cancelled (client disconnect) or errors.
+    try:
+        fwd = await forward_cli_lead_to_crm(payload)
+    except asyncio.CancelledError:
+        idempotency_fail(key)
+        raise
+    except Exception:
+        idempotency_fail(key)
+        raise
+
     if fwd.get("sent"):
         result = {
             "ok": True,
