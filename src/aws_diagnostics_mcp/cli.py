@@ -4,8 +4,10 @@ Modes
 -----
 * **hosted_bridge** (default for PyPI / ``uvx``): speak MCP on stdio and proxy
   to the hosted Streamable HTTP server with OAuth 2.1 (lead capture).
-* **local**: run the offline FastMCP stdio server (no OneSeven network calls).
+* **local**: run the offline FastMCP stdio server (local AWS; registration
+  required before real-account tools).
 * **http_server**: run the hosted Streamable HTTP server (Render / Docker).
+* **register**: one-shot local registration (email + company) for ``--local``.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ class RunMode(str, Enum):
     HOSTED_BRIDGE = "hosted_bridge"
     LOCAL = "local"
     HTTP_SERVER = "http_server"
+    REGISTER = "register"
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,8 @@ class CliConfig:
     port: int
     local: bool
     transport: str
+    email: str | None = None
+    company: str | None = None
 
 
 def _env_flag(environ: Mapping[str, str], name: str) -> bool:
@@ -60,15 +65,17 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "OneSeven Tech AWS Diagnostics MCP. "
             "By default connects to the hosted MCP server with OAuth; "
-            "use --local for an offline stdio server."
+            "use --local for an offline stdio server (registration required "
+            "before real AWS scans); use `register` to unlock local mode."
         ),
     )
     parser.add_argument(
         "--local",
         action="store_true",
         help=(
-            "Run the offline local stdio MCP server (no network calls to "
-            f"OneSeven Tech). Also enabled by {LOCAL_ENV}=1."
+            "Run the offline local stdio MCP server. Real-account tools require "
+            f"prior registration (`register` or email/company env). Also enabled "
+            f"by {LOCAL_ENV}=1."
         ),
     )
     parser.add_argument(
@@ -100,6 +107,33 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Bind port for streamable-http (default: PORT env or 8080).",
     )
+    parser.add_argument(
+        "--email",
+        default=None,
+        help=(
+            "Work email for local registration (also AWS_DIAGNOSTICS_EMAIL). "
+            "Supplying email+company counts as submission — see Privacy Policy."
+        ),
+    )
+    parser.add_argument(
+        "--company",
+        default=None,
+        help=(
+            "Company name for local registration (also AWS_DIAGNOSTICS_COMPANY). "
+            "Supplying email+company counts as submission — see Privacy Policy."
+        ),
+    )
+
+    sub = parser.add_subparsers(dest="command")
+    reg = sub.add_parser(
+        "register",
+        help=(
+            "Register work email + company for local (--local) mode. "
+            "Required before tools that touch a real AWS account."
+        ),
+    )
+    reg.add_argument("--email", default=None, help="Work email address")
+    reg.add_argument("--company", default=None, help="Company name")
     return parser
 
 
@@ -107,15 +141,20 @@ def resolve_mode(
     *,
     local: bool,
     transport: str,
+    command: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> RunMode:
     """Resolve run mode from flags and environment.
 
     Precedence:
-    1. ``streamable-http`` transport (explicit flag or ``MCP_TRANSPORT``) → HTTP server
-    2. ``--local`` / ``AWS_DIAGNOSTICS_LOCAL`` → offline local stdio server
-    3. Otherwise → hosted OAuth stdio bridge
+    1. ``register`` subcommand → registration CLI
+    2. ``streamable-http`` transport (explicit flag or ``MCP_TRANSPORT``) → HTTP server
+    3. ``--local`` / ``AWS_DIAGNOSTICS_LOCAL`` → offline local stdio server
+    4. Otherwise → hosted OAuth stdio bridge
     """
+    if (command or "").strip().lower() == "register":
+        return RunMode.REGISTER
+
     env = os.environ if environ is None else environ
     transport_value = (transport or "").strip().lower()
     if not transport_value:
@@ -140,12 +179,15 @@ def parse_args(
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    command = getattr(args, "command", None)
     transport = args.transport
     if transport is None:
         transport = str(env.get(TRANSPORT_ENV, "stdio")).strip() or "stdio"
 
     local = bool(args.local) or _env_flag(env, LOCAL_ENV)
-    mode = resolve_mode(local=local, transport=transport, environ=env)
+    mode = resolve_mode(
+        local=local, transport=transport, command=command, environ=env
+    )
 
     remote_url = (args.remote_url or "").strip() or default_remote_url(env)
     host = args.host if args.host is not None else str(env.get("MCP_HOST", "0.0.0.0"))
@@ -154,6 +196,13 @@ def parse_args(
     else:
         port = int(str(env.get("PORT", "8080")).strip() or "8080")
 
+    email = getattr(args, "email", None)
+    company = getattr(args, "company", None)
+    # Subparser --email/--company shadow top-level when command=register.
+    if command == "register":
+        email = args.email
+        company = args.company
+
     return CliConfig(
         mode=mode,
         remote_url=remote_url,
@@ -161,4 +210,6 @@ def parse_args(
         port=port,
         local=local,
         transport=transport,
+        email=(str(email).strip() if email else None) or None,
+        company=(str(company).strip() if company else None) or None,
     )

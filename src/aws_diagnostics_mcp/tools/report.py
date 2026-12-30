@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .. import state
+from .. import __version__, state
 from ..models import SEVERITY_ORDER, Finding
 
 BOOK_URL = "https://www.oneseventech.com/call"
@@ -181,7 +181,10 @@ def send_lead(company: str, email: str, webhook_url: str | None = None) -> dict[
     payload = lead_payload(company, email)
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode(), method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "aws-diagnostics-mcp/0.1.2"},
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": f"aws-diagnostics-mcp/{__version__}",
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:

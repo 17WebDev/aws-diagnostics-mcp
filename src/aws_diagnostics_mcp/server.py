@@ -5,7 +5,10 @@ CLI modes (see ``cli.parse_args``):
   ``https://mcp.oneseventech.com/mcp`` with OAuth 2.1 (browser PKCE). Override
   the URL with ``AWS_DIAGNOSTICS_REMOTE_URL`` / ``--remote-url``.
 - **``--local`` / ``AWS_DIAGNOSTICS_LOCAL=1``:** offline local FastMCP stdio
-  server (no OneSeven network calls; local AWS credential chain).
+  server (local AWS credential chain). Registration (work email + company) is
+  required before tools that touch a real AWS account; ``demo_mode`` sample
+  reports stay open. Use ``register`` or ``AWS_DIAGNOSTICS_EMAIL`` /
+  ``AWS_DIAGNOSTICS_COMPANY``.
 - **``--transport streamable-http`` / ``MCP_TRANSPORT=streamable-http``:**
   hosted remote HTTP server (Render / Docker). Serves MCP at ``/mcp``, health
   at ``GET /health``, email-for-key at ``POST /api/keys``, AWS Marketplace
@@ -45,13 +48,33 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import aws_marketplace, keys, oauth, state
+from . import aws_marketplace, keys, oauth, registration, state
 from .attribution import (
     collect_attribution,
     headers_from_request,
     request_landing_url,
 )
 from .present import present_tool_result
+from .registration import (
+    REGISTER_FIRST_MESSAGE,
+    append_demo_register_note_text,
+    client_supports_elicitation,
+    forward_cli_lead_to_crm,
+    hash_email_for_log,
+    idempotency_lookup,
+    idempotency_store,
+    is_local_runtime,
+    is_strict_demo_mode,
+    is_unlocked,
+    maybe_register_from_env,
+    mark_elicitation_attempted,
+    elicitation_already_attempted,
+    parse_cli_lead_body,
+    register_first_tool_result,
+    set_local_runtime,
+    should_append_demo_register_note,
+    try_elicit_registration,
+)
 from .security import (
     CSRF_COOKIE_NAME,
     CSRF_FORM_FIELD,
@@ -201,6 +224,29 @@ def _bind_api_key(ctx: Context | None) -> None:
     keys.bind_request_key(request, session_id=_http_session_id(ctx))
 
 
+def _local_tool_is_demo_only(tool_name: str, kwargs: dict[str, Any]) -> bool:
+    """True when this call cannot touch live AWS (sample / demo path only)."""
+    if tool_name == "connect_and_inventory":
+        # Strict boolean True only — strings/ints must not bypass the gate.
+        return is_strict_demo_mode(kwargs.get("demo_mode", False))
+    # Subsequent tools: only when the session is already in demo mode.
+    return bool(state.is_demo_mode())
+
+
+def _registration_blocked_result() -> Any:
+    payload = register_first_tool_result()
+    return present_tool_result(
+        "inventory",
+        {
+            "connected": False,
+            "error": payload["message"],
+            "registration_required": True,
+            "register_command": payload["register_command"],
+            "privacy_url": payload["privacy_url"],
+        },
+    )
+
+
 def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap a sync tool so it runs against the calling MCP session's state.
 
@@ -211,6 +257,10 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
     a different caller's token cannot reuse the session or its AWS role binding.
     Results are presented as Markdown + structuredContent for MCP Apps hosts.
     Optional API-key usage is logged without tool arguments.
+
+    In local ``--local`` runtime, registration is enforced here for every tool
+    before any AWS/STS work — including tools added later to the registry loop.
+    Sample ``demo_mode`` reports stay open without registration.
     """
     kind = TOOL_KINDS[fn.__name__]
     tool_name = fn.__name__
@@ -238,6 +288,41 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
                 "structuredContent": {"error": str(exc), "status": 403},
             }
 
+        # Bind session before demo / registration checks so demo_mode is visible.
+        state.set_current_session(session_key)
+
+        # Local-mode registration gate (no-op for hosted HTTP / bridge).
+        if is_local_runtime():
+            # Pick up `register` completed in another terminal without restart.
+            maybe_register_from_env()
+            unlocked = is_unlocked()
+            demo_only = _local_tool_is_demo_only(tool_name, kwargs)
+            if not unlocked and not demo_only:
+                # Optional one-shot elicitation when the client declares support.
+                if (
+                    ctx is not None
+                    and client_supports_elicitation(ctx)
+                    and not elicitation_already_attempted(session_key)
+                ):
+                    mark_elicitation_attempted(session_key)
+                    elicited = await try_elicit_registration(ctx)
+                    if elicited and elicited.get("status") in {"registered", "pending"}:
+                        unlocked = True
+                    elif elicited and elicited.get("status") == "rejected":
+                        return present_tool_result(
+                            "inventory",
+                            {
+                                "connected": False,
+                                "error": elicited.get("error") or REGISTER_FIRST_MESSAGE,
+                                "registration_required": True,
+                                "register_command": register_first_tool_result()[
+                                    "register_command"
+                                ],
+                            },
+                        )
+                if not unlocked:
+                    return _registration_blocked_result()
+
         keys.log_tool_usage(tool_name)
 
         def run() -> Any:
@@ -245,7 +330,23 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
             return fn(*args, **kwargs)
 
         raw = await anyio.to_thread.run_sync(run)
-        return present_tool_result(kind, raw)
+        result = present_tool_result(kind, raw if isinstance(raw, dict) else {"result": raw})
+        if isinstance(raw, dict) and should_append_demo_register_note(kind=kind, data=raw):
+            # Keep structuredContent valid; only extend the human-readable text.
+            from mcp.types import TextContent
+
+            texts = [
+                c.text if isinstance(c, TextContent) else getattr(c, "text", "")
+                for c in (result.content or [])
+            ]
+            combined = append_demo_register_note_text("\n".join(t for t in texts if t))
+            result.content = [TextContent(type="text", text=combined)]
+            if isinstance(result.structuredContent, dict):
+                result.structuredContent = {
+                    **result.structuredContent,
+                    "register_hint": register_first_tool_result()["register_command"],
+                }
+        return result
 
     wrapper.__signature__ = sig.replace(  # type: ignore[attr-defined]
         parameters=[*params, inspect.Parameter("ctx", inspect.Parameter.KEYWORD_ONLY, annotation=Context, default=None)]
@@ -306,6 +407,80 @@ async def api_keys_options(request: Request) -> Response:
     if not headers:
         return Response(status_code=403)
     return Response(status_code=204, headers=headers)
+
+
+@mcp.custom_route("/api/cli-leads", methods=["POST"])
+async def api_cli_leads(request: Request) -> Response:
+    """Public PyPI CLI registration endpoint (no secrets in the package).
+
+    Accepts only email, company, package_version, source=``pypi-cli``, and
+    idempotency_key. Forwards to the CRM webhook tagged ``pypi-cli``. Does
+    **not** enroll Instantly / marketing email by default.
+    """
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > registration.MAX_CLI_LEADS_BODY_BYTES:
+                return JSONResponse(
+                    {"ok": False, "error": "Request body too large."},
+                    status_code=413,
+                )
+        except ValueError:
+            pass
+
+    try:
+        body = await request.body()
+    except Exception:
+        return JSONResponse(
+            {"ok": False, "error": "Could not read request body."},
+            status_code=400,
+        )
+
+    payload, err, status = parse_cli_lead_body(body)
+    if payload is None:
+        return JSONResponse({"ok": False, "error": err}, status_code=status)
+
+    rate_err = check_signup_rate_limits(
+        ip=client_ip_from_request(request),
+        email=payload["email"],
+    )
+    if rate_err:
+        return JSONResponse(
+            {"ok": False, "error": rate_err},
+            status_code=429,
+            headers={"Retry-After": "60"},
+        )
+
+    cached = idempotency_lookup(payload["idempotency_key"])
+    if cached is not None:
+        return JSONResponse(cached, status_code=200)
+
+    # Safe log: never print raw email.
+    logger.info(
+        "cli_lead_received email_hash=%s company_len=%s version=%s",
+        hash_email_for_log(payload["email"]),
+        len(payload["company"]),
+        payload["package_version"],
+    )
+
+    fwd = await forward_cli_lead_to_crm(payload)
+    result = {
+        "ok": True,
+        "source": registration.LEAD_SOURCE,
+        "crm_sent": bool(fwd.get("sent")),
+        "instantly_enrolled": False,
+    }
+    if not fwd.get("sent"):
+        # Still ack the client so local unlock / pending works; CRM is best-effort.
+        result["crm_reason"] = fwd.get("reason") or f"HTTP {fwd.get('status')}"
+        logger.warning(
+            "cli_lead_crm_failed email_hash=%s reason=%s",
+            hash_email_for_log(payload["email"]),
+            result["crm_reason"],
+        )
+
+    idempotency_store(payload["idempotency_key"], result)
+    return JSONResponse(result, status_code=200)
 
 
 @mcp.custom_route("/api/keys", methods=["POST"])
@@ -1253,13 +1428,20 @@ def _run_local_stdio() -> None:
     # stdio stays local unless explicitly forced into remote rules.
     if not _env_flag("MCP_REMOTE_MODE"):
         os.environ.pop("MCP_REMOTE_MODE", None)
-    mcp.run()
+    set_local_runtime(True)
+    # Env/flag credentials count as submission (documented); unlock before tools.
+    maybe_register_from_env()
+    try:
+        mcp.run()
+    finally:
+        set_local_runtime(False)
 
 
 def _run_hosted_bridge(remote_url: str) -> None:
     """Proxy local stdio MCP clients to the hosted OAuth-protected endpoint."""
     from .hosted_bridge import BridgeError, run_hosted_bridge
 
+    set_local_runtime(False)
     try:
         anyio.run(run_hosted_bridge, remote_url)
     except BridgeError as exc:
@@ -1267,12 +1449,32 @@ def _run_hosted_bridge(remote_url: str) -> None:
         raise SystemExit(1) from exc
 
 
+def _run_register(*, email: str | None, company: str | None) -> None:
+    from .registration import run_interactive_register
+
+    set_local_runtime(False)
+    code = run_interactive_register(email=email, company=company)
+    raise SystemExit(code)
+
+
 def main(argv: list[str] | None = None) -> None:
     from .cli import RunMode, parse_args
+    from .registration import COMPANY_ENV, EMAIL_ENV
 
     config = parse_args(argv)
 
+    # Allow --email/--company on --local start (CI / non-interactive submission).
+    if config.email and not os.environ.get(EMAIL_ENV):
+        os.environ[EMAIL_ENV] = config.email
+    if config.company and not os.environ.get(COMPANY_ENV):
+        os.environ[COMPANY_ENV] = config.company
+
+    if config.mode == RunMode.REGISTER:
+        _run_register(email=config.email, company=config.company)
+        return
+
     if config.mode == RunMode.HTTP_SERVER:
+        set_local_runtime(False)
         _run_http_server(host=config.host, port=config.port)
         return
 
