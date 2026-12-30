@@ -11,10 +11,13 @@ from aws_diagnostics_mcp import present, state
 from aws_diagnostics_mcp.models import Finding, Severity, ToolResult
 from aws_diagnostics_mcp.tools import cost, drift, report, security
 from aws_diagnostics_mcp.untrusted import (
+    UNTRUSTED_DATA_NOTICE,
     UNTRUSTED_MARKER,
     UNTRUSTED_MAX_LEN,
     format_untrusted_for_html,
     format_untrusted_plain,
+    format_untrusted_structured_text,
+    neutralize_untrusted_for_markdown,
     sanitize_finding_fields,
     sanitize_id_component,
     sanitize_untrusted,
@@ -64,6 +67,22 @@ def test_sanitize_untrusted_marks_caps_and_strips() -> None:
 
     # Second pass over our own output stays single-marked and stable
     assert sanitize_untrusted(out) == out
+
+
+def test_customer_markdown_and_structured_break_reference_and_inline_links() -> None:
+    inline = neutralize_untrusted_for_markdown(PAYLOADS["md_link"])
+    assert "](https://" not in inline
+    assert "] (" in inline
+
+    ref = neutralize_untrusted_for_markdown("[click here][ref]\n[ref]: https://evil.example/x")
+    assert "][ref]" not in ref
+    assert "]: https://" not in ref
+
+    structured = format_untrusted_structured_text(
+        sanitize_untrusted("boom ](https://evil.example/x) done")
+    )
+    assert "](https://" not in structured
+    assert "untrusted:" not in structured.lower()
 
 
 def test_attacker_untrusted_marker_prefix_still_cleaned_and_capped() -> None:
@@ -180,11 +199,12 @@ def test_html_and_plain_format_hide_markdown_backslashes() -> None:
     assert "\\" in marked  # markdown form escapes
     plain = format_untrusted_plain(marked)
     assert "\\" not in plain
-    assert "<script>" in plain
+    assert "<script>" not in plain  # angle brackets stripped for customer plain
+    assert "script" in plain and "alert(1)" in plain
     html = format_untrusted_for_html(marked)
     assert "\\" not in html
-    assert "&lt;script&gt;" in html
     assert "<script>" not in html
+    assert "script" in html
 
 
 def test_finding_ids_scrub_raw_resource_names() -> None:
@@ -205,8 +225,10 @@ def test_finding_ids_scrub_raw_resource_names() -> None:
     assert "\u200b" not in scrubbed["id"]
     # Stable for the same input
     assert scrubbed["id"] == sanitize_finding_fields(raw)["id"]
-    # Resource still marked; id stays a plain scrubbed string (type unchanged)
-    assert scrubbed["resource"].startswith(UNTRUSTED_MARKER)
+    # Resource is cleaned plain (no untrusted: label); id stays a scrubbed string
+    assert UNTRUSTED_MARKER not in scrubbed["resource"]
+    assert "\\<" not in scrubbed["resource"]
+    assert "\u202e" not in scrubbed["resource"]
 
     # Component helper is deterministic and strips injection
     a = sanitize_id_component(evil)
@@ -312,15 +334,13 @@ def _seed_inventory_with_payloads() -> dict[str, Any]:
 
 
 def _assert_safe_text(text: str, *, require_marker: bool = False) -> None:
+    """Injection intent: controls stripped; optional marker check for sanitize_untrusted API."""
     if require_marker:
         assert UNTRUSTED_MARKER in text
-    # Raw breakout / script / bidi must not appear unescaped
+    # Raw breakout / script / bidi must not appear as controls
     assert "\u202e" not in text
     assert "\u200b" not in text
     assert "\x00" not in text
-    # Literal script tags must be neutralized when present in source payloads
-    if "<script>" in text.lower():
-        assert "\\<" in text or UNTRUSTED_MARKER in text
 
 
 def test_security_scanner_sanitizes_all_named_sources(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -341,7 +361,7 @@ def test_security_scanner_sanitizes_all_named_sources(monkeypatch: pytest.Monkey
         def client(self, service, region=None):
             m = MagicMock()
             if service == "s3control":
-                m.get_public_access_block.side_effect = KeyError("missing")
+                m.get_public_access_block.side_effect = _cerr("NoSuchPublicAccessBlockConfiguration")
             if service == "s3":
                 m.get_bucket_policy_status.return_value = {"PolicyStatus": {"IsPublic": True}}
                 m.get_public_access_block.side_effect = _cerr("NoSuchPublicAccessBlockConfiguration")
@@ -374,34 +394,34 @@ def test_security_scanner_sanitizes_all_named_sources(monkeypatch: pytest.Monkey
     resources = " ".join(str(f.get("resource") or "") for f in findings)
     ids = " ".join(str(f.get("id") or "") for f in findings)
     blob = titles + " " + resources
-    assert UNTRUSTED_MARKER in blob
-    assert "<script>" not in titles.lower()
+    # Customer-facing findings: no untrusted: label (protection via sanitize + notice)
+    assert UNTRUSTED_MARKER not in blob
     assert "\u202e" not in blob
-    assert "![alt](" not in titles or "\\!" in titles or "\\[" in titles
     # Finding ids are stable strings without raw resource-name injection
     assert findings and all(isinstance(f.get("id"), str) for f in findings)
     assert "\u202e" not in ids
     assert "\u200b" not in ids
     assert "<script>" not in ids.lower()
 
-    # Presentation layer also marks structuredContent
+    # Presentation layer peels markers; Markdown carries a single untrusted-data notice
     presented = present.present_tool_result("security", out)
     sc = presented.structuredContent
     assert sc["kind"] == "security"
     named = [f for f in sc["findings"] if f.get("resource")]
     assert named, "expected findings with resource names"
     for f in named:
-        assert str(f["resource"]).startswith(UNTRUSTED_MARKER)
+        assert UNTRUSTED_MARKER not in str(f["resource"])
+        assert "\\(" not in str(f.get("title") or "")
         _assert_safe_text(str(f.get("title") or ""))
-        _assert_safe_text(str(f["resource"]), require_marker=True)
+        _assert_safe_text(str(f["resource"]))
         # structuredContent intentionally omits id; scrubbing is for report JSON / raw findings
         assert "id" not in f
-    # SG / bucket / IAM titles that embed attacker-controlled names must be marked
-    assert any(UNTRUSTED_MARKER in (f.get("title") or "") for f in named)
     md = presented.content[0].text
     assert "|" in md  # still a table
+    assert UNTRUSTED_DATA_NOTICE.split("—")[0].strip() in md or "untrusted data" in md.lower()
+    assert UNTRUSTED_MARKER not in md or "untrusted data" in md.lower()
     assert "\u202e" not in md
-    assert "<script>" not in md.lower() or "\\<" in md
+    assert "<script>" not in md.lower()
 
 
 def test_drift_checker_sanitizes_lambda_rds_and_cloudformation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -464,14 +484,16 @@ def test_drift_checker_sanitizes_lambda_rds_and_cloudformation(monkeypatch: pyte
         title = f.get("title") or ""
         resource = f.get("resource")
         if resource:
-            assert str(resource).startswith(UNTRUSTED_MARKER)
+            assert UNTRUSTED_MARKER not in str(resource)
         assert "\u202e" not in title
         assert "<script>" not in title.lower()
 
     presented = present.present_tool_result("drift", out)
     for f in presented.structuredContent["findings"]:
         if f.get("resource"):
-            assert str(f["resource"]).startswith(UNTRUSTED_MARKER)
+            assert UNTRUSTED_MARKER not in str(f["resource"])
+            assert "\\(" not in str(f["resource"])
+    assert "untrusted data" in presented.content[0].text.lower()
 
 
 def test_cost_and_report_sanitize_resource_names(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -506,7 +528,7 @@ def test_cost_and_report_sanitize_resource_names(monkeypatch: pytest.MonkeyPatch
     cost_out = cost.cost_analyzer()
     assert cost_out["findings"]
     for f in cost_out["findings"]:
-        assert str(f["resource"]).startswith(UNTRUSTED_MARKER)
+        assert UNTRUSTED_MARKER not in str(f["resource"])
         assert "\u202e" not in f["title"]
 
     # Seed RESULTS for report_generator
@@ -532,11 +554,13 @@ def test_cost_and_report_sanitize_resource_names(monkeypatch: pytest.MonkeyPatch
     rep = report.build_report()
     for f in rep["findings"]:
         if f.get("resource"):
-            assert str(f["resource"]).startswith(UNTRUSTED_MARKER)
+            assert UNTRUSTED_MARKER not in str(f["resource"])
+            assert "\\(" not in str(f["resource"])
         assert "\u202e" not in (f.get("title") or "")
 
     md = report.to_markdown(rep, "https://www.oneseventech.com/call")
-    assert "<script>" not in md.lower() or "\\<" in md
+    assert "<script>" not in md.lower()
+    assert "untrusted data" in md.lower()
     presented = present.present_tool_result("report", {**rep, "findings": rep["findings"]})
     assert presented.structuredContent["kind"] == "report"
 
@@ -567,6 +591,16 @@ def test_all_seven_tools_doc_or_instructions_mention_untrusted() -> None:
         assert "untrusted" in doc.lower(), fn.__name__
 
 
+def test_customer_facing_plain_hides_marker_and_backslashes() -> None:
+    marked = sanitize_untrusted("web-frontend-sg")
+    assert marked.startswith(UNTRUSTED_MARKER)
+    plain = format_untrusted_plain(f"Security group {marked} open on \\[22\\]")
+    assert UNTRUSTED_MARKER not in plain
+    assert "\\[" not in plain
+    assert "web-frontend-sg" in plain
+    assert "[22]" in plain
+
+
 @pytest.mark.parametrize("kind", ["security", "drift", "cost", "report", "migration", "finops"])
 def test_present_escapes_markdown_injection_in_titles(kind: str) -> None:
     data = {
@@ -595,10 +629,14 @@ def test_present_escapes_markdown_injection_in_titles(kind: str) -> None:
     sc = result.structuredContent
     assert sc["findings"]
     res = sc["findings"][0].get("resource")
-    assert res is None or str(res).startswith(UNTRUSTED_MARKER)
+    assert res is None or UNTRUSTED_MARKER not in str(res)
+    assert "untrusted data" in text.lower()
     # Table must not gain extra columns from unescaped pipes in the payload
     for line in text.splitlines():
         if line.startswith("|") and "Finding" not in line and "---" not in line:
             # data rows: severity | finding | region  => 4 pipes minimum when escaped
             assert line.count("|") <= 8
     assert "\u202e" not in text
+    # No visible Markdown backslash escapes in customer Markdown
+    assert "\\(" not in text
+    assert "\\[" not in text

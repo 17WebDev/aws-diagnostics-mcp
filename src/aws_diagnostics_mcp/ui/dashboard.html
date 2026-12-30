@@ -288,14 +288,18 @@
       .replace(/'/g, "&#39;");
   }
 
-  // Undo Markdown escapes applied to AWS-derived text, then HTML-escape for display.
-  // Keeps the untrusted: marker; never leaves \\( or \\[ visible for ordinary names.
+  // Peel untrusted: labels, undo Markdown escapes, then HTML-escape for display.
+  // Never leaves \\( or \\[ or an untrusted: prefix visible for ordinary names.
+  function stripUntrustedMarker(value) {
+    return String(value == null ? "" : value).replace(/\buntrusted:\s*/gi, "");
+  }
+
   function unescapeMd(value) {
     return String(value == null ? "" : value).replace(/\\([\\|`[\]()<>{}])/g, "$1");
   }
 
   function escText(value) {
-    return esc(unescapeMd(value));
+    return esc(unescapeMd(stripUntrustedMarker(value)));
   }
 
   function errorCount(data) {
@@ -478,14 +482,15 @@
     function spendMoney(n) {
       return spendAvailable ? money(n) : "unavailable";
     }
+    var monthLabel = k.latest_month ? String(k.latest_month) : "latest full month";
     var latestPeak = esc(spendMoney(k.latest_gross_usd)) +
       '<span class="muted" style="display:block;font-size:11px;font-weight:600;margin-top:4px">Peak ' +
       esc(spendMoney(k.peak_gross_usd)) + "</span>";
     var boxes =
       '<div class="kpi-grid">' +
-        kpiBox("Latest / peak gross", latestPeak) +
-        kpiBox("Refunds & credits", esc(spendMoney(k.refunds_and_credits_usd)), { green: true }) +
-        kpiBox("Net spend", esc(spendMoney(k.net_spend_usd)), { accent: true }) +
+        kpiBox("Latest / peak gross (" + escText(monthLabel) + ")", latestPeak) +
+        kpiBox("Refunds & credits (" + escText(monthLabel) + " only)", esc(spendMoney(k.refunds_and_credits_usd)), { green: true }) +
+        kpiBox("Net spend (" + escText(monthLabel) + " only)", esc(spendMoney(k.net_spend_usd)), { accent: true }) +
         kpiBox("MoM net spend", esc(spendAvailable ? pct(k.mom_net_change_pct) : "unavailable"), { accent: true }) +
       "</div>";
 
@@ -748,7 +753,7 @@
     method: "ui/initialize",
     params: {
       protocolVersion: PROTOCOL,
-      appInfo: { name: "aws-diagnostics", version: "0.2.0" },
+      appInfo: { name: "aws-diagnostics", version: "0.2.1" },
       appCapabilities: {}
     }
   });

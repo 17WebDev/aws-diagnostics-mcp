@@ -297,7 +297,11 @@ def test_windows_lock_uses_msvcrt(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
             calls.append((mode, nbytes))
             if mode == FakeMsvcrt.LK_NBLCK:
                 if held["locked"]:
-                    raise OSError(errno.EDEADLOCK, "Resource deadlock avoided")
+                    # EDEADLOCK is Linux/Windows; macOS only defines EDEADLK.
+                    raise OSError(
+                        getattr(errno, "EDEADLOCK", None) or errno.EDEADLK,
+                        "Resource deadlock avoided",
+                    )
                 held["locked"] = True
             elif mode == FakeMsvcrt.LK_UNLCK:
                 held["locked"] = False

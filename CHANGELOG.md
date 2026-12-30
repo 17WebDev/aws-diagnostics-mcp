@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.2.1
+
+Catch-up release so the self-install (PyPI) package matches the hosted server
+after PR #21 and PR #22, plus real-account output accuracy fixes. No new tools.
+
+### Output accuracy (real-account scan follow-ups)
+
+- S3 public findings use effective exposure: `RestrictPublicBuckets` /
+  `IgnorePublicAcls` neutralize existing public policies/ACLs;
+  `BlockPublicPolicy` / `BlockPublicAcls` do not. Priority is confirmed
+  public (critical) → any unverified path (medium, naming what is blocked
+  vs unchecked) → neutralized info only when every public path is confirmed
+  blocked. Policy/ACL read denials get a per-bucket unverified finding
+  (not critical, does not call the bucket public).
+- `public_storage_buckets` KPI counts distinct effectively public buckets
+  (critical findings with a resource), not every `public_storage` finding.
+- Customer-facing text, JSON, Markdown, PDF, and the dashboard no longer show
+  an `untrusted:` label or visible Markdown backslash escapes. Names stay
+  sanitized; tool Markdown, structured JSON (`notice`), PDF, and error
+  replies each include a single untrusted-data notice. Structured `error`
+  fields neutralize raw `](…)` / reference-link breakouts.
+- ICMP/ICMPv6 security-group rules describe type/code (not “ports”).
+- Cost refunds/credits and net spend are labeled with the latest full month.
+- RDS instances already on a `*.micro` class are not suggested for downsizing.
+- Admin access inherited only through IAM groups is not scanned (needs
+  `iam:ListGroupsForUser` / group policy reads not in the read-only policy).
+- Windows lock test uses portable `EDEADLOCK`/`EDEADLK` for macOS.
+
+### Security and session hardening (from #21)
+
+- Hosted MCP sessions can no longer be taken over by typing someone else’s
+  email. Binding uses the concrete access token (or API key), not the email
+  address.
+- Text copied from AWS into findings, errors, and reports is cleaned so
+  untrusted content cannot break Markdown or hide inside the model’s
+  context. Scores, finding counts, and field types are unchanged.
+- CLI signup idempotency no longer drops recent completed rows under load; at
+  capacity, new keys get a retryable response instead.
+- Finding ids stay unique when cleaned text would otherwise collide, while
+  ordinary names keep the same ids as before.
+
+### Clearer incomplete scans and cost wording (from #21 / #22)
+
+- When some AWS checks fail, text summaries, the dashboard, and exported
+  Markdown/PDF reports say the scan is incomplete (with the true error count)
+  instead of looking like a clean account. A truly clean account still says so.
+- Long error lists say they were shortened; the total count is still accurate.
+- Cost Explorer: if the detailed record-type breakdown is unavailable but the
+  service-only fallback works, spend totals still show and the scan is not
+  marked incomplete — with a note that refunds/credits may not be separated.
+- When Cost Explorer cannot return spend at all, summaries show spend as
+  unavailable rather than `$0.00` (real zero spend still shows as `$0.00`).
+- Inventory connection failures show the cleaned error on the dashboard instead
+  of an empty inventory.
+
 ## 0.2.0
 
 ### Breaking (local / offline mode)

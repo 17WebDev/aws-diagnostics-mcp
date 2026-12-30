@@ -20,6 +20,8 @@ def test_pdf_source_uses_next_steps_constant() -> None:
 
 
 def test_pdf_cta_uses_next_steps_not_book_a_fix(tmp_path: Path) -> None:
+    from aws_diagnostics_mcp.untrusted import UNTRUSTED_DATA_NOTICE
+
     rep = {
         "generated_at": "2026-03-24T00:00:00+00:00",
         "generator": "OneSeven Tech AWS Diagnostics MCP",
@@ -42,6 +44,12 @@ def test_pdf_cta_uses_next_steps_not_book_a_fix(tmp_path: Path) -> None:
     assert "NEXT STEPS" in text
     assert "Review Your Findings" in text
     assert "oneseventech.com/call" in text
+    # Single plain untrusted-data notice (no per-name labels).
+    assert "untrusted data" in text.lower()
+    assert text.lower().count("untrusted data") == 1
+    assert "untrusted:" not in text.lower()
+    # Notice text is present (PDF extract may soft-wrap).
+    assert "AWS-derived" in text or UNTRUSTED_DATA_NOTICE.split("—")[0].strip() in text
 
 
 def test_pdf_does_not_show_markdown_backslash_escapes(tmp_path: Path) -> None:
@@ -59,8 +67,10 @@ def test_pdf_does_not_show_markdown_backslash_escapes(tmp_path: Path) -> None:
             "category": "public_storage",
         }
     )
-    # Sanitized markdown form still has backslashes (for MD consumers).
-    assert "\\" in finding["title"]
+    # Customer-facing fields are plain (no untrusted: label, no MD backslashes).
+    assert "\\" not in finding["title"]
+    assert "untrusted:" not in finding["title"].lower()
+    assert "<script>" not in finding["title"].lower()
     rep = {
         "generated_at": "2026-03-24T00:00:00+00:00",
         "generator": "OneSeven Tech AWS Diagnostics MCP",

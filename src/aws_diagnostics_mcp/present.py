@@ -8,7 +8,14 @@ from typing import Any
 from mcp.types import CallToolResult, TextContent
 
 from .ui import DASHBOARD_URI
-from .untrusted import sanitize_error_list, sanitize_error_text, sanitize_finding_fields, sanitize_finding_text
+from .untrusted import (
+    UNTRUSTED_DATA_NOTICE,
+    format_untrusted_structured_text,
+    neutralize_untrusted_for_markdown,
+    sanitize_error_list,
+    sanitize_error_text,
+    sanitize_finding_fields,
+)
 
 # Keep structured payloads well under host limits; never embed base64 PDFs.
 _MAX_FINDINGS = 50
@@ -51,8 +58,23 @@ def _fmt_pct(value: Any) -> str:
 
 
 def _escape_md(text: Any) -> str:
-    # Strip controls / invisible chars and neutralize Markdown breakouts.
-    return sanitize_finding_text(text)
+    # Customer-readable Markdown: neutralize injection without visible ``\\(`` escapes.
+    return neutralize_untrusted_for_markdown(text)
+
+
+def _untrusted_notice_lines() -> list[str]:
+    """Single notice so models treat AWS text as data without per-name labels."""
+    return [f"**Note:** {UNTRUSTED_DATA_NOTICE}", ""]
+
+
+def _structured_notice() -> dict[str, str]:
+    """Top-level structuredContent notice (exactly once per tool result)."""
+    return {"notice": UNTRUSTED_DATA_NOTICE}
+
+
+def _customer_error_text(value: Any) -> str:
+    """Sanitize + neutralize link breakouts for structured/JSON error fields."""
+    return format_untrusted_structured_text(sanitize_error_text(value))
 
 
 def _error_stats(data: dict[str, Any]) -> tuple[int, bool]:
@@ -94,8 +116,10 @@ def _errors_fields(data: dict[str, Any], *, limit: int = _DASHBOARD_ERROR_LIMIT)
     if not isinstance(total, int) or total < 0:
         total = len(errs)
     truncated = bool(data.get("errors_truncated")) or total > limit
+    # Peel labels and neutralize link breakouts for customer-facing structuredContent.
+    cleaned = [format_untrusted_structured_text(e) for e in sanitize_error_list(errs, limit=limit)]
     return {
-        "errors": sanitize_error_list(errs, limit=limit),
+        "errors": cleaned,
         "errors_total": total,
         "errors_truncated": truncated,
     }
@@ -139,9 +163,18 @@ def _count_by_severity(findings: list[dict[str, Any]]) -> dict[str, int]:
 
 
 def _security_kpis(data: dict[str, Any], findings: list[dict[str, Any]]) -> dict[str, int]:
+    # Count distinct effectively-public buckets (critical public_storage with a resource),
+    # not every finding in the category (account-level PAB / neutralized notes excluded).
+    public_buckets = {
+        str(f.get("resource"))
+        for f in findings
+        if f.get("category") == "public_storage"
+        and str(f.get("severity") or "").lower() == "critical"
+        and f.get("resource")
+    }
     return {
         "critical_issues": sum(1 for f in findings if str(f.get("severity")).lower() == "critical"),
-        "public_storage_buckets": sum(1 for f in findings if f.get("category") == "public_storage"),
+        "public_storage_buckets": len(public_buckets),
         "open_network_rules": sum(1 for f in findings if f.get("category") == "network_exposure"),
         "total_findings": int(data.get("findings_count") or len(findings)),
     }
@@ -169,7 +202,9 @@ def _cost_kpis(spend: dict[str, Any] | None) -> dict[str, Any]:
     refunds = float(latest.get("refunds_and_credits_usd") or 0)
     net = float(latest.get("net_usd") or 0)
     mom = (spend or {}).get("month_over_month_change_pct")
+    latest_month = latest.get("month") or None
     return {
+        "latest_month": latest_month,
         "latest_gross_usd": latest_gross,
         "peak_gross_usd": peak_gross,
         "refunds_and_credits_usd": refunds,
@@ -205,8 +240,9 @@ def _inventory_structured(data: dict[str, Any]) -> dict[str, Any]:
         regions_enabled_list = []
     return {
         "kind": "inventory",
+        **_structured_notice(),
         "connected": data.get("connected"),
-        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "account_hash": data.get("account_hash"),
         "principal_type": data.get("principal_type"),
         "regions_enabled": regions_enabled_n,
@@ -223,7 +259,8 @@ def _cost_structured(data: dict[str, Any]) -> dict[str, Any]:
     findings = _cap_findings(data.get("findings"))
     return {
         "kind": "cost",
-        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
+        **_structured_notice(),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "findings_count": data.get("findings_count", len(findings)),
         "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
         "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
@@ -242,7 +279,8 @@ def _security_structured(data: dict[str, Any]) -> dict[str, Any]:
     findings = _cap_findings(raw)
     return {
         "kind": "security",
-        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
+        **_structured_notice(),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "kpis": _security_kpis(data, for_kpi),
         "findings": findings,
         **_errors_fields(data),
@@ -254,7 +292,8 @@ def _drift_structured(data: dict[str, Any]) -> dict[str, Any]:
     findings = _cap_findings(data.get("findings"))
     return {
         "kind": "drift",
-        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
+        **_structured_notice(),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "kpis": {
             "findings_count": data.get("findings_count", len(findings)),
             "cloudformation_stacks": data.get("cloudformation_stacks"),
@@ -331,7 +370,8 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
     spend = data.get("spend") if isinstance(data.get("spend"), dict) else {}
     return {
         "kind": "report",
-        "error": sanitize_error_text(data["error"]) if data.get("error") else data.get("error"),
+        **_structured_notice(),
+        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
         "severity_counts": severity,
         "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
         "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
@@ -345,7 +385,9 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
         **_errors_fields(data),
         "pdf": _pdf_info(data),
         "cta": {"text": cta_text, "url": cta_url},
-        "pdf_error": sanitize_error_text(data["pdf_error"]) if data.get("pdf_error") else data.get("pdf_error"),
+        "pdf_error": (
+            _customer_error_text(data["pdf_error"]) if data.get("pdf_error") else data.get("pdf_error")
+        ),
         "next_step": data.get("next_step"),
     }
 
@@ -377,14 +419,23 @@ def build_structured_content(kind: str, data: dict[str, Any]) -> dict[str, Any]:
 def markdown_for(kind: str, data: dict[str, Any]) -> str:
     """Clean Markdown summary + table for text-only clients."""
     if not isinstance(data, dict):
-        return "Tool returned an unexpected result."
+        return "\n".join([*_untrusted_notice_lines(), "Tool returned an unexpected result."])
     if data.get("error") and kind != "inventory":
-        return f"**Error:** {_escape_md(data['error'])}"
+        return "\n".join([
+            *_untrusted_notice_lines(),
+            f"**Error:** {_escape_md(data['error'])}",
+        ])
     if kind == "inventory" and data.get("connected") is False:
-        return f"**Connection failed:** {_escape_md(data.get('error') or 'Unknown error.')}"
+        return "\n".join([
+            *_untrusted_notice_lines(),
+            f"**Connection failed:** {_escape_md(data.get('error') or 'Unknown error.')}",
+        ])
     if kind == "inventory" and data.get("error") and data.get("connected") is not True and not data.get("account_hash"):
         # Fail-outright payloads that omit connected=False still must not render an empty table.
-        return f"**Connection failed:** {_escape_md(data.get('error') or 'Unknown error.')}"
+        return "\n".join([
+            *_untrusted_notice_lines(),
+            f"**Connection failed:** {_escape_md(data.get('error') or 'Unknown error.')}",
+        ])
 
     if kind == "inventory":
         counts = data.get("counts") or {}
@@ -392,6 +443,7 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
         lines = [
             "## AWS Inventory",
             "",
+            *_untrusted_notice_lines(),
             f"Account (hashed): `{_escape_md(data.get('account_hash') or 'n/a')}`  ",
             f"Principal: {_escape_md(data.get('principal_type') or 'n/a')}  ",
             f"Regions enabled: {_fmt_int(data.get('regions_enabled'))} · "
@@ -422,13 +474,16 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
         def _spend_usd(value: Any) -> str:
             return _fmt_usd(value) if spend_available else "unavailable"
 
+        month_label = kpis.get("latest_month") or "latest full month"
         lines = [
             "## AWS Cost Analysis",
             "",
-            f"Latest gross: **{_spend_usd(kpis['latest_gross_usd'])}** · "
+            *_untrusted_notice_lines(),
+            f"Latest gross ({_escape_md(month_label)}): **{_spend_usd(kpis['latest_gross_usd'])}** · "
             f"Peak gross: **{_spend_usd(kpis['peak_gross_usd'])}**  ",
-            f"Refunds & credits: **{_spend_usd(kpis['refunds_and_credits_usd'])}** · "
-            f"Net spend: **{_spend_usd(kpis['net_spend_usd'])}**  ",
+            f"Refunds & credits ({_escape_md(month_label)} only): "
+            f"**{_spend_usd(kpis['refunds_and_credits_usd'])}** · "
+            f"Net spend ({_escape_md(month_label)} only): **{_spend_usd(kpis['net_spend_usd'])}**  ",
             f"MoM net change: **{_fmt_pct(kpis['mom_net_change_pct']) if spend_available else 'unavailable'}**",
             "",
             f"Estimated savings: **{_fmt_usd(data.get('estimated_monthly_savings_usd'))}/mo** "
@@ -476,6 +531,7 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
         lines = [
             "## AWS Security Posture",
             "",
+            *_untrusted_notice_lines(),
             f"Critical issues: **{_fmt_int(kpis['critical_issues'])}** · "
             f"Public storage: **{_fmt_int(kpis['public_storage_buckets'])}** · "
             f"Open network rules: **{_fmt_int(kpis['open_network_rules'])}** · "
@@ -505,6 +561,7 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
         lines = [
             "## AWS Config Drift",
             "",
+            *_untrusted_notice_lines(),
             f"Findings: **{_fmt_int(data.get('findings_count', len(findings)))}** · "
             f"CloudFormation stacks: **{_fmt_int(data.get('cloudformation_stacks'))}** · "
             f"Unmanaged EC2/RDS: **{_fmt_int(data.get('unmanaged_ec2_rds'))}** · "
@@ -607,6 +664,7 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
         lines = [
             "## AWS Diagnostics Report",
             "",
+            *_untrusted_notice_lines(),
             f"Total findings: **{_fmt_int(total)}**  ",
             f"Critical: **{_fmt_int(severity.get('critical'))}** · "
             f"High: **{_fmt_int(severity.get('high'))}** · "

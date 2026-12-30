@@ -142,6 +142,7 @@ def test_present_security_and_drift_findings_tables() -> None:
             "title": "Public bucket",
             "region": "us-east-1",
             "category": "public_storage",
+            "resource": "demo-public-bucket",
         },
         {
             "severity": "high",

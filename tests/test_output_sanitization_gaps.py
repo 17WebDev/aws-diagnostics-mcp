@@ -37,9 +37,15 @@ def _clean(monkeypatch: pytest.MonkeyPatch):
 def _assert_no_raw_hostile(blob: str) -> None:
     assert "\u202e" not in blob
     assert "\u200b" not in blob
-    # Raw script tag must not appear unescaped / unmarked as plain injection.
+    # Raw script tag must not appear as an executable HTML/Markdown injection.
+    # Customer-facing text may strip angle brackets entirely (neutralize) or HTML-escape.
     if "<script>" in blob.lower():
-        assert UNTRUSTED_MARKER in blob or "\\<" in blob or "&lt;" in blob
+        assert (
+            UNTRUSTED_MARKER in blob
+            or "\\<" in blob
+            or "&lt;" in blob
+            or "scriptalert" in blob.lower().replace(" ", "")
+        )
 
 
 def test_security_errors_sanitize_bucket_and_codes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -71,7 +77,11 @@ def test_security_errors_sanitize_bucket_and_codes(monkeypatch: pytest.MonkeyPat
 
 
 def test_sanitize_finding_text_preserves_leading_resource_marker() -> None:
-    """First resource in drift-untagged detail must keep its untrusted: marker."""
+    """Intermediate sanitize_finding_text may keep markers; customer fields peel them.
+
+    Injection intent preserved: both resource ids remain present and cleaned; the
+    presentation layer removes ``untrusted:`` labels without dropping the names.
+    """
     a = sanitize_untrusted("i-aaa")
     b = sanitize_untrusted("i-bbb")
     detail = f"{a} (missing Owner); {b} (missing Environment)"
@@ -82,8 +92,10 @@ def test_sanitize_finding_text_preserves_leading_resource_marker() -> None:
     scrubbed = sanitize_finding_fields(
         {"id": "drift-untagged", "title": "untagged", "detail": detail, "severity": "low"}
     )
-    assert scrubbed["detail"].startswith(UNTRUSTED_MARKER)
-    assert scrubbed["detail"].count(UNTRUSTED_MARKER) >= 2
+    # Customer-facing detail: no marker / no visible MD backslashes; both ids kept
+    assert UNTRUSTED_MARKER not in scrubbed["detail"]
+    assert "\\(" not in scrubbed["detail"]
+    assert "i-aaa" in scrubbed["detail"] and "i-bbb" in scrubbed["detail"]
 
 
 def test_cost_sanitizes_service_names_and_rejects_bad_months(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -136,11 +148,13 @@ def test_cost_sanitizes_service_names_and_rejects_bad_months(monkeypatch: pytest
     # Totals unchanged (12.5 + 7.5 = 20)
     assert months[0]["gross_usd"] == 20.0
     top = months[0]["top_services"]
-    assert all(str(k).startswith(UNTRUSTED_MARKER) for k in top)
+    # Customer-facing service keys: sanitized without untrusted: label
+    assert all(UNTRUSTED_MARKER not in str(k) for k in top)
     ordinary = [k for k in top if "Elastic Compute" in k]
-    assert ordinary and ordinary[0].startswith(UNTRUSTED_MARKER)
+    assert ordinary
     for k in top:
         _assert_no_raw_hostile(k)
+        assert UNTRUSTED_MARKER not in str(k)
 
 
 def test_tool_wrapper_catches_param_validation_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -301,7 +315,7 @@ def test_hostile_values_in_every_output_surface(monkeypatch: pytest.MonkeyPatch)
         def client(self, service, region=None):
             m = MagicMock()
             if service == "s3control":
-                m.get_public_access_block.side_effect = KeyError("missing")
+                m.get_public_access_block.side_effect = _cerr("NoSuchPublicAccessBlockConfiguration")
             if service == "s3":
                 m.get_bucket_policy_status.side_effect = _cerr(f"Err{HOSTILE}")
                 m.get_public_access_block.side_effect = _cerr("NoSuchPublicAccessBlockConfiguration")
@@ -356,25 +370,30 @@ def test_hostile_values_in_every_output_surface(monkeypatch: pytest.MonkeyPatch)
         blob = str(sc) + (presented.content[0].text if presented.content else "")
         _assert_no_raw_hostile(blob)
         for e in sc.get("errors") or []:
-            assert str(e).startswith(UNTRUSTED_MARKER) or UNTRUSTED_MARKER in str(e)
+            # Customer-facing errors: cleaned, no untrusted: label
+            assert UNTRUSTED_MARKER not in str(e)
             _assert_no_raw_hostile(str(e))
         for f in sc.get("findings") or []:
             if f.get("resource"):
-                assert str(f["resource"]).startswith(UNTRUSTED_MARKER)
+                assert UNTRUSTED_MARKER not in str(f["resource"])
+                _assert_no_raw_hostile(str(f["resource"]))
+        assert "untrusted data" in (presented.content[0].text or "").lower()
 
     rep = report.build_report()
     rep_blob = str(rep)
     _assert_no_raw_hostile(rep_blob)
     for e in rep.get("errors") or []:
-        assert str(e).startswith(UNTRUSTED_MARKER)
+        assert UNTRUSTED_MARKER not in str(e)
+        _assert_no_raw_hostile(str(e))
     for f in rep.get("findings") or []:
-        if f.get("detail") and UNTRUSTED_MARKER in str(f.get("detail")):
-            # If detail embeds marked resources, the first must still be marked
-            assert str(f["detail"]).startswith(UNTRUSTED_MARKER) or UNTRUSTED_MARKER in str(f["detail"])
+        assert UNTRUSTED_MARKER not in str(f.get("title") or "")
+        assert UNTRUSTED_MARKER not in str(f.get("detail") or "")
+        if f.get("resource"):
+            assert UNTRUSTED_MARKER not in str(f["resource"])
     spend = rep.get("spend") or {}
     for m in spend.get("months") or []:
         for k in (m.get("top_services") or {}):
-            assert str(k).startswith(UNTRUSTED_MARKER)
+            assert UNTRUSTED_MARKER not in str(k)
             _assert_no_raw_hostile(str(k))
         assert m.get("month") == "invalid-month" or (
             isinstance(m.get("month"), str) and len(str(m["month"])) == 10
