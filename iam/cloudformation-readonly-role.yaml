@@ -98,7 +98,6 @@ Resources:
                   - ce:GetSavingsPlansUtilization
                   - budgets:DescribeBudgets
                   - compute-optimizer:GetEC2InstanceRecommendations
-                  - compute-optimizer:GetEBSVolumeRecommendations
                 Resource: "*"
               - Sid: CloudFormationDriftReads
                 Effect: Allow

@@ -471,11 +471,14 @@ def demo_migration_result(workload_context: dict[str, Any] | None = None) -> Too
                 recommendation="Track this blocker in the migration wave plan and validate exit criteria.",
             )
         )
+    # Mirror live scoring: on-prem blockers must never present as "ready".
+    readiness_score = 48 if context.get("on_prem_blockers") else 58
+    readiness_band = "blocked" if readiness_score < 55 else "needs_work"
     result.summary = {
         "demo_mode": True,
         "findings_count": len(result.findings),
-        "readiness_score": 58,
-        "readiness_band": "needs_work",
+        "readiness_score": readiness_score,
+        "readiness_band": readiness_band,
         "legacy_ec2_instances": 1,
         "outdated_rds_instances": 1,
         "outdated_lambda_functions": 1,
@@ -534,16 +537,16 @@ def demo_finops_result() -> ToolResult:
             recommendation="Delete unused classic load balancers or migrate remaining traffic to ALB/NLB.",
         ),
         Finding(
-            id="demo-finops-ec2-underutilized-i-0demoidle3333333",
+            id="demo-finops-co-i-0demodownsize01",
             tool="finops_cost_auditor",
             category="rightsizing",
             severity=Severity.MEDIUM,
-            title=f"{DEMO_LABEL} Underutilized EC2 i-0demoidle3333333 (c5.2xlarge)",
-            detail="Average CPU 1.8% over the last 14 days (sample).",
-            resource="i-0demoidle3333333",
-            region="us-west-2",
-            estimated_monthly_savings_usd=124.1,
-            recommendation="Downsize, schedule, or move to Spot / Graviton / serverless where appropriate.",
+            title=f"{DEMO_LABEL} Compute Optimizer: Over Provisioned i-0demodownsize01",
+            detail="Current m5.2xlarge → recommended m5.large (sample; complementary to cost_analyzer idle checks).",
+            resource="i-0demodownsize01",
+            region="us-east-1",
+            estimated_monthly_savings_usd=40.0,
+            recommendation="Validate performance, then apply the rightsizing recommendation in a change window.",
         ),
         Finding(
             id="demo-finops-sp-low-coverage",
@@ -594,12 +597,13 @@ def demo_finops_result() -> ToolResult:
         },
         "rightsizing_opportunities": [
             {
-                "resource": "i-0demoidle3333333",
-                "region": "us-west-2",
-                "current_type": "c5.2xlarge",
-                "signal": "low_cpu",
-                "avg_cpu_pct": 1.8,
-                "source": "cloudwatch",
+                "resource": "i-0demodownsize01",
+                "region": "us-east-1",
+                "current_type": "m5.2xlarge",
+                "recommended_type": "m5.large",
+                "finding": "OVER_PROVISIONED",
+                "source": "compute_optimizer",
+                "estimated_monthly_savings_usd": 40.0,
             }
         ],
         "commitment_discounts": {

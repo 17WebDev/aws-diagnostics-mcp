@@ -80,8 +80,13 @@ def _sanitize_workload_context(context: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# High-severity foundation gaps / incomplete inventory must never score as "ready".
+_READY_SCORE_FLOOR = 80
+_NEEDS_WORK_CAP = 54
+
+
 def _readiness_band(score: int) -> str:
-    if score >= 80:
+    if score >= _READY_SCORE_FLOOR:
         return "ready"
     if score >= 55:
         return "needs_work"
@@ -220,7 +225,9 @@ def migration_readiness_assessor(
 
     custom_vpcs = [v for v in vpcs if not v.get("default")]
     default_only = bool(vpcs) and not custom_vpcs
+    foundation_blocked = False
     if not vpcs:
+        foundation_blocked = True
         findings.append(Finding(
             id="mig-vpc-missing",
             tool="migration_readiness_assessor",
@@ -230,6 +237,11 @@ def migration_readiness_assessor(
             detail="Network foundations are unclear from inventory; confirm VPC access and region coverage.",
             recommendation="Ensure the read-only role can describe VPCs and that landing-zone networking exists.",
         ))
+        # Local assessment gap (not an inventory API error — those come from connect_and_inventory).
+        if inv_result is None or not inv_result.errors:
+            errs.append(sanitize_untrusted(
+                "network_readiness: no VPCs in inventory (empty account or missing ec2:DescribeVpcs)"
+            ))
     elif default_only:
         findings.append(Finding(
             id="mig-vpc-default-only",
@@ -253,6 +265,7 @@ def migration_readiness_assessor(
             recommendation="Prefer IAM Identity Center / federated roles over long-lived IAM users.",
         ))
     if not iam_roles:
+        foundation_blocked = True
         findings.append(Finding(
             id="mig-iam-no-roles",
             tool="migration_readiness_assessor",
@@ -262,6 +275,10 @@ def migration_readiness_assessor(
             detail="Workload identity via roles is a migration prerequisite for EC2/ECS/Lambda least privilege.",
             recommendation="Create least-privilege service roles before migrating workloads.",
         ))
+        if not iam_users and (inv_result is None or not inv_result.errors):
+            errs.append(sanitize_untrusted(
+                "identity_readiness: empty IAM inventory (possible missing iam:List* permissions)"
+            ))
 
     non_multi_az = [db for db in rds if db.get("status") == "available" and not db.get("multi_az")]
     for db in non_multi_az[:10]:
@@ -331,6 +348,10 @@ def migration_readiness_assessor(
     score -= min(20, 5 * len(context["on_prem_blockers"]))
     score -= min(10, 2 * len(context["legacy_applications"]))
     score = max(0, min(100, score))
+
+    # Incomplete inventory, missing foundations, or on-prem blockers must never read as "ready".
+    if errs or foundation_blocked or context["on_prem_blockers"]:
+        score = min(score, _NEEDS_WORK_CAP)
 
     modernization_opportunities = [
         f.model_dump(mode="json")

@@ -61,8 +61,7 @@
         "ce:GetSavingsPlansCoverage",
         "ce:GetSavingsPlansUtilization",
         "budgets:DescribeBudgets",
-        "compute-optimizer:GetEC2InstanceRecommendations",
-        "compute-optimizer:GetEBSVolumeRecommendations"
+        "compute-optimizer:GetEC2InstanceRecommendations"
       ],
       "Resource": "*"
     },

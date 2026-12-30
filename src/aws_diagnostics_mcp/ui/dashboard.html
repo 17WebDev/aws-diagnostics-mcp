@@ -559,12 +559,15 @@
     if (data.error) return '<div class="error">' + escText(data.error) + "</div>";
     var k = data.kpis || {};
     var incomplete = errorCount(data) > 0;
+    // Missing CE coverage → unavailable (never imply 0% / fully covered).
+    var riCov = (k.reservation_coverage_pct == null) ? "unavailable" : pct(k.reservation_coverage_pct);
+    var spCov = (k.savings_plans_coverage_pct == null) ? "unavailable" : pct(k.savings_plans_coverage_pct);
     var boxes =
       '<div class="kpi-grid">' +
         kpiBox("Est. monthly savings", esc(money(k.estimated_monthly_savings_usd)), { green: true }) +
         kpiBox("Idle EIPs / old snaps", esc(num(k.idle_elastic_ips)) + " / " + esc(num(k.old_snapshots))) +
         kpiBox("Idle load balancers", esc(num(k.idle_load_balancers))) +
-        kpiBox("RI / SP coverage", esc(pct(k.reservation_coverage_pct)) + " / " + esc(pct(k.savings_plans_coverage_pct)), { accent: true }) +
+        kpiBox("RI / SP coverage", esc(riCov) + " / " + esc(spCov), { accent: true }) +
       "</div>";
     return header("Cloud Cost / FinOps Audit", "Waste, rightsizing, and commitments") + incompleteNotice(data) + boxes +
       '<div class="section-label">Findings</div>' + findingsTable(data.findings, { incomplete: incomplete });

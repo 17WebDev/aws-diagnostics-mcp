@@ -573,8 +573,10 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             f"idle EIPs: **{_fmt_int(waste.get('idle_elastic_ips'))}** · "
             f"old snapshots: **{_fmt_int(waste.get('old_snapshots'))}** · "
             f"idle LBs: **{_fmt_int(waste.get('idle_load_balancers'))}**  ",
-            f"RI coverage: **{_fmt_pct(commitment.get('reservation_coverage_pct'))}** · "
-            f"SP coverage: **{_fmt_pct(commitment.get('savings_plans_coverage_pct'))}**",
+            (
+                f"RI coverage: **{_fmt_pct(commitment['reservation_coverage_pct']) if commitment.get('reservation_coverage_pct') is not None else 'unavailable'}** · "
+                f"SP coverage: **{_fmt_pct(commitment['savings_plans_coverage_pct']) if commitment.get('savings_plans_coverage_pct') is not None else 'unavailable'}**"
+            ),
             "",
         ]
         notice = _incomplete_scan_message(data)

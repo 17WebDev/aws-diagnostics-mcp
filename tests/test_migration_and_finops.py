@@ -205,7 +205,7 @@ def test_migration_happy_path_flags_legacy_and_network() -> None:
     assert "migration_readiness_assessor" in state.RESULTS
 
 
-def test_migration_empty_minimal_account() -> None:
+def test_migration_empty_minimal_account_never_ready() -> None:
     _seed_inventory(
         ec2_instances=[],
         ebs_volumes=[],
@@ -223,6 +223,8 @@ def test_migration_empty_minimal_account() -> None:
     assert out["running_ec2_instances"] == 0
     assert any("VPC" in f["title"] or "roles" in f["title"].lower() for f in out["findings"])
     assert isinstance(out["errors"], list)
+    assert out["readiness_band"] != "ready"
+    assert out["readiness_score"] < 80
 
 
 def test_migration_workload_context_inputs() -> None:
@@ -414,7 +416,7 @@ def test_finops_happy_path_with_mocked_aws(monkeypatch: pytest.MonkeyPatch) -> N
 
     out = finops_cost_auditor()
     assert "error" not in out
-    assert out["waste"]["unattached_ebs"] == 1
+    assert out["waste"]["unattached_ebs"] == 1  # KPI only; priced by cost_analyzer
     assert out["waste"]["idle_elastic_ips"] == 1
     assert out["waste"]["old_snapshots"] == 1
     assert out["waste"]["idle_load_balancers"] >= 1
@@ -425,6 +427,8 @@ def test_finops_happy_path_with_mocked_aws(monkeypatch: pytest.MonkeyPatch) -> N
     assert out["estimated_monthly_savings_usd"] > 0
     assert out["prioritized_savings"]
     assert all(f["tool"] == "finops_cost_auditor" for f in out["findings"])
+    assert not any("Unattached EBS" in f["title"] for f in out["findings"])
+    assert not any(f["id"].startswith("finops-ec2-underutilized") for f in out["findings"])
     assert "report_generator" in out["next_step"]
     # Read-only guarantee: only describe/list/get-style mocks were used.
     ec2.describe_addresses.assert_called()
@@ -629,11 +633,9 @@ def test_finops_sanitizes_resource_names(monkeypatch: pytest.MonkeyPatch) -> Non
     inv = _seed_inventory()
     inv["ebs_volumes"][0]["id"] = HOSTILE
     inv["ec2_instances"][1]["id"] = HOSTILE
-    cw = MagicMock()
-    cw.get_metric_statistics.return_value = {"Datapoints": [{"Average": 1.0, "Sum": 0.0}]}
     co = MagicMock()
     co.get_ec2_instance_recommendations.return_value = {"instanceRecommendations": [{
-        "instanceArn": f"arn:aws:ec2:{HOSTILE}:123456789012:instance/{HOSTILE}",
+        "instanceArn": f"arn:aws:ec2:us-east-1:123456789012:instance/{HOSTILE}",
         "currentInstanceType": HOSTILE,
         "finding": "OVER_PROVISIONED",
         "recommendationOptions": [{
@@ -646,15 +648,16 @@ def test_finops_sanitizes_resource_names(monkeypatch: pytest.MonkeyPatch) -> Non
     ce.get_reservation_utilization.return_value = {}
     ce.get_savings_plans_coverage.return_value = {}
     ce.get_savings_plans_utilization.return_value = {}
-    _mock_connection(monkeypatch, {"cloudwatch": cw, "compute-optimizer": co, "ce": ce})
+    _mock_connection(monkeypatch, {"compute-optimizer": co, "ce": ce})
     monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
 
     out = finops_cost_auditor()
-    assert len(out["rightsizing_opportunities"]) >= 2
+    assert len(out["rightsizing_opportunities"]) >= 1
     for item in out["rightsizing_opportunities"]:
         _assert_clean(item["resource"])
         _assert_clean(item["current_type"])
         assert item["region"] in (None, "us-east-1")
+        assert item["source"] == "compute_optimizer"
     for item in out["findings"] + out["prioritized_savings"]:
         assert "<b>" not in item["title"] and "\n" not in item["title"]
         if item["resource"]:
@@ -677,3 +680,145 @@ def test_present_reports_incomplete_scans(kind: str) -> None:
     assert result.structuredContent["errors_truncated"] is True
     assert "Some checks could not be completed (25 errors)" in result.content[0].text
     assert "No findings" not in result.content[0].text
+
+
+def test_migration_on_prem_blockers_never_ready() -> None:
+    _seed_inventory(
+        ec2_instances=[{
+            "region": "us-east-1",
+            "id": "i-ok",
+            "state": "running",
+            "type": "m5.large",
+            "launch_time": datetime.now(timezone.utc).isoformat(),
+            "tags": {"Owner": "a", "Environment": "prod"},
+        }],
+        rds_instances=[],
+        lambda_functions=[],
+        vpcs=[{"region": "us-east-1", "id": "vpc-custom", "default": False, "cidr": "10.0.0.0/16"}],
+    )
+    out = migration_readiness_assessor(workload_context={"on_prem_blockers": ["Mainframe"]})
+    assert out["readiness_band"] != "ready"
+    assert out["readiness_score"] <= 54
+
+
+def test_finops_ce_denied_shows_unavailable_coverage(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aws_diagnostics_mcp import present
+
+    _seed_inventory(ec2_instances=[], ebs_volumes=[], rds_instances=[])
+    ce = MagicMock()
+    ce.get_reservation_coverage.side_effect = _client_error()
+    ce.get_reservation_utilization.side_effect = _client_error()
+    ce.get_savings_plans_coverage.side_effect = _client_error()
+    ce.get_savings_plans_utilization.side_effect = _client_error()
+    budgets = MagicMock()
+    budgets.describe_budgets.return_value = {"Budgets": [{"BudgetName": "b"}]}
+    co = MagicMock()
+    co.get_ec2_instance_recommendations.return_value = {"instanceRecommendations": []}
+    _mock_connection(monkeypatch, {"ce": ce, "budgets": budgets, "compute-optimizer": co})
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+    out = finops_cost_auditor()
+    assert out["commitment_discounts"]["reservation_coverage_pct"] is None
+    assert out["commitment_discounts"]["savings_plans_coverage_pct"] is None
+    md = present.markdown_for("finops", {**out, "errors_total": len(out["errors"])})
+    assert "could not be completed" in md
+    assert "RI coverage: **unavailable**" in md
+    assert "SP coverage: **unavailable**" in md
+
+
+def test_finops_no_double_count_with_cost_analyzer(monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_inventory()
+
+    class FakeCW:
+        def get_metric_statistics(self, **kwargs):
+            return {"Datapoints": [{"Average": 1.0}]}
+
+    class FakeCE:
+        def get_cost_and_usage(self, **kwargs):
+            return {"ResultsByTime": []}
+
+        def get_reservation_coverage(self, **kwargs):
+            return {"Total": {"CoverageHours": {"CoverageHoursPercentage": "50"}}}
+
+        def get_reservation_utilization(self, **kwargs):
+            return {"Total": {"UtilizationPercentage": "90"}}
+
+        def get_savings_plans_coverage(self, **kwargs):
+            return {"SavingsPlansCoverages": [{"Coverage": {"CoveragePercentage": "50"}}]}
+
+        def get_savings_plans_utilization(self, **kwargs):
+            return {"Total": {"Utilization": {"UtilizationPercentage": "90"}}}
+
+    class FakeConn:
+        account_id = "123456789012"
+
+        def client(self, service, region=None):
+            if service == "cloudwatch":
+                return FakeCW()
+            if service == "ce":
+                return FakeCE()
+            if service == "ec2":
+                m = MagicMock()
+                m.describe_addresses.return_value = {"Addresses": []}
+                return m
+            if service == "elb":
+                m = MagicMock()
+                m.describe_load_balancers.return_value = {"LoadBalancerDescriptions": []}
+                return m
+            if service == "budgets":
+                m = MagicMock()
+                m.describe_budgets.return_value = {"Budgets": [{"BudgetName": "b"}]}
+                return m
+            if service == "compute-optimizer":
+                m = MagicMock()
+                m.get_ec2_instance_recommendations.return_value = {"instanceRecommendations": []}
+                return m
+            return MagicMock()
+
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.cost.get_connection", lambda: FakeConn())
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.get_connection", lambda: FakeConn())
+    monkeypatch.setattr("aws_diagnostics_mcp.tools.finops.paginate", lambda *a, **k: [])
+
+    from aws_diagnostics_mcp.tools.cost import cost_analyzer
+
+    cost_out = cost_analyzer()
+    finops_out = finops_cost_auditor()
+    assert any("Unattached EBS" in f["title"] for f in cost_out["findings"])
+    assert not any("Unattached EBS" in f["title"] for f in finops_out["findings"])
+    assert finops_out["waste"]["unattached_ebs"] == 1
+    orphan_priced = [
+        f for f in (cost_out["findings"] + finops_out["findings"])
+        if (
+            "vol-orphan" in str(f.get("resource") or "")
+            or "vol-orphan" in str(f.get("title") or "")
+        )
+        and f.get("estimated_monthly_savings_usd", 0) > 0
+    ]
+    assert len(orphan_priced) == 1
+
+
+def test_iam_policy_and_cfn_agree_on_finops_actions() -> None:
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    policy = json.loads((root / "iam" / "read-only-policy.json").read_text())
+    actions: set[str] = set()
+    for stmt in policy["Statement"]:
+        actions.update(stmt.get("Action") or [])
+    expected = {
+        "ec2:DescribeAddresses",
+        "ec2:DescribeSnapshots",
+        "elasticloadbalancing:DescribeLoadBalancers",
+        "ce:GetReservationCoverage",
+        "ce:GetReservationUtilization",
+        "ce:GetSavingsPlansCoverage",
+        "ce:GetSavingsPlansUtilization",
+        "budgets:DescribeBudgets",
+        "compute-optimizer:GetEC2InstanceRecommendations",
+    }
+    assert expected <= actions
+    assert "compute-optimizer:GetEBSVolumeRecommendations" not in actions
+    cfn = (root / "iam" / "cloudformation-readonly-role.yaml").read_text()
+    for action in expected:
+        assert action in cfn
+    assert "GetEBSVolumeRecommendations" not in cfn
