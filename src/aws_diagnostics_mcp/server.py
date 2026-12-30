@@ -62,6 +62,7 @@ from .privacy_log import (
     install_hosted_logging_privacy,
     log_exception_privacy,
     new_event_id,
+    safe_failure_type,
 )
 from .registration import (
     REGISTER_FIRST_MESSAGE,
@@ -725,6 +726,15 @@ async def api_keys_create(request: Request) -> Response:
         key = result.get("key")
         if isinstance(key, str):
             keys.mark_lead_forwarded(key, lead_forwarded)
+        if not lead_forwarded:
+            # Never log email/company/page/reason text — only a safe failure_type.
+            logger.info(
+                "keys_lead_crm_failed event_id=%s route=/api/keys outcome=failed "
+                "failure_type=%s email_domain_type=%s",
+                new_event_id(),
+                safe_failure_type(fwd.get("reason") or fwd.get("skipped") or "forward_failed"),
+                email_domain_type_for_log(email),
+            )
 
     status = int(result.pop("status", 200))
     # Do not expose internal qa flag in the public response shape.
@@ -1453,7 +1463,17 @@ class PrivacyExceptionMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope.get("type") != "http":
+        scope_type = scope.get("type")
+        # Lifespan / shutdown: log privacy-safe metadata then re-raise so uvicorn
+        # can finish teardown. Global log redaction strips any subsequent dump.
+        if scope_type == "lifespan":
+            try:
+                await self.app(scope, receive, send)
+            except Exception as exc:
+                log_exception_privacy(logger, route="lifespan", exc=exc)
+                raise
+            return
+        if scope_type != "http":
             await self.app(scope, receive, send)
             return
         path = scope.get("path") or ""

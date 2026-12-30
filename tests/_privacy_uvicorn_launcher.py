@@ -15,6 +15,11 @@ def main() -> None:
     os.environ.setdefault("MCP_REQUIRE_OAUTH", "false")
     os.environ.setdefault("MCP_SIGNUP_IP_LIMIT", "100000")
     os.environ.setdefault("MCP_SIGNUP_EMAIL_LIMIT", "100000")
+    # Enable DNS-rebinding checks so rejected Host/Origin values hit MCP logs.
+    os.environ.setdefault(
+        "MCP_ALLOWED_HOSTS",
+        "127.0.0.1:PORT_PLACEHOLDER,localhost,mcp.oneseventech.com",
+    )
     # Intentionally DEBUG so library loggers would leak if not pinned.
     os.environ.setdefault("FASTMCP_LOG_LEVEL", "DEBUG")
 
@@ -29,6 +34,16 @@ def main() -> None:
 
     host = os.environ.get("PRIVACY_TEST_HOST", "127.0.0.1")
     port = int(os.environ.get("PRIVACY_TEST_PORT", "0"))
+    # Finalize allowlist with the real listen port (Host header includes port).
+    allowed = os.environ.get("MCP_ALLOWED_HOSTS") or ""
+    if "PORT_PLACEHOLDER" in allowed:
+        os.environ["MCP_ALLOWED_HOSTS"] = allowed.replace("PORT_PLACEHOLDER", str(port))
+    # Also allow bare 127.0.0.1 without port for clients that omit it.
+    hosts = [h.strip() for h in os.environ["MCP_ALLOWED_HOSTS"].split(",") if h.strip()]
+    for extra in ("127.0.0.1", f"127.0.0.1:{port}", "localhost", f"localhost:{port}"):
+        if extra not in hosts:
+            hosts.append(extra)
+    os.environ["MCP_ALLOWED_HOSTS"] = ",".join(hosts)
 
     import asyncio
     import logging
@@ -119,6 +134,36 @@ def main() -> None:
                 f"key={boom_key} Authorization=Bearer {boom_key}"
             )
         return PlainTextResponse("ok")
+
+    canary_url = os.environ.get(
+        "PRIVACY_TEST_HTTPX_CANARY_URL",
+        f"https://example.test/mcp/{boom_key}?email={boom_email}&key={boom_key}",
+    )
+
+    @mcp.custom_route("/__privacy_test_httpx", methods=["GET"])
+    async def _privacy_test_httpx(request: Request) -> PlainTextResponse:
+        """Trigger a real httpx INFO log line with a canary URL (query + path secret)."""
+        import httpx as _hx
+
+        # Force INFO so the request line is emitted even if root level differs.
+        logging.getLogger("httpx").setLevel(logging.INFO)
+        transport = _hx.MockTransport(lambda _req: _hx.Response(200, content=b"ok"))
+        async with _hx.AsyncClient(transport=transport) as client:
+            await client.get(canary_url)
+        return PlainTextResponse("httpx-ok")
+
+    @mcp.custom_route("/__privacy_test_mcp_exc", methods=["GET"])
+    async def _privacy_test_mcp_exc(request: Request) -> PlainTextResponse:
+        """Make an MCP child logger call logger.exception with PII in the message."""
+        mcp_log = logging.getLogger("mcp.server.streamable_http")
+        try:
+            raise RuntimeError(
+                f"mcp-lib failure email={boom_email} key={boom_key} "
+                f"Authorization=Bearer {boom_key}"
+            )
+        except RuntimeError:
+            mcp_log.exception("Error handling POST request")
+        return PlainTextResponse("mcp-exc-logged")
 
     mcp._session_manager = None
     mcp.settings.transport_security = transport_security_settings()
