@@ -63,6 +63,7 @@ from .privacy_log import (
     log_exception_privacy,
     new_event_id,
     safe_failure_type,
+    safe_lifespan_failure_message,
 )
 from .registration import (
     REGISTER_FIRST_MESSAGE,
@@ -1464,13 +1465,37 @@ class PrivacyExceptionMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope.get("type")
-        # Lifespan / shutdown: log privacy-safe metadata then re-raise so uvicorn
-        # can finish teardown. Global log redaction strips any subsequent dump.
+        # Lifespan: Starlette puts traceback.format_exc() into
+        # lifespan.startup/shutdown.failed ``message``; uvicorn.error logs it
+        # verbatim. Replace that payload before it reaches uvicorn, then log
+        # type/locations only and re-raise for teardown.
         if scope_type == "lifespan":
+            event_id = new_event_id()
+
+            async def _lifespan_send(message: Any) -> None:
+                msg_type = message.get("type") if isinstance(message, dict) else None
+                if msg_type in (
+                    "lifespan.startup.failed",
+                    "lifespan.shutdown.failed",
+                ):
+                    phase = "startup" if "startup" in str(msg_type) else "shutdown"
+                    raw = ""
+                    try:
+                        raw = str(message.get("message") or "")
+                    except Exception:
+                        raw = ""
+                    safe = safe_lifespan_failure_message(
+                        raw, phase=phase, event_id=event_id
+                    )
+                    message = {**message, "message": safe}
+                await send(message)
+
             try:
-                await self.app(scope, receive, send)
+                await self.app(scope, receive, _lifespan_send)
             except Exception as exc:
-                log_exception_privacy(logger, route="lifespan", exc=exc)
+                log_exception_privacy(
+                    logger, route="lifespan", exc=exc, event_id=event_id
+                )
                 raise
             return
         if scope_type != "http":

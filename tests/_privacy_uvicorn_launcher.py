@@ -174,10 +174,47 @@ def main() -> None:
     install_hosted_logging_privacy()
 
     # Confirm noisy loggers are INFO+ even when root is DEBUG.
-    for name in ("botocore", "httpx", "httpcore", "mcp", "urllib3", "boto3"):
+    for name in ("botocore", "httpx", "httpcore", "mcp", "urllib3", "boto3", "sse_starlette"):
         logging.getLogger(name).debug("should_not_emit_if_pinned %s", name)
 
-    app = streamable_http_app()
+    lifespan_boom = (os.environ.get("PRIVACY_TEST_LIFESPAN_BOOM") or "").strip().lower()
+    boom_name = os.environ.get("PRIVACY_TEST_BOOM_NAME", "Jane Leakcheck")
+    if lifespan_boom in {"startup", "shutdown"}:
+        # Minimal Starlette app whose lifespan raises with PII — exercises
+        # PrivacyExceptionMiddleware's lifespan.*.failed message rewrite under
+        # a real uvicorn process (startup and shutdown separately).
+        from contextlib import asynccontextmanager
+
+        from starlette.applications import Starlette
+        from starlette.responses import PlainTextResponse
+        from starlette.routing import Route
+
+        from aws_diagnostics_mcp.server import PrivacyExceptionMiddleware
+
+        pii = (
+            f"name={boom_name} company={boom_company} email={boom_email} "
+            f"token={boom_key}"
+        )
+
+        @asynccontextmanager
+        async def _boom_lifespan(_app):
+            if lifespan_boom == "startup":
+                raise RuntimeError(f"lifespan startup boom {pii}")
+            yield
+            if lifespan_boom == "shutdown":
+                raise RuntimeError(f"lifespan shutdown boom {pii}")
+
+        async def _health(_request):
+            return PlainTextResponse("ok")
+
+        app = PrivacyExceptionMiddleware(
+            Starlette(
+                routes=[Route("/health", _health, methods=["GET"])],
+                lifespan=_boom_lifespan,
+            )
+        )
+    else:
+        app = streamable_http_app()
     config = uvicorn.Config(
         app,
         host=host,

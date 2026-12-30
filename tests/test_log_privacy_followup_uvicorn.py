@@ -287,3 +287,98 @@ def test_followup_real_httpx_mcp_host_origin_tool_logs_are_private(fu_server) ->
     assert FU_SUBDOMAIN not in (out or "")
     # Exception redaction keeps type.
     assert "RuntimeError" in (out or "") or "unhandled_exception" in (out or "")
+
+
+def _run_lifespan_boom(*, phase: str) -> str:
+    """Boot a real uvicorn whose lifespan startup/shutdown raises with PII."""
+    cfg = tempfile.mkdtemp(prefix=f"fu-life-{phase}-")
+    port = _free_port()
+    # CRM URL required by launcher even when unused.
+    crm = f"http://127.0.0.1:{_free_port()}/unused-crm"
+    env = os.environ.copy()
+    env.update(
+        {
+            "ONESEVEN_LEAD_WEBHOOK_URL": crm,
+            "MCP_KEY_SECRET": "fu-life-signing-secret",
+            "MCP_PUBLIC_BASE_URL": "https://mcp.oneseventech.com",
+            "MCP_REMOTE_MODE": "1",
+            "MCP_REQUIRE_OAUTH": "false",
+            "AWS_DIAGNOSTICS_CONFIG_DIR": cfg,
+            "PRIVACY_TEST_HOST": "127.0.0.1",
+            "PRIVACY_TEST_PORT": str(port),
+            "PRIVACY_TEST_LIFESPAN_BOOM": phase,
+            "PRIVACY_TEST_BOOM_EMAIL": FU_EMAIL,
+            "PRIVACY_TEST_BOOM_KEY": FU_KEY,
+            "PRIVACY_TEST_BOOM_COMPANY": FU_COMPANY,
+            "PRIVACY_TEST_BOOM_NAME": "Jane Leakcheck FU",
+            "PYTHONPATH": str(REPO_ROOT / "src") + os.pathsep + env.get("PYTHONPATH", ""),
+        }
+    )
+    proc = subprocess.Popen(
+        [sys.executable, str(LAUNCHER)],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        if phase == "startup":
+            # Process should exit (or sit failed) without serving health.
+            try:
+                out, _ = proc.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                out, _ = proc.communicate(timeout=10)
+            return out or ""
+
+        # shutdown: wait until healthy, then SIGTERM to trigger shutdown boom.
+        base = f"http://127.0.0.1:{port}"
+        deadline = time.time() + 25
+        ready = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                out = proc.stdout.read() if proc.stdout else ""
+                raise AssertionError(f"shutdown-boom server exited early:\n{out}")
+            try:
+                with httpx.Client(timeout=0.4) as client:
+                    if client.get(f"{base}/health").status_code == 200:
+                        ready = True
+                        break
+            except Exception:
+                time.sleep(0.05)
+        if not ready:
+            proc.terminate()
+            out = proc.stdout.read() if proc.stdout else ""
+            raise AssertionError(f"shutdown-boom server not ready:\n{out}")
+        proc.terminate()
+        try:
+            out, _ = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, _ = proc.communicate(timeout=5)
+        return out or ""
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        try:
+            import shutil
+
+            shutil.rmtree(cfg, ignore_errors=True)
+        except Exception:
+            pass
+
+
+@pytest.mark.parametrize("phase", ["startup", "shutdown"])
+def test_real_uvicorn_lifespan_boom_logs_are_private(phase: str) -> None:
+    """Item 1 (uvicorn): startup/shutdown failures must not leak PII in logs."""
+    out = _run_lifespan_boom(phase=phase)
+    lower = out.lower()
+    for marker in (FU_EMAIL, FU_KEY, FU_COMPANY, "Jane Leakcheck FU"):
+        assert marker.lower() not in lower, f"{phase}: found {marker!r} in:\n{out}"
+    assert "traceback (most recent call last)" not in lower
+    # Safe diagnostic breadcrumbs still present.
+    assert "runtimeerror" in lower or "lifespan" in lower
+    assert "event_id=" in out or "unhandled_exception" in out or "lifespan_" in out

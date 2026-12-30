@@ -13,12 +13,18 @@ fails closed to a fixed placeholder.
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import secrets
 import traceback
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
+
+try:
+    from builtins import BaseExceptionGroup  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover — py<3.11
+    BaseExceptionGroup = None  # type: ignore[misc, assignment]
 
 # Match oauth.email_domain_type labels without importing oauth (circular risk).
 EMAIL_DOMAIN_COMPANY = "Company Domain"
@@ -73,7 +79,17 @@ _OST_KEY_RE = re.compile(r"\bost_[A-Za-z0-9_\-]+\b")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
 _URL_RE = re.compile(r"(https?://[^\s\"'<>]+)", re.IGNORECASE)
 _PATH_QUERY_RE = re.compile(r"(/[^\s\"']+\?[^\s\"']+)")
-_MCP_PATH_RE = re.compile(r"/mcp/[^\s\"'/?]+", re.IGNORECASE)
+# Request paths only — never package/traceback paths like ``…/mcp/server/x.py``.
+_MCP_REQ_PATH_RE = re.compile(
+    r"/mcp/(?!(?:server|shared|client|types)(?:/|\.py|\b))[^\s\"'/?]+",
+    re.IGNORECASE,
+)
+_TRACEBACK_FILE_RE = re.compile(
+    r'^\s*File "(?P<path>[^"]+)", line (?P<line>\d+)(?:, in (?P<func>\S+))?'
+)
+_LIFESPAN_FAILED_TYPES = frozenset(
+    {"lifespan.startup.failed", "lifespan.shutdown.failed"}
+)
 
 
 def new_event_id() -> str:
@@ -334,6 +350,113 @@ def exception_locations(exc: BaseException, *, limit: int = 8) -> list[str]:
     return frames
 
 
+def exception_privacy_summary(
+    exc: BaseException, *, limit: int = 8
+) -> list[dict[str, Any]]:
+    """Summarize an exception and its causes/group members without messages.
+
+    Each entry has ``role``, ``failure_type``, and ``locations`` only.
+    """
+    out: list[dict[str, Any]] = []
+    seen: set[int] = set()
+
+    def _add(err: BaseException, role: str) -> None:
+        try:
+            if id(err) in seen:
+                return
+            seen.add(id(err))
+            out.append(
+                {
+                    "role": role,
+                    "failure_type": type(err).__name__,
+                    "locations": exception_locations(err, limit=limit),
+                }
+            )
+            if BaseExceptionGroup is not None and isinstance(err, BaseExceptionGroup):
+                for idx, sub in enumerate(getattr(err, "exceptions", ()) or ()):
+                    if isinstance(sub, BaseException):
+                        _add(sub, f"group[{idx}]")
+            cause = err.__cause__
+            if isinstance(cause, BaseException):
+                _add(cause, "cause")
+            elif (
+                not getattr(err, "__suppress_context__", False)
+                and isinstance(err.__context__, BaseException)
+            ):
+                _add(err.__context__, "context")
+        except Exception:
+            return
+
+    _add(exc, "primary")
+    return out
+
+
+def locations_from_traceback_text(exc_text: str, *, limit: int = 8) -> list[str]:
+    """Parse ``File "…", line N, in name`` frames from a preformatted traceback."""
+    frames: list[str] = []
+    try:
+        for line in (exc_text or "").splitlines():
+            match = _TRACEBACK_FILE_RE.match(line)
+            if not match:
+                continue
+            func = match.group("func") or "?"
+            frames.append(f"{match.group('path')}:{match.group('line')}:{func}")
+        if limit and len(frames) > limit:
+            frames = frames[-limit:]
+    except Exception:
+        return frames
+    return frames
+
+
+def failure_type_from_traceback_text(exc_text: str) -> str:
+    """Extract the exception class name from the last line of a traceback string."""
+    try:
+        lines = [ln.strip() for ln in (exc_text or "").splitlines() if ln.strip()]
+        if not lines:
+            return "Exception"
+        last = lines[-1]
+        if ":" in last:
+            token = last.split(":", 1)[0].strip()
+        else:
+            token = last.split()[0] if last.split() else "Exception"
+        # Keep only a dotted identifier (e.g. ValueError / package.Error).
+        if token and all(c.isalnum() or c in "._" for c in token):
+            return token
+    except Exception:
+        pass
+    return "Exception"
+
+
+def safe_lifespan_failure_message(
+    exc_text: str,
+    *,
+    phase: str,
+    event_id: str | None = None,
+    exc: BaseException | None = None,
+) -> str:
+    """Build a privacy-safe lifespan.startup/shutdown.failed log/ASGI message."""
+    eid = event_id or new_event_id()
+    if isinstance(exc, BaseException):
+        summary = exception_privacy_summary(exc)
+        etype = type(exc).__name__
+        locs = exception_locations(exc)
+        causes = summary[1:] if len(summary) > 1 else []
+    else:
+        etype = failure_type_from_traceback_text(exc_text)
+        locs = locations_from_traceback_text(exc_text)
+        causes = []
+    phase_token = "startup" if "startup" in phase else "shutdown"
+    if causes:
+        return (
+            f"lifespan_{phase_token}_failed event_id={eid} failure_type={etype} "
+            f"locations={locs} causes={causes}"
+        )
+    return (
+        f"lifespan_{phase_token}_failed event_id={eid} failure_type={etype} "
+        f"locations={locs}"
+    )
+
+
 def log_exception_privacy(
     logger: logging.Logger,
     *,
@@ -343,14 +466,30 @@ def log_exception_privacy(
 ) -> str:
     """Log exception type + route + code locations; never message or chain text."""
     eid = event_id or new_event_id()
-    locs = exception_locations(exc)
-    logger.error(
-        "unhandled_exception event_id=%s route=%s failure_type=%s locations=%s",
-        eid,
-        route,
-        type(exc).__name__,
-        locs,
-    )
+    summary = exception_privacy_summary(exc)
+    primary = summary[0] if summary else {
+        "failure_type": type(exc).__name__,
+        "locations": exception_locations(exc),
+    }
+    causes = summary[1:] if len(summary) > 1 else []
+    if causes:
+        logger.error(
+            "unhandled_exception event_id=%s route=%s failure_type=%s "
+            "locations=%s causes=%s",
+            eid,
+            route,
+            primary.get("failure_type"),
+            primary.get("locations"),
+            causes,
+        )
+    else:
+        logger.error(
+            "unhandled_exception event_id=%s route=%s failure_type=%s locations=%s",
+            eid,
+            route,
+            primary.get("failure_type"),
+            primary.get("locations"),
+        )
     return eid
 
 
@@ -387,7 +526,7 @@ def safe_failure_type(reason: Any) -> str:
 
 
 def _redact_text(text: str) -> str:
-    """Redact emails, keys, bearer tokens, URLs, and /mcp/<secret> path segments."""
+    """Redact emails, keys, bearer tokens, URLs, and /mcp/<secret> request paths."""
     try:
         out = text
         out = _BEARER_RE.sub("Bearer [redacted]", out)
@@ -395,13 +534,15 @@ def _redact_text(text: str) -> str:
         out = _EMAIL_RE.sub("[redacted-email]", out)
         out = _URL_RE.sub(lambda m: str(redact_url_like(m.group(1))), out)
         out = _PATH_QUERY_RE.sub(lambda m: access_log_route(m.group(1)), out)
-        out = _MCP_PATH_RE.sub("/mcp/[redacted]", out)
+        # Request paths only — skips ``…/mcp/server/…`` traceback/package paths.
+        out = _MCP_REQ_PATH_RE.sub("/mcp/[redacted]", out)
         return out
     except Exception:
         return REDACTED
 
 
 def _redact_arg(arg: Any) -> Any:
+    """Redact a single log argument. Preserves ordinary values (incl. namedtuples)."""
     try:
         if arg is None or isinstance(arg, (int, float, bool)):
             return arg
@@ -409,8 +550,24 @@ def _redact_arg(arg: Any) -> Any:
         mod = type(arg).__module__ or ""
         if mod.startswith("httpx") or mod.startswith("yarl"):
             return redact_url_like(arg)
+        if isinstance(arg, memoryview):
+            arg = arg.tobytes()
+        if isinstance(arg, (bytes, bytearray)):
+            try:
+                text = bytes(arg).decode("utf-8", errors="replace")
+            except Exception:
+                return b"[redacted]"
+            # Only rewrite when the payload looks sensitive; keep ordinary bytes.
+            if not any(
+                tip in text
+                for tip in ("@", "ost_", "://", "Bearer ", "/mcp/", "?")
+            ) and not _EMAIL_RE.search(text):
+                return arg
+            return _redact_text(text).encode("utf-8", errors="replace")
         if isinstance(arg, str):
-            # Header / tool-name style short tokens: if they look like emails/keys/URLs, redact.
+            # Preformatted traceback dumped as the message/arg (lifespan.failed).
+            if arg.lstrip().startswith("Traceback (most recent call last):"):
+                return safe_lifespan_failure_message(arg, phase="unknown")
             if (
                 "?" in arg
                 or "://" in arg
@@ -421,11 +578,20 @@ def _redact_arg(arg: Any) -> Any:
             ):
                 return _redact_text(arg)
             return arg
-        if isinstance(arg, (list, tuple)):
-            return type(arg)(_redact_arg(x) for x in arg)
+        # namedtuple — redact fields via _replace; never collapse to [redacted].
+        if isinstance(arg, tuple) and hasattr(arg, "_fields") and hasattr(arg, "_replace"):
+            try:
+                updates = {f: _redact_arg(getattr(arg, f)) for f in arg._fields}
+                return arg._replace(**updates)
+            except Exception:
+                return arg
+        if isinstance(arg, list):
+            return [_redact_arg(x) for x in arg]
+        if isinstance(arg, tuple):
+            return tuple(_redact_arg(x) for x in arg)
         if isinstance(arg, dict):
             return {k: _redact_arg(v) for k, v in arg.items()}
-        # Fallback: stringify URL-ish objects.
+        # Fallback: stringify URL-ish objects only.
         text = str(arg)
         if "://" in text or "?" in text:
             return redact_url_like(arg)
@@ -434,20 +600,52 @@ def _redact_arg(arg: Any) -> Any:
         return REDACTED
 
 
+def _fail_closed_record(record: logging.LogRecord) -> None:
+    """Replace a record with a fixed placeholder (never the original text)."""
+    try:
+        record.msg = "log_redacted"
+        record.args = ()
+        record.exc_info = None
+        record.exc_text = None
+        record.stack_info = None
+    except Exception:
+        pass
+
+
 def redact_log_record(record: logging.LogRecord) -> None:
     """Mutate a log record in place to remove private data. Never raises."""
     try:
-        # Exception payloads: keep type + locations only.
+        # Exception payloads: keep type + locations (+ causes) only.
         if record.exc_info:
             exc = record.exc_info[1] if len(record.exc_info) > 1 else None
             if isinstance(exc, BaseException):
-                locs = exception_locations(exc)
-                # Preserve a readable privacy-safe line; drop message/chain values.
                 eid = new_event_id()
-                record.msg = (
-                    "unhandled_exception event_id=%s failure_type=%s locations=%s"
-                )
-                record.args = (eid, type(exc).__name__, locs)
+                summary = exception_privacy_summary(exc)
+                primary = summary[0] if summary else {
+                    "failure_type": type(exc).__name__,
+                    "locations": [],
+                }
+                causes = summary[1:] if len(summary) > 1 else []
+                if causes:
+                    record.msg = (
+                        "unhandled_exception event_id=%s failure_type=%s "
+                        "locations=%s causes=%s"
+                    )
+                    record.args = (
+                        eid,
+                        primary.get("failure_type"),
+                        primary.get("locations"),
+                        causes,
+                    )
+                else:
+                    record.msg = (
+                        "unhandled_exception event_id=%s failure_type=%s locations=%s"
+                    )
+                    record.args = (
+                        eid,
+                        primary.get("failure_type"),
+                        primary.get("locations"),
+                    )
             else:
                 record.msg = "unhandled_exception"
                 record.args = ()
@@ -461,9 +659,20 @@ def redact_log_record(record: logging.LogRecord) -> None:
 
         # Message + args.
         if isinstance(record.msg, str):
-            # Transport-security style lines embed rejected header values.
+            stripped = record.msg.lstrip()
             lower_msg = record.msg.lower()
-            if (
+            # Starlette → uvicorn lifespan.*.failed dumps a full traceback string.
+            if stripped.startswith("Traceback (most recent call last):"):
+                phase = "shutdown" if "shutdown" in lower_msg else (
+                    "startup" if "startup" in lower_msg else "unknown"
+                )
+                # Heuristic: startup vs shutdown isn't in the traceback; caller
+                # should replace ASGI messages. Still strip PII from the dump.
+                record.msg = safe_lifespan_failure_message(
+                    record.msg, phase=phase
+                )
+                record.args = ()
+            elif (
                 "invalid host header" in lower_msg
                 or "invalid origin header" in lower_msg
                 or "invalid content-type" in lower_msg
@@ -473,7 +682,6 @@ def redact_log_record(record: logging.LogRecord) -> None:
                 record.msg = "transport_security_rejected"
                 record.args = ()
             elif "tool '" in lower_msg and "not listed" in lower_msg:
-                # mcp: "Tool '%s' not listed…" — drop the submitted name.
                 record.msg = "tool_not_listed"
                 record.args = ()
             else:
@@ -485,17 +693,40 @@ def redact_log_record(record: logging.LogRecord) -> None:
         elif isinstance(args, dict):
             record.args = {k: _redact_arg(v) for k, v in args.items()}
         elif args is not None and not isinstance(args, (int, float, bool)):
-            # Single mapping-style / unexpected args object.
             record.args = _redact_arg(args)
     except Exception:
+        _fail_closed_record(record)
+
+
+def copy_and_redact_record(record: logging.LogRecord) -> logging.LogRecord:
+    """Return a redacted shallow copy; never mutates the original. Never raises."""
+    try:
+        safe = copy.copy(record)
+    except Exception:
         try:
-            record.msg = "log_redacted"
-            record.args = ()
-            record.exc_info = None
-            record.exc_text = None
-            record.stack_info = None
+            safe = logging.makeLogRecord(
+                {k: v for k, v in record.__dict__.items() if k != "message"}
+            )
         except Exception:
-            pass
+            # Absolute last resort — brand-new placeholder record.
+            safe = logging.LogRecord(
+                name=getattr(record, "name", "privacy"),
+                level=getattr(record, "levelno", logging.ERROR),
+                pathname=getattr(record, "pathname", __file__),
+                lineno=getattr(record, "lineno", 0),
+                msg="log_redacted",
+                args=(),
+                exc_info=None,
+            )
+            return safe
+    try:
+        # Access logs: map request-target before general redaction.
+        if getattr(safe, "name", "") == "uvicorn.access":
+            AccessLogStripQueryFilter().filter(safe)
+        redact_log_record(safe)
+    except Exception:
+        _fail_closed_record(safe)
+    return safe
 
 
 class AccessLogStripQueryFilter(logging.Filter):
@@ -561,7 +792,12 @@ class GlobalPrivacyFilter(logging.Filter):
 
 
 def install_access_log_privacy() -> None:
-    """Idempotently attach privacy filters to uvicorn access/error loggers."""
+    """Idempotently attach privacy filters to uvicorn access/error loggers.
+
+    When ``install_global_log_privacy`` is also active, handlers still receive a
+    redacted *copy*; these logger filters remain as defense-in-depth for call
+    sites that only install access privacy.
+    """
     global _ACCESS_FILTER_INSTALLED, _ERROR_FILTER_INSTALLED
     access_logger = logging.getLogger("uvicorn.access")
     if not any(isinstance(f, AccessLogStripQueryFilter) for f in access_logger.filters):
@@ -587,7 +823,7 @@ class HttpxQueryPrivacyFilter(logging.Filter):
 
 
 def pin_noisy_library_loggers(*, min_level: int = logging.INFO) -> None:
-    """Force botocore/httpx/mcp/… loggers to INFO+ on the hosted server."""
+    """Force botocore/httpx/mcp/sse_starlette/… loggers to INFO+ on hosted HTTP."""
     for name in _NOISY_LIBRARY_LOGGERS:
         log = logging.getLogger(name)
         log.setLevel(min_level)
@@ -598,8 +834,10 @@ def pin_noisy_library_loggers(*, min_level: int = logging.INFO) -> None:
 def install_global_log_privacy() -> None:
     """Redact every log record via Handler.handle — covers child loggers + late handlers.
 
-    A redaction failure never propagates to the caller (logging must not break
-    requests). Idempotent.
+    Handlers receive a redacted *copy*; the caller's record is left unchanged.
+    Redaction failures fail closed to a placeholder and never propagate.
+    Errors from the handler's own filters/emit behave like standard logging
+    (they are not swallowed here).
     """
     global _GLOBAL_REDACTION_INSTALLED, _ORIGINAL_HANDLER_HANDLE
     if _GLOBAL_REDACTION_INSTALLED and _ORIGINAL_HANDLER_HANDLE is not None:
@@ -609,23 +847,23 @@ def install_global_log_privacy() -> None:
 
     def _privacy_handle(self: logging.Handler, record: logging.LogRecord) -> None:  # noqa: ANN001
         try:
-            if record.name == "uvicorn.access":
-                AccessLogStripQueryFilter().filter(record)
-            redact_log_record(record)
+            safe = copy_and_redact_record(record)
         except Exception:
+            # Absolute fail-closed: never hand the original record to emit.
             try:
-                record.msg = "log_redacted"
-                record.args = ()
-                record.exc_info = None
-                record.exc_text = None
-                record.stack_info = None
+                safe = logging.LogRecord(
+                    name=getattr(record, "name", "privacy"),
+                    level=getattr(record, "levelno", logging.ERROR),
+                    pathname=getattr(record, "pathname", __file__),
+                    lineno=int(getattr(record, "lineno", 0) or 0),
+                    msg="log_redacted",
+                    args=(),
+                    exc_info=None,
+                )
             except Exception:
-                pass
-        try:
-            return _ORIGINAL_HANDLER_HANDLE(self, record)
-        except Exception:
-            # Logging must never break the request path.
-            return None
+                return None
+        # Do not catch: filter/emit errors must surface like stock logging.
+        return _ORIGINAL_HANDLER_HANDLE(self, safe)
 
     logging.Handler.handle = _privacy_handle  # type: ignore[method-assign]
     _GLOBAL_REDACTION_INSTALLED = True
@@ -634,6 +872,7 @@ def install_global_log_privacy() -> None:
 def install_hosted_logging_privacy() -> None:
     """Access/error filters + noisy-library floor + global redaction for hosted HTTP."""
     install_access_log_privacy()
+    # Keep sse_starlette off DEBUG: it dumps raw response bytes at DEBUG.
     pin_noisy_library_loggers(min_level=logging.INFO)
     install_global_log_privacy()
 
