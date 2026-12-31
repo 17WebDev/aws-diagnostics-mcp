@@ -721,7 +721,12 @@ for _fn in (
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request: Request) -> Response:
-    return JSONResponse({"status": "ok"})
+    from .cli_events_store import get_db_health
+
+    funnel = get_db_health()
+    # Keep top-level status=ok so load balancers stay green; surface DB issues
+    # under funnel_storage for operators.
+    return JSONResponse({"status": "ok", "funnel_storage": funnel})
 
 
 @mcp.custom_route("/api/keys", methods=["OPTIONS"])
@@ -894,8 +899,10 @@ async def api_cli_events(request: Request) -> Response:
     Accepts ``event``, ``version``, ``mode``, ``install_id``, and optional
     ``tool``. Rate-limited per IP (~300/min). Fire-and-forget from the CLI —
     always respond quickly. Each accepted event is logged as one structured
-    JSON line and recorded durably in Postgres when ``DATABASE_URL`` is set
-    (otherwise the in-memory funnel store).
+    JSON line. Persistence is off the request path: when ``DATABASE_URL`` is
+    set the row is queued for a background Postgres writer (capped outage
+    buffer); otherwise a capped in-memory store is used. Always returns 200
+    quickly after validation — a wedged DB must not block ``/health``.
     """
     body, limit_status = await read_request_body_limited(
         request, max_bytes=registration.MAX_CLI_EVENTS_BODY_BYTES
@@ -923,6 +930,7 @@ async def api_cli_events(request: Request) -> Response:
             headers={"Retry-After": "60"},
         )
 
+    # Enqueue only — never await Postgres on this path.
     record = record_cli_event(payload)
     logger.info(
         "%s",
@@ -2139,39 +2147,80 @@ def _run_local_stdio() -> None:
         set_local_runtime(False)
 
 
+async def _local_stdio_handoff(
+    read_stream: Any,
+    write_stream: Any,
+    replay: Any,
+) -> None:
+    """Serve local FastMCP on existing stdio streams after a bridge failure.
+
+    Uses ``stateless=True`` so mid-session handoff works without a fresh
+    initialize handshake. When ``replay`` is set, that interrupted client
+    message is processed first (local retry), then subsequent messages.
+    """
+    send_stream, recv_stream = anyio.create_memory_object_stream[Any](64)
+
+    async def _feed() -> None:
+        try:
+            if replay is not None:
+                await send_stream.send(replay)
+            async for item in read_stream:
+                await send_stream.send(item)
+        finally:
+            await send_stream.aclose()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_feed)
+        await mcp._mcp_server.run(
+            recv_stream,
+            write_stream,
+            mcp._mcp_server.create_initialization_options(),
+            stateless=True,
+        )
+
+
 def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
     """Attempt Bearer bridge; never hang startup or a dead mid-session host.
 
-    Connect timeout stays ~3s. A short initialize probe fails silent hosts
-    quickly. After the session is up, reads use a scan-length timeout.
-    Returns True when the bridge ran until the client disconnected. Returns
-    False on any failure so the caller can fall back to local mode.
+    Connect timeout stays ~3s. A short initialize probe fails silent hosts and
+    rejected tokens (401/403) quickly. After the first failure the process
+    sticks to local for later calls. Mid-session host death hands the same
+    stdio session to the local server and retries the interrupted call locally.
+    Returns True when the (remote or handed-off local) session ran to
+    completion. Returns False when the caller should start a fresh local
+    ``mcp.run()``.
     """
-    from .hosted_bridge import probe_hosted_bridge, run_hosted_bridge_with_bearer
+    from .hosted_bridge import (
+        hosted_bridge_unavailable,
+        mark_hosted_bridge_unavailable,
+        probe_hosted_bridge,
+        run_hosted_bridge_with_local_handoff,
+    )
     from .registration import (
         BRIDGE_CONNECT_TIMEOUT_SECONDS,
         BRIDGE_INIT_READ_TIMEOUT_SECONDS,
         BRIDGE_READ_TIMEOUT_SECONDS,
     )
 
-    async def _probe() -> None:
+    if hosted_bridge_unavailable():
+        return False
+
+    async def _run() -> None:
         await probe_hosted_bridge(
             remote_url,
             token,
             connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
             read_timeout=BRIDGE_INIT_READ_TIMEOUT_SECONDS,
         )
-
-    async def _run() -> None:
-        await run_hosted_bridge_with_bearer(
+        await run_hosted_bridge_with_local_handoff(
             remote_url,
             token,
             connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
             read_timeout=BRIDGE_READ_TIMEOUT_SECONDS,
+            local_runner=_local_stdio_handoff,
         )
 
     try:
-        anyio.run(_probe)
         anyio.run(_run)
         return True
     except BaseException as exc:
@@ -2179,6 +2228,7 @@ def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
         # ExceptionGroup): MCP init / mid-session death continues in local mode.
         if isinstance(exc, (SystemExit, KeyboardInterrupt)):
             raise
+        mark_hosted_bridge_unavailable()
         print(
             f"aws-diagnostics-mcp: hosted Bearer bridge unavailable "
             f"({type(exc).__name__}: {exc}); continuing with local tools.",

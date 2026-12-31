@@ -10,22 +10,30 @@ Durable funnel storage and hosted-bridge scan timeouts.
 
 - When `DATABASE_URL` is set, accepted `/api/cli-events` rows are stored in
   Postgres (`cli_funnel_events`) so funnel counts survive Render restarts and
-  deploys. Unset `DATABASE_URL` keeps the in-memory store.
-- `GET /api/cli-events/funnel?since=` (unix timestamp or ISO-8601).
-  `funnel-report` now calls that authenticated endpoint instead of reading
-  process memory.
+  deploys. Writes are off the request path (background worker,
+  `connect_timeout` ~3s, `statement_timeout` ~2s) with a capped outage buffer
+  that flushes on recovery. Schema creation takes a `pg_advisory_lock`. Unset
+  `DATABASE_URL` keeps a capped in-memory ring buffer. Funnel counts use SQL
+  `COUNT(DISTINCT install_id)` aggregates. `/health` exposes `funnel_storage`
+  errors (permissions / schema).
+- `GET /api/cli-events/funnel?since=` (finite unix timestamp or ISO-8601;
+  `nan`/`inf`/out-of-range → 400). `funnel-report` calls that authenticated
+  endpoint (`MCP_ADMIN_TOKEN`, then `MCP_KEY_SECRET`) instead of process memory.
 
 ### Changed
 
 - Opt-in `AWS_DIAGNOSTICS_HOSTED_BRIDGE=1` no longer applies an 8-second
   whole-session limit. Connect/probe stay ~3s; session reads use a longer
-  timeout suited to scans. A dead host mid-session falls back to local tools.
+  timeout suited to scans. Mid-session host death switches the session to local
+  immediately (sticky for later calls), retries the interrupted call locally,
+  and treats probe 401/403 as unavailable.
 - `first_start` / `gated` disk markers are written only after a successful
   telemetry POST, and never while `AWS_DIAGNOSTICS_NO_TELEMETRY=1`.
 
 ### Fixed
 
-- README no longer describes the default PyPI CLI as a hosted OAuth bridge.
+- README no longer describes the default PyPI CLI as a hosted OAuth bridge;
+  funnel auth docs prefer `MCP_ADMIN_TOKEN` then `MCP_KEY_SECRET`.
 
 - `/oauth/authorize` CSP no longer sets `form-action`. Chrome enforces that
   directive across the full post-POST redirect chain (ChatGPT → OpenAI platform

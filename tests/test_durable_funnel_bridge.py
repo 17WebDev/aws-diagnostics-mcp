@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -11,11 +12,24 @@ import pytest
 
 from aws_diagnostics_mcp import registration
 from aws_diagnostics_mcp.cli_events_store import (
+    FALLBACK_BUFFER_MAX,
+    CONNECT_TIMEOUT_SECONDS,
+    STATEMENT_TIMEOUT_MS,
+    _SCHEMA_ADVISORY_LOCK_KEY,
     funnel_counts_by_install,
+    flush_pending_writes_for_tests,
+    get_db_health,
     parse_since,
     record_cli_event,
     reset_cli_event_store_for_tests,
     set_connect_override_for_tests,
+)
+from aws_diagnostics_mcp.hosted_bridge import (
+    BridgeError,
+    hosted_bridge_unavailable,
+    mark_hosted_bridge_unavailable,
+    probe_hosted_bridge,
+    reset_hosted_bridge_unavailable_for_tests,
 )
 from aws_diagnostics_mcp.registration import (
     FUNNEL_OPT_OUT_ENV,
@@ -37,23 +51,65 @@ def _iso(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("AWS_DIAGNOSTICS_HOSTED_BRIDGE", raising=False)
     clear_state_for_tests()
     reset_cli_event_store_for_tests()
+    reset_hosted_bridge_unavailable_for_tests()
     set_local_runtime(False)
     yield
     reset_cli_event_store_for_tests()
+    reset_hosted_bridge_unavailable_for_tests()
     clear_state_for_tests()
 
 
 class _FakeCursor:
-    def __init__(self, store: list[tuple[Any, ...]]) -> None:
+    def __init__(self, store: list[tuple[Any, ...]], *, hang: bool = False) -> None:
         self.store = store
+        self.hang = hang
         self._rows: list[tuple[Any, ...]] = []
+        self._one: tuple[Any, ...] | None = None
+        self.executed: list[str] = []
+        self.locked = False
 
     def execute(self, sql: str, params: Any = None) -> None:
+        if self.hang:
+            # Simulate a DB that accepts the connection then never answers.
+            time.sleep(60)
         text = " ".join(sql.split()).lower()
+        self.executed.append(text)
+        if "pg_advisory_lock" in text:
+            self.locked = True
+            return
+        if "pg_advisory_unlock" in text:
+            self.locked = False
+            return
+        if text.startswith("set "):
+            return
         if text.startswith("create "):
             return
         if text.startswith("insert "):
             self.store.append(tuple(params or ()))
+            return
+        if "count(distinct install_id)" in text:
+            rows = list(self.store)
+            if params:
+                since = params[0]
+                rows = [row for row in rows if row[5] >= since]
+            installs = len({row[0] for row in rows})
+            first = len({row[0] for row in rows if row[1] == "first_start"})
+            gated = len(
+                {
+                    row[0]
+                    for row in rows
+                    if row[1] in {"gated", "gated_tool_call", "registration_prompt_shown"}
+                }
+            )
+            registered = len(
+                {
+                    row[0]
+                    for row in rows
+                    if row[1] in {"registered", "register_success"}
+                }
+            )
+            tool_used = len({row[0] for row in rows if row[1] == "tool_used"})
+            self._one = (installs, first, gated, registered, tool_used)
             return
         if "from cli_funnel_events" in text:
             rows = [(row[0], row[1]) for row in self.store]
@@ -69,6 +125,9 @@ class _FakeCursor:
     def fetchall(self) -> list[tuple[Any, ...]]:
         return list(self._rows)
 
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self._one
+
     def __enter__(self) -> "_FakeCursor":
         return self
 
@@ -77,13 +136,39 @@ class _FakeCursor:
 
 
 class _FakeConn:
-    def __init__(self, store: list[tuple[Any, ...]]) -> None:
+    def __init__(
+        self,
+        store: list[tuple[Any, ...]],
+        *,
+        hang: bool = False,
+        fail_insert: bool = False,
+        fail_connect_times: int = 0,
+    ) -> None:
         self.store = store
+        self.hang = hang
+        self.fail_insert = fail_insert
+        self.fail_connect_times = fail_connect_times
+        self.cursors: list[_FakeCursor] = []
 
     def cursor(self) -> _FakeCursor:
-        return _FakeCursor(self.store)
+        cur = _FakeCursor(self.store, hang=self.hang)
+        self.cursors.append(cur)
+        if self.fail_insert:
+            original = cur.execute
+
+            def _execute(sql: str, params: Any = None) -> None:
+                text = " ".join(sql.split()).lower()
+                if text.startswith("insert "):
+                    raise RuntimeError("permission denied for table cli_funnel_events")
+                return original(sql, params)
+
+            cur.execute = _execute  # type: ignore[method-assign]
+        return cur
 
     def commit(self) -> None:
+        return None
+
+    def close(self) -> None:
         return None
 
     def __enter__(self) -> "_FakeConn":
@@ -93,28 +178,23 @@ class _FakeConn:
         return None
 
 
+def _payload(event: str = "first_start", install_id: str = "inst-1") -> dict[str, str]:
+    return {
+        "event": event,
+        "version": "0.2.4",
+        "mode": "local",
+        "install_id": install_id,
+    }
+
+
 def test_postgres_store_survives_memory_reset(monkeypatch: pytest.MonkeyPatch) -> None:
     rows: list[tuple[Any, ...]] = []
     monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
     set_connect_override_for_tests(lambda: _FakeConn(rows))
-    record_cli_event(
-        {
-            "event": "first_start",
-            "version": "0.2.4",
-            "mode": "local",
-            "install_id": "inst-1",
-        },
-        timestamp=1_700_000_000,
-    )
-    record_cli_event(
-        {
-            "event": "gated",
-            "version": "0.2.4",
-            "mode": "local",
-            "install_id": "inst-1",
-        },
-        timestamp=1_700_000_100,
-    )
+    record_cli_event(_payload("first_start"), timestamp=1_700_000_000)
+    record_cli_event(_payload("gated"), timestamp=1_700_000_100)
+    flush_pending_writes_for_tests()
+    assert len(rows) == 2
     # Simulate process restart: drop memory, keep fake Postgres rows.
     reset_cli_event_store_for_tests()
     monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
@@ -128,6 +208,132 @@ def test_postgres_store_survives_memory_reset(monkeypatch: pytest.MonkeyPatch) -
     assert later["funnel"]["gated"] == 1
 
 
+def test_db_timeouts_configured() -> None:
+    assert CONNECT_TIMEOUT_SECONDS == 3.0
+    assert STATEMENT_TIMEOUT_MS == 2000
+
+
+def test_record_cli_event_returns_before_db_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Request path must enqueue only — never open a DB connection inline."""
+    connects = {"n": 0}
+
+    def connector() -> _FakeConn:
+        connects["n"] += 1
+        time.sleep(2.0)  # would blow the request budget if called inline
+        return _FakeConn([])
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+    set_connect_override_for_tests(connector)
+    started = time.perf_counter()
+    record = record_cli_event(_payload(), timestamp=1_700_000_000)
+    elapsed = time.perf_counter() - started
+    assert record["event"] == "first_start"
+    assert connects["n"] == 0
+    assert elapsed < 0.5, f"record_cli_event blocked for {elapsed:.2f}s"
+    # Stop the worker before it hits the slow connector.
+    reset_cli_event_store_for_tests()
+
+
+def test_outage_buffers_and_flushes_on_recover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows: list[tuple[Any, ...]] = []
+    state = {"fail": True}
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+
+    def connector() -> _FakeConn:
+        return _FakeConn(rows, fail_insert=state["fail"])
+
+    set_connect_override_for_tests(connector)
+    record_cli_event(_payload("first_start", "inst-out"), timestamp=1_700_000_000)
+    flush_pending_writes_for_tests(timeout=1.0)
+    assert rows == []
+    health = get_db_health()
+    assert health["ok"] is False
+    assert health["error"]
+    assert health["pending"] >= 1
+
+    state["fail"] = False
+    # Wake the worker so it retries the buffered row.
+    from aws_diagnostics_mcp import cli_events_store as store
+
+    store._worker_wake.set()
+    flush_pending_writes_for_tests(timeout=2.0)
+    assert len(rows) == 1
+    assert get_db_health()["ok"] is True
+
+
+def test_schema_uses_advisory_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows: list[tuple[Any, ...]] = []
+    conns: list[_FakeConn] = []
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+
+    def connector() -> _FakeConn:
+        conn = _FakeConn(rows)
+        conns.append(conn)
+        return conn
+
+    set_connect_override_for_tests(connector)
+    record_cli_event(_payload(), timestamp=1_700_000_000)
+    flush_pending_writes_for_tests()
+    lock_sqls = [
+        sql
+        for conn in conns
+        for cur in conn.cursors
+        for sql in cur.executed
+        if "pg_advisory_lock" in sql
+    ]
+    assert lock_sqls, "expected pg_advisory_lock during schema create"
+    assert any(str(_SCHEMA_ADVISORY_LOCK_KEY) in sql or "%s" in sql for sql in lock_sqls)
+
+
+def test_fallback_buffer_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+    # Fail all inserts so rows stay in the outage ring only.
+    set_connect_override_for_tests(lambda: _FakeConn([], fail_insert=True))
+    for i in range(FALLBACK_BUFFER_MAX + 250):
+        record_cli_event(
+            _payload("first_start", f"inst-{i}"),
+            timestamp=1_700_000_000 + i,
+        )
+    from aws_diagnostics_mcp import cli_events_store as store
+
+    with store._cli_event_stages_lock:
+        assert len(store._cli_event_memory_rows) <= FALLBACK_BUFFER_MAX
+        assert len(store._pending_writes) <= FALLBACK_BUFFER_MAX
+
+
+def test_postgres_funnel_uses_sql_aggregates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows: list[tuple[Any, ...]] = []
+    conns: list[_FakeConn] = []
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+
+    def connector() -> _FakeConn:
+        conn = _FakeConn(rows)
+        conns.append(conn)
+        return conn
+
+    set_connect_override_for_tests(connector)
+    record_cli_event(_payload("first_start"), timestamp=1_700_000_000)
+    record_cli_event(_payload("gated"), timestamp=1_700_000_100)
+    flush_pending_writes_for_tests()
+    report = funnel_counts_by_install()
+    assert report["storage"] == "postgres"
+    assert report["funnel"]["first_start"] == 1
+    agg_sqls = [
+        sql
+        for conn in conns
+        for cur in conn.cursors
+        for sql in cur.executed
+        if "count(distinct install_id)" in sql
+    ]
+    assert agg_sqls, "expected COUNT(DISTINCT) aggregate SQL for funnel"
+
+
 def test_parse_since_iso_and_unix() -> None:
     assert parse_since(None) is None
     assert parse_since("1700000000") == 1700000000.0
@@ -135,6 +341,18 @@ def test_parse_since_iso_and_unix() -> None:
     assert ts is not None and ts > 0
     with pytest.raises(ValueError):
         parse_since("not-a-date")
+
+
+def test_parse_since_rejects_nan_inf_out_of_range() -> None:
+    for bad in ("nan", "NaN", "inf", "+inf", "-inf", "Infinity"):
+        with pytest.raises(ValueError):
+            parse_since(bad)
+    with pytest.raises(ValueError):
+        parse_since("-1")
+    with pytest.raises(ValueError):
+        parse_since(str(10**15))
+    # float("nan") path via weird casing already covered; ensure finite check
+    assert math.isfinite(parse_since("1700000000") or 0)
 
 
 def test_funnel_endpoint_since_filter(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -168,12 +386,42 @@ def test_funnel_endpoint_since_filter(monkeypatch: pytest.MonkeyPatch) -> None:
             headers={"Authorization": "Bearer admin-secret"},
         )
         assert bad.status_code == 400
+        for since in ("nan", "inf", "-1"):
+            resp = client.get(
+                f"/api/cli-events/funnel?since={since}",
+                headers={"Authorization": "Bearer admin-secret"},
+            )
+            assert resp.status_code == 400, since
         future = client.get(
             "/api/cli-events/funnel?since=9999999999",
             headers={"Authorization": "Bearer admin-secret"},
         )
     assert future.status_code == 200
     assert future.json()["funnel"]["first_start"] == 0
+
+
+def test_health_exposes_db_permission_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from aws_diagnostics_mcp.server import health
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+    set_connect_override_for_tests(lambda: _FakeConn([], fail_insert=True))
+    record_cli_event(_payload(), timestamp=1_700_000_000)
+    flush_pending_writes_for_tests(timeout=1.0)
+
+    app = Starlette(routes=[Route("/health", endpoint=health, methods=["GET"])])
+    with TestClient(app) as client:
+        resp = client.get("/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["funnel_storage"]["ok"] is False
+    assert "permission" in (body["funnel_storage"]["error"] or "").lower()
 
 
 def test_funnel_report_cli_calls_server(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -212,6 +460,22 @@ def test_funnel_report_cli_calls_server(monkeypatch: pytest.MonkeyPatch) -> None
     assert captured["url"] == "https://mcp.oneseventech.com/api/cli-events/funnel"
     assert captured["params"]["since"] == "2026-12-01T00:00:00Z"
     assert captured["headers"]["Authorization"] == "Bearer admin-secret"
+
+
+def test_readme_admin_token_before_key_secret() -> None:
+    from pathlib import Path
+
+    readme = Path(__file__).resolve().parents[1] / "README.md"
+    text = readme.read_text(encoding="utf-8")
+    admin_at = text.find("MCP_ADMIN_TOKEN")
+    key_at = text.find("`MCP_KEY_SECRET` | Fallback Bearer")
+    assert admin_at != -1
+    assert key_at != -1
+    assert admin_at < key_at
+    # Funnel auth sentence must prefer ADMIN then KEY.
+    funnel_auth = text.find("Bearer <MCP_ADMIN_TOKEN>")
+    assert funnel_auth != -1
+    assert text.find("falls back to `MCP_KEY_SECRET`", funnel_auth) > funnel_auth
 
 
 def test_markers_written_only_after_successful_send(
@@ -274,11 +538,9 @@ def test_hosted_bridge_probe_failure_falls_back_to_local(
 ) -> None:
     monkeypatch.setenv("AWS_DIAGNOSTICS_HOSTED_BRIDGE", "1")
     registration.store_cli_access_token("fresh.tok", expires_in=3600)
-    monkeypatch.setattr(registration, "is_unlocked", lambda: True)
+    monkeypatch.setattr(server_mod, "is_unlocked", lambda: True)
 
     async def boom(*a: Any, **k: Any) -> None:
-        from aws_diagnostics_mcp.hosted_bridge import BridgeError
-
         raise BridgeError("probe failed")
 
     monkeypatch.setattr(
@@ -287,6 +549,7 @@ def test_hosted_bridge_probe_failure_falls_back_to_local(
     with patch.object(server_mod.mcp, "run") as run:
         server_mod._run_hosted_bridge("https://mcp.oneseventech.com/mcp")
     run.assert_called_once_with()
+    assert hosted_bridge_unavailable()
 
 
 def test_hosted_bridge_mid_session_death_falls_back_to_local(
@@ -294,25 +557,179 @@ def test_hosted_bridge_mid_session_death_falls_back_to_local(
 ) -> None:
     monkeypatch.setenv("AWS_DIAGNOSTICS_HOSTED_BRIDGE", "1")
     registration.store_cli_access_token("fresh.tok", expires_in=3600)
-    monkeypatch.setattr(registration, "is_unlocked", lambda: True)
+    monkeypatch.setattr(server_mod, "is_unlocked", lambda: True)
 
     async def ok_probe(*a: Any, **k: Any) -> None:
         return None
 
     async def die(*a: Any, **k: Any) -> None:
-        from aws_diagnostics_mcp.hosted_bridge import BridgeError
-
-        raise BridgeError("host died mid-session")
+        raise BridgeError("host died mid-session", failed_message={"replay": True})
 
     monkeypatch.setattr(
         "aws_diagnostics_mcp.hosted_bridge.probe_hosted_bridge", ok_probe
     )
     monkeypatch.setattr(
-        "aws_diagnostics_mcp.hosted_bridge.run_hosted_bridge_with_bearer", die
+        "aws_diagnostics_mcp.hosted_bridge.run_hosted_bridge_with_local_handoff",
+        die,
     )
     with patch.object(server_mod.mcp, "run") as run:
         server_mod._run_hosted_bridge("https://mcp.oneseventech.com/mcp")
     run.assert_called_once_with()
+    assert hosted_bridge_unavailable()
+
+
+def test_after_first_failure_later_calls_skip_probe_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mark_hosted_bridge_unavailable()
+    probe_calls = {"n": 0}
+
+    async def counting_probe(*a: Any, **k: Any) -> None:
+        probe_calls["n"] += 1
+        raise AssertionError("probe must not run after sticky failure")
+
+    monkeypatch.setattr(
+        "aws_diagnostics_mcp.hosted_bridge.probe_hosted_bridge", counting_probe
+    )
+    started = time.perf_counter()
+    ok = server_mod._try_hosted_bearer_bridge(
+        "https://mcp.oneseventech.com/mcp", "tok"
+    )
+    elapsed = time.perf_counter() - started
+    assert ok is False
+    assert probe_calls["n"] == 0
+    assert elapsed < 0.2
+
+
+def test_probe_401_counts_as_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import anyio
+
+    class FakeResp:
+        status_code = 401
+
+    class FakeClient:
+        def __init__(self, *a: Any, **k: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeClient":
+            return self
+
+        async def __aexit__(self, *a: Any) -> None:
+            return None
+
+        async def post(self, *a: Any, **k: Any) -> FakeResp:
+            return FakeResp()
+
+    monkeypatch.setattr(
+        "aws_diagnostics_mcp.hosted_bridge.httpx.AsyncClient", FakeClient
+    )
+
+    async def _go() -> None:
+        await probe_hosted_bridge(
+            "https://mcp.oneseventech.com/mcp",
+            "bad-token",
+            connect_timeout=3.0,
+            read_timeout=3.0,
+        )
+
+    with pytest.raises(BridgeError, match="rejected|401"):
+        anyio.run(_go)
+    assert hosted_bridge_unavailable()
+
+
+def test_probe_403_counts_as_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import anyio
+
+    class FakeResp:
+        status_code = 403
+
+    class FakeClient:
+        def __init__(self, *a: Any, **k: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeClient":
+            return self
+
+        async def __aexit__(self, *a: Any) -> None:
+            return None
+
+        async def post(self, *a: Any, **k: Any) -> FakeResp:
+            return FakeResp()
+
+    monkeypatch.setattr(
+        "aws_diagnostics_mcp.hosted_bridge.httpx.AsyncClient", FakeClient
+    )
+
+    async def _go() -> None:
+        await probe_hosted_bridge(
+            "https://mcp.oneseventech.com/mcp",
+            "bad-token",
+        )
+
+    with pytest.raises(BridgeError, match="403"):
+        anyio.run(_go)
+    assert hosted_bridge_unavailable()
+
+
+def test_local_handoff_replays_interrupted_message() -> None:
+    """Mid-session failure must retry the interrupted call on the local runner."""
+    import anyio
+    from mcp.shared.message import SessionMessage
+    from mcp.types import JSONRPCMessage, JSONRPCRequest
+
+    replayed: dict[str, Any] = {}
+
+    async def local_runner(read_stream: Any, write_stream: Any, replay: Any) -> None:
+        replayed["msg"] = replay
+
+    req = JSONRPCRequest(jsonrpc="2.0", id=7, method="tools/call", params={})
+    failed = SessionMessage(message=JSONRPCMessage(req))
+
+    async def fake_relay(*a: Any, **k: Any) -> None:
+        raise BridgeError("host died", failed_message=failed)
+
+    class _CM:
+        async def __aenter__(self) -> tuple[Any, Any]:
+            return MagicMock(), MagicMock()
+
+        async def __aexit__(self, *a: Any) -> None:
+            return None
+
+    class _HttpCM:
+        async def __aenter__(self) -> MagicMock:
+            return MagicMock()
+
+        async def __aexit__(self, *a: Any) -> None:
+            return None
+
+    async def go() -> None:
+        with (
+            patch(
+                "aws_diagnostics_mcp.hosted_bridge.stdio_server",
+                return_value=_CM(),
+            ),
+            patch(
+                "aws_diagnostics_mcp.hosted_bridge.create_mcp_http_client",
+                return_value=_HttpCM(),
+            ),
+            patch(
+                "aws_diagnostics_mcp.hosted_bridge._relay_stdio_until_remote_fails",
+                fake_relay,
+            ),
+        ):
+            from aws_diagnostics_mcp.hosted_bridge import (
+                run_hosted_bridge_with_local_handoff,
+            )
+
+            await run_hosted_bridge_with_local_handoff(
+                "https://mcp.oneseventech.com/mcp",
+                "tok",
+                local_runner=local_runner,
+            )
+
+    anyio.run(go)
+    assert replayed["msg"] is failed
+    assert hosted_bridge_unavailable()
 
 
 def test_bridge_read_timeout_is_scan_length() -> None:

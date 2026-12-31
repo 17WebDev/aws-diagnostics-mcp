@@ -132,8 +132,9 @@ Optional overrides:
 | `AWS_DIAGNOSTICS_LOCAL=1` / `--local` | Explicit offline local server (below) |
 | `AWS_DIAGNOSTICS_EMAIL` / `AWS_DIAGNOSTICS_COMPANY` | Non-interactive registration fallback |
 | `AWS_DIAGNOSTICS_NO_TELEMETRY=1` | Opt out of anonymous `/api/cli-events` funnel posts |
-| `DATABASE_URL` | Hosted server: Postgres URL for durable funnel events (falls back to in-memory when unset) |
-| `MCP_ADMIN_TOKEN` | Bearer token for `GET /api/cli-events/funnel` and `funnel-report` (falls back to `MCP_KEY_SECRET`) |
+| `DATABASE_URL` | Hosted server: Postgres URL for durable funnel events (capped in-memory buffer when unset or during outage) |
+| `MCP_ADMIN_TOKEN` | Preferred Bearer token for `GET /api/cli-events/funnel` and `funnel-report` |
+| `MCP_KEY_SECRET` | Fallback Bearer for funnel auth when `MCP_ADMIN_TOKEN` is unset (also signs access tokens) |
 
 From a local checkout: `uvx --from . aws-diagnostics-mcp` or `pipx install .`.
 
@@ -182,15 +183,22 @@ rejects it with `Unexpected fields: name`.
 
 ### Funnel telemetry (hosted)
 
-`POST /api/cli-events` accepts anonymous events. When `DATABASE_URL` is set, each
-accepted event is inserted into Postgres (`cli_funnel_events`) so counts survive
-Render restarts and deploys. When `DATABASE_URL` is unset, the server keeps an
-in-memory store only.
+`POST /api/cli-events` accepts anonymous events and returns 200 immediately.
+When `DATABASE_URL` is set, writes go to a background worker (Postgres
+`connect_timeout` ~3s, `statement_timeout` ~2s) into `cli_funnel_events` so
+counts survive Render restarts. A wedged DB cannot freeze `/health`. During a
+DB outage, accepted events stay in a capped in-memory ring buffer (~10k) and
+flush when Postgres recovers. Funnel counts use SQL `COUNT(DISTINCT install_id)`
+aggregates — not a full table load into Python. When `DATABASE_URL` is unset,
+only the capped in-memory store is used. `/health` includes a `funnel_storage`
+object with `ok` / `error` when permissions or schema are wrong.
 
-`GET /api/cli-events/funnel` requires `Authorization: Bearer <MCP_ADMIN_TOKEN>`
-(or `MCP_KEY_SECRET`) and returns unique `install_id` counts for
+`GET /api/cli-events/funnel` requires
+`Authorization: Bearer <MCP_ADMIN_TOKEN>` (then falls back to `MCP_KEY_SECRET`)
+and returns unique `install_id` counts for
 `first_start` > `gated` > `registered` > `tool_used`. Optional query
-`since=` is a unix timestamp or ISO-8601 datetime.
+`since=` is a finite unix timestamp or ISO-8601 datetime (`nan` / `inf` /
+out-of-range → 400).
 
 ```bash
 MCP_ADMIN_TOKEN=… aws-diagnostics-mcp funnel-report
