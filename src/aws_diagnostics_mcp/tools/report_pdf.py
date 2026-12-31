@@ -870,18 +870,31 @@ def _make_flowables():
                     c.drawString(self.width - 12 - bw + 6, y + block - 18, badge)
 
     class PriorityActions(Flowable):
+        """Numbered leadership actions. Height must match draw() exactly.
+
+        Earlier math under-counted per-row chrome (circle offset + trailing gap),
+        so a following CTABox could be placed on top of the last action.
+        """
+
+        _TOP_PAD = 2.0
+        _ROW_CHROME = 15.0  # y -= 11 before lines, then y -= 4 after
+        _LINE_STEP = 12.0
+        _BOTTOM_PAD = 6.0  # clear air before the next flowable
+
         def __init__(self, actions: list[str]):
             super().__init__()
-            self.actions = actions
+            # Hard cap so page-2 CTA always has room below (or on the next page).
+            self.actions = list(actions or [])[:5]
 
         def _layout(self, width: float):
             rows = []
             text_w = width - 36
-            h = 0.0
+            h = self._TOP_PAD
             for a in self.actions:
-                lines = _wrap(a, F["r"], 9.0, text_w)
+                lines = _wrap(a, F["r"], 9.0, text_w) or [""]
                 rows.append(lines)
-                h += len(lines) * 12 + 10
+                h += self._ROW_CHROME + len(lines) * self._LINE_STEP
+            h += self._BOTTOM_PAD
             return rows, max(h, 20)
 
         def wrap(self, aw, ah):
@@ -891,7 +904,7 @@ def _make_flowables():
 
         def draw(self):
             c = self.canv
-            y = self.height - 2
+            y = self.height - self._TOP_PAD
             if not self.rows:
                 c.setFillColor(_hex(MUTED))
                 c.setFont(F["r"], 8.5)
@@ -908,7 +921,7 @@ def _make_flowables():
                 c.setFont(F["r"], 9.0)
                 for ln in lines:
                     c.drawString(24, y, ln)
-                    y -= 12
+                    y -= self._LINE_STEP
                 y -= 4
 
     return {"KPICards": KPICards, "SeverityBreakdown": SeverityBreakdown, "SectionTitle": SectionTitle,
@@ -1338,14 +1351,20 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     ]))
     story.append(Spacer(1, 10))
     headline = "Need help fixing these gaps?" if findings or crit_high else "Want a deeper AWS review?"
+    # Keep title with actions, but do NOT KeepTogether the CTA with them: if the
+    # frame runs out of room, the CTA must move to the next page — never overlap
+    # the last action (a KeepTogether of actions+CTA previously painted over #5
+    # when PriorityActions under-reported its height).
     story.append(KeepTogether([
         fl["SectionTitle"](
             "Priority actions",
             "What to ask the team to do first — sequenced by business risk.",
         ),
         Spacer(1, 6),
-        fl["PriorityActions"](actions),
-        Spacer(1, 12),
+        fl["PriorityActions"](actions[:5]),
+    ]))
+    story.append(Spacer(1, 14))
+    story.append(KeepTogether([
         fl["CTABox"](link, headline),
         Spacer(1, 6),
         Paragraph(

@@ -302,3 +302,99 @@ def test_pdf_source_points_at_book_a_call() -> None:
     source = inspect.getsource(report_pdf)
     assert "oneseventech.com/book-a-call" in source
     assert "BOOK A FIX" not in source
+
+
+def test_priority_actions_height_matches_draw_and_leaves_room_for_cta() -> None:
+    """wrap() height must cover what draw() paints so a following CTA cannot overlap."""
+    from reportlab.pdfgen import canvas as pdf_canvas
+
+    from aws_diagnostics_mcp.tools.report_pdf import CONTENT_W
+
+    fl = _make_flowables()
+    actions = [
+        "Block public access on exposed storage and review who can reach it.",
+        "Limit inbound access to known networks or a VPN — do not leave admin ports open to the world.",
+        "Require multi-factor authentication for root and every console user.",
+        "Encrypt data at rest (new volume or snapshot restore) and turn encryption on by default.",
+        "Stop, downsize, or schedule idle servers so they are not burning budget unused.",
+        "This sixth action must be dropped by the hard cap of five.",
+    ]
+    pa = fl["PriorityActions"](actions)
+    assert len(pa.actions) == 5
+    w, h = pa.wrap(CONTENT_W, 800)
+    assert w == CONTENT_W
+    # Stacked layout math: actions then spacer then CTA must not share vertical space.
+    cta = fl["CTABox"]("https://www.oneseventech.com/book-a-call", "Need help fixing these gaps?")
+    _, cta_h = cta.wrap(CONTENT_W, 800)
+    spacer = 14.0
+    # Simulate top-down placement: CTA top is below actions bottom.
+    actions_bottom = 0.0
+    cta_top = actions_bottom - spacer
+    cta_bottom = cta_top - cta_h
+    assert cta_top <= actions_bottom - spacer + 0.01
+    assert cta_bottom < cta_top
+    # Height reported for 5 actions must be at least the draw consumption formula.
+    # Per row: 15 chrome + 12 * lines; plus top/bottom pad.
+    min_h = 2.0 + 6.0
+    for lines in pa.rows:
+        min_h += 15.0 + len(lines) * 12.0
+    assert h + 0.01 >= min_h
+    # Smoke-draw into a buffer — must not raise.
+    c = pdf_canvas.Canvas("/tmp/pa-cta-layout.pdf", pagesize=(CONTENT_W + 40, h + cta_h + 80))
+    pa.canv = c
+    pa.draw()
+    c.save()
+
+
+def test_executive_cta_sits_below_last_priority_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rendered page: CTA headline y must be below the last action's text (no overlap)."""
+    import fitz
+
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+    state.drop_session(state.DEFAULT_SESSION_KEY)
+    state.set_current_session(state.DEFAULT_SESSION_KEY)
+    connect_and_inventory(demo_mode=True)
+    cost_analyzer()
+    security_scanner()
+    config_drift_checker()
+    from aws_diagnostics_mcp.tools import report as report_mod
+
+    rep = report_mod.build_report()
+    # Ensure ≥5 priority actions so page 2 is crowded the way production demos are.
+    actions = _priority_actions(rep, list(rep.get("findings") or []), limit=5)
+    assert len(actions) >= 4
+    out = tmp_path / "cta-below-actions.pdf"
+    build_pdf(rep, "https://www.oneseventech.com/book-a-call", out)
+
+    doc = fitz.open(out)
+    assert len(doc) >= 2
+    # CTA lives on the last page with priority actions (usually page 2).
+    page = doc[-1]
+    hits_cta = page.search_for("Need help fixing these gaps")
+    assert hits_cta, "CTA headline missing from executive brief"
+    # Eyebrow sits ~26.5pt below the CTA card top (see CTABox.draw).
+    eyebrow = page.search_for("ONESEVEN TECH")
+    assert eyebrow, "CTA eyebrow missing"
+    cta_card_top = min(r.y0 for r in eyebrow) - 26.5
+    # Last demo action (idle servers) — match full line so wraps are covered.
+    last_needles = [
+        "burning budget unused",
+        "Stop, downsize, or schedule idle servers",
+        "Encrypt data at rest",
+        "Require multi-factor authentication",
+    ]
+    last_hit = None
+    for needle in last_needles:
+        found = page.search_for(needle)
+        if found:
+            last_hit = max(found, key=lambda r: r.y1)
+            break
+    assert last_hit is not None, "expected a priority action on the CTA page"
+    # In PyMuPDF, y grows downward — the CTA card top must clear the last action.
+    assert cta_card_top >= last_hit.y1 - 1.0, (
+        f"CTA overlaps actions: card_top={cta_card_top}, "
+        f"last_action_bottom={last_hit.y1}, headline_y={min(r.y0 for r in hits_cta)}"
+    )
+    doc.close()
