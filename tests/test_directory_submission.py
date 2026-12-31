@@ -44,6 +44,33 @@ def test_tools_list_includes_non_empty_titles() -> None:
         assert annotations.get("readOnlyHint") is True, f"{name}: readOnlyHint must stay True"
 
 
+def test_every_tool_declares_all_four_annotation_hints() -> None:
+    """OpenAI Apps submission: every registered tool must set all four hints."""
+    expected_open_world = {
+        "connect_and_inventory": True,
+        "cost_analyzer": True,
+        "security_scanner": True,
+        "config_drift_checker": True,
+        "migration_readiness_assessor": True,
+        "finops_cost_auditor": True,
+        # Formats already-collected data + local report files; no AWS API calls.
+        "report_generator": False,
+    }
+    tools = asyncio.run(mcp.list_tools())
+    by_name = {t.name: t for t in tools}
+    assert set(by_name) == set(expected_open_world)
+
+    for name, open_world in expected_open_world.items():
+        annotations = by_name[name].model_dump(mode="json", exclude_none=False).get("annotations") or {}
+        for key in ("readOnlyHint", "destructiveHint", "openWorldHint", "idempotentHint"):
+            assert key in annotations, f"{name}: missing annotation {key}"
+            assert annotations[key] is not None, f"{name}: {key} must be explicitly set"
+        assert annotations["readOnlyHint"] is True, name
+        assert annotations["destructiveHint"] is False, name
+        assert annotations["idempotentHint"] is True, name
+        assert annotations["openWorldHint"] is open_world, name
+
+
 def _challenge_request() -> Request:
     return Request(
         {

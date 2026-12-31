@@ -11,7 +11,7 @@ from mcp.types import CallToolResult, TextContent
 
 from aws_diagnostics_mcp import present
 from aws_diagnostics_mcp.models import Finding, Severity
-from aws_diagnostics_mcp.server import TOOL_TITLES, TOOL_UI_META, mcp
+from aws_diagnostics_mcp.server import DASHBOARD_RESOURCE_META, TOOL_TITLES, TOOL_UI_META, mcp
 from aws_diagnostics_mcp.ui import DASHBOARD_MIME, DASHBOARD_URI, load_dashboard_html
 
 
@@ -67,6 +67,16 @@ def test_resources_list_and_read_dashboard() -> None:
     assert dumped.get("mimeType") == DASHBOARD_MIME
     meta = dumped.get("_meta") or {}
     assert meta.get("ui", {}).get("prefersBorder") is True
+    # Minimal restrictive CSP for OpenAI Apps / MCP Apps hosts.
+    assert meta.get("ui", {}).get("csp") == {
+        "connectDomains": [],
+        "resourceDomains": [],
+    }
+    assert meta.get("openai/widgetCSP") == {
+        "connect_domains": [],
+        "resource_domains": [],
+    }
+    assert meta == DASHBOARD_RESOURCE_META
 
     contents = asyncio.run(mcp.read_resource(DASHBOARD_URI))
     assert contents
