@@ -398,6 +398,19 @@
     return money(n);
   }
 
+  function upperEstimateNote(data, kpis) {
+    var k = kpis || {};
+    var upper = (k.upper_estimate_monthly_savings_usd != null)
+      ? k.upper_estimate_monthly_savings_usd
+      : data.upper_estimate_monthly_savings_usd;
+    var n = Number(upper);
+    if (!isFinite(n) || n <= 0) return "";
+    var note = k.upper_estimate_note || data.upper_estimate_note ||
+      "upper estimate from old snapshots (not in confirmed total)";
+    return '<div class="muted" style="margin-top:8px">Upper estimate (separate): <strong>' +
+      esc(money(n)) + "/mo</strong> — " + esc(note) + "</div>";
+  }
+
   function pct(n) {
     if (n == null || n === "") return "n/a";
     var x = Number(n);
@@ -600,6 +613,7 @@
         kpiBox("RI / SP coverage", esc(riCov) + " / " + esc(spCov), { accent: true }) +
       "</div>";
     return header("Cloud Cost / FinOps Audit", "Waste, rightsizing, and commitments") + incompleteNotice(data) + boxes +
+      upperEstimateNote(data, k) +
       '<div class="section-label">Findings</div>' + findingsTable(data.findings, { incomplete: incomplete });
   }
 
@@ -623,7 +637,8 @@
           esc(savingsLabel(data.estimated_monthly_savings_usd, data.savings_status)),
           { green: true }
         ) +
-      "</div>";
+      "</div>" +
+      upperEstimateNote(data, data);
 
     var parts = [];
     if (total > 0) {

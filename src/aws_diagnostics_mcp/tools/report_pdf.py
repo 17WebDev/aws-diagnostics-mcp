@@ -9,7 +9,7 @@ periwinkle #6C80FC and mint #60F4D0. Logo assets live in ../assets.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -107,7 +107,11 @@ def _fmt_date(iso: str | None) -> str:
         return "n/a"
     try:
         dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
-        return dt.strftime("%B %-d, %Y")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt.strftime("%B %-d, %Y (UTC)")
     except Exception:
         return str(iso)[:10]
 
@@ -789,6 +793,7 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     monthly_sav = rep.get("estimated_monthly_savings_usd")
     annual_sav = rep.get("estimated_annual_savings_usd")
     savings_status = str(rep.get("savings_status") or "")
+    upper_sav = float(rep.get("upper_estimate_monthly_savings_usd") or 0.0)
     if monthly_sav is None and annual_sav is None:
         sav_val = "unavailable"
         sav_sub = "One or more savings checks could not run"
@@ -803,6 +808,10 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
             f"{_money(float(annual_sav if annual_sav is not None else m * 12), 0)} per year"
             if m
             else "No priced savings identified"
+        )
+    if upper_sav > 0:
+        sav_sub = (sav_sub + "; " if sav_sub else "") + (
+            f"up to {_money(upper_sav, 0)}/mo upper estimate (old snapshots, separate)"
         )
     cards = [
         {"label": "Total findings", "value": str(total),

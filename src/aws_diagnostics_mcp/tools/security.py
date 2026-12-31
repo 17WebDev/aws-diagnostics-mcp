@@ -69,15 +69,22 @@ def _describe_open_permission(perm: dict[str, Any]) -> str:
         else:
             code_s = f"code {int(hi)}"
         return f"{label} {type_s}, {code_s}"
-    ports = _port_hit(perm)
-    if ports:
-        return f"ports {sorted(ports)}"
     lo, hi = perm.get("FromPort"), perm.get("ToPort")
     if lo is None or hi is None:
         return "unspecified ports"
-    if lo == hi:
-        return f"port {lo}"
-    return f"ports {lo}-{hi}"
+    try:
+        lo_i, hi_i = int(lo), int(hi)
+    except (TypeError, ValueError):
+        return "unspecified ports"
+    # Full TCP/UDP range is "all ports" — not "port 0" and not a sensitive-port subset.
+    if lo_i <= 0 and hi_i >= 65535:
+        return "all ports"
+    if lo_i == hi_i:
+        proto = str(perm.get("IpProtocol") or "tcp").lower()
+        if lo_i == 0:
+            return f"port 0 ({proto})"
+        return f"port {lo_i}"
+    return f"ports {lo_i}-{hi_i}"
 
 
 def _policy_is_admin(doc: dict[str, Any] | None) -> bool:
@@ -230,15 +237,15 @@ def security_scanner() -> dict[str, Any]:
                 continue
             kind = _protocol_kind(perm)
             ports = _port_hit(perm)
-            all_traffic = kind == "all"
+            port_desc = _describe_open_permission(perm)
+            all_traffic = kind == "all" or port_desc == "all ports"
             if all_traffic or (ports & {22, 3389}):
                 sev = Severity.CRITICAL
             elif ports:
                 sev = Severity.HIGH
             else:
-                # ICMP/ICMPv6 or non-sensitive ports
+                # ICMP/ICMPv6, real TCP/UDP port 0, or other non-sensitive ports
                 sev = Severity.MEDIUM
-            port_desc = _describe_open_permission(perm)
             findings.append(Finding(
                 id=f"sec-sg-open-{sg['region']}-{sanitize_id_component(sg['id'])}-{perm.get('FromPort', 'all')}", tool="security_scanner",
                 category="network_exposure", severity=sev,

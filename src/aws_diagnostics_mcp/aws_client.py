@@ -91,7 +91,7 @@ _DIAGNOSTIC_READ_ACTIONS: tuple[str, ...] = (
     "cloudwatch:GetMetricStatistics",
     "ce:Get*",
     "elasticloadbalancing:DescribeLoadBalancers",
-    "budgets:DescribeBudgets",
+    "budgets:ViewBudget",
     "compute-optimizer:Get*",
     "cloudformation:ListStacks",
     "cloudformation:ListStackResources",

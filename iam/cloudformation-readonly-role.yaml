@@ -96,8 +96,9 @@ Resources:
                   - ce:GetReservationUtilization
                   - ce:GetSavingsPlansCoverage
                   - ce:GetSavingsPlansUtilization
-                  - budgets:DescribeBudgets
+                  - budgets:ViewBudget
                   - compute-optimizer:GetEC2InstanceRecommendations
+                  - compute-optimizer:GetEnrollmentStatus
                 Resource: "*"
               - Sid: CloudFormationDriftReads
                 Effect: Allow

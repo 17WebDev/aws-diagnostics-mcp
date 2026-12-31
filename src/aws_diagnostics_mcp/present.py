@@ -54,29 +54,58 @@ def _fmt_int(value: Any) -> str:
         return "0"
 
 
+_COST_SAVINGS_CHECKS = (
+    "stopped EC2, idle EC2 CPU, unattached EBS, and oversized RDS"
+)
+
+
 def _savings_display_line(
     monthly: Any,
     annual: Any,
     *,
     savings_status: str | None = None,
+    zero_context: str | None = None,
+    upper_estimate_monthly: Any = None,
+    upper_estimate_note: str | None = None,
 ) -> str:
     """Format estimated savings for Markdown (unavailable / at least / exact)."""
     status = (savings_status or "").lower()
     if monthly is None and annual is None:
-        return (
+        base = (
             "Estimated savings: **unavailable** "
             "(one or more savings checks could not run)"
         )
-    if status == "partial" and monthly is not None:
-        return (
+    elif status == "partial" and monthly is not None:
+        base = (
             f"Estimated savings: **at least {_fmt_usd(monthly)}/mo** "
             f"(**at least {_fmt_usd(annual if annual is not None else round(float(monthly) * 12, 2))}/yr**; "
             "partial — some savings checks could not run)"
         )
-    return (
-        f"Estimated savings: **{_fmt_usd(monthly)}/mo** "
-        f"(**{_fmt_usd(annual)}/yr**)"
-    )
+    else:
+        try:
+            m = float(monthly) if monthly is not None else 0.0
+        except (TypeError, ValueError):
+            m = 0.0
+        if m == 0.0 and zero_context:
+            base = (
+                f"Estimated savings: **{_fmt_usd(monthly)}/mo** "
+                f"(**{_fmt_usd(annual)}/yr**; covers {zero_context})"
+            )
+        else:
+            base = (
+                f"Estimated savings: **{_fmt_usd(monthly)}/mo** "
+                f"(**{_fmt_usd(annual)}/yr**)"
+            )
+    try:
+        upper = float(upper_estimate_monthly) if upper_estimate_monthly is not None else 0.0
+    except (TypeError, ValueError):
+        upper = 0.0
+    if upper > 0:
+        note = upper_estimate_note or (
+            "upper estimate from old EBS snapshots (incremental; not in confirmed total)"
+        )
+        base += f"  \nUpper estimate (separate): **{_fmt_usd(upper)}/mo** ({note})"
+    return base
 
 
 def _fmt_pct(value: Any) -> str:
@@ -431,6 +460,9 @@ def _finops_structured(data: dict[str, Any]) -> dict[str, Any]:
             "findings_count": data.get("findings_count", len(findings)),
             "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
             "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
+            "upper_estimate_monthly_savings_usd": data.get("upper_estimate_monthly_savings_usd"),
+            "upper_estimate_annual_savings_usd": data.get("upper_estimate_annual_savings_usd"),
+            "upper_estimate_note": data.get("upper_estimate_note"),
             "savings_status": data.get("savings_status"),
             "idle_elastic_ips": waste.get("idle_elastic_ips"),
             "old_snapshots": waste.get("old_snapshots"),
@@ -439,6 +471,9 @@ def _finops_structured(data: dict[str, Any]) -> dict[str, Any]:
             "reservation_coverage_pct": commitment.get("reservation_coverage_pct"),
             "savings_plans_coverage_pct": commitment.get("savings_plans_coverage_pct"),
         },
+        "upper_estimate_monthly_savings_usd": data.get("upper_estimate_monthly_savings_usd"),
+        "upper_estimate_annual_savings_usd": data.get("upper_estimate_annual_savings_usd"),
+        "upper_estimate_note": data.get("upper_estimate_note"),
         "waste": waste,
         "commitment_discounts": commitment,
         "prioritized_savings": [
@@ -472,6 +507,9 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
         "severity_counts": severity,
         "estimated_monthly_savings_usd": data.get("estimated_monthly_savings_usd"),
         "estimated_annual_savings_usd": data.get("estimated_annual_savings_usd"),
+        "upper_estimate_monthly_savings_usd": data.get("upper_estimate_monthly_savings_usd"),
+        "upper_estimate_annual_savings_usd": data.get("upper_estimate_annual_savings_usd"),
+        "upper_estimate_note": data.get("upper_estimate_note"),
         "savings_status": data.get("savings_status"),
         "savings_checks_complete": data.get("savings_checks_complete"),
         "inventory_counts": inventory_counts,
@@ -589,6 +627,7 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
                 data.get("estimated_monthly_savings_usd"),
                 data.get("estimated_annual_savings_usd"),
                 savings_status=data.get("savings_status"),
+                zero_context=_COST_SAVINGS_CHECKS,
             ),
             "",
         ]
@@ -728,6 +767,8 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             data.get("estimated_monthly_savings_usd"),
             data.get("estimated_annual_savings_usd"),
             savings_status=data.get("savings_status"),
+            upper_estimate_monthly=data.get("upper_estimate_monthly_savings_usd"),
+            upper_estimate_note=data.get("upper_estimate_note"),
         )
         unavailable = data.get("unavailable_checks") or []
         wst = data.get("waste_status") if isinstance(data.get("waste_status"), dict) else {}
@@ -788,6 +829,8 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
                 data.get("estimated_monthly_savings_usd"),
                 data.get("estimated_annual_savings_usd"),
                 savings_status=data.get("savings_status"),
+                upper_estimate_monthly=data.get("upper_estimate_monthly_savings_usd"),
+                upper_estimate_note=data.get("upper_estimate_note"),
             ),
             "",
         ]

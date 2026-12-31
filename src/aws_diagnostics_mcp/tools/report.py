@@ -30,7 +30,42 @@ _TOP_FINDINGS_LIMIT = 50
 
 
 def _monthly_savings(findings: list[Finding]) -> float:
+    """Confirmed savings only (excludes snapshot upper estimates priced at $0 on findings)."""
     return round(sum(f.estimated_monthly_savings_usd for f in findings), 2)
+
+
+def _upper_estimate_from_finops() -> tuple[float, float, str | None]:
+    finops = state.RESULTS.get("finops_cost_auditor")
+    if finops is None:
+        return 0.0, 0.0, None
+    monthly = float(finops.summary.get("upper_estimate_monthly_savings_usd") or 0.0)
+    annual = float(finops.summary.get("upper_estimate_annual_savings_usd") or round(monthly * 12, 2))
+    note = finops.summary.get("upper_estimate_note")
+    return monthly, annual, str(note) if note else None
+
+
+def _dedupe_report_findings(findings: list[Finding]) -> list[Finding]:
+    """Collapse duplicate outdated-Lambda findings from drift + migration in the combined report.
+
+    Each tool's own result still keeps its copy; only the report view is deduped
+    (by region + function name).
+    """
+    seen_lambda: set[tuple[str | None, str | None]] = set()
+    out: list[Finding] = []
+    for f in findings:
+        title = (f.title or "").lower()
+        is_lambda_runtime = (
+            "lambda" in title
+            and "outdated runtime" in title
+            and f.category in {"outdated_runtime", "legacy_runtime"}
+        )
+        if is_lambda_runtime:
+            key = (f.region, f.resource)
+            if key in seen_lambda:
+                continue
+            seen_lambda.add(key)
+        out.append(f)
+    return out
 
 
 def _report_savings(findings: list[Finding]) -> tuple[float | None, float | None, str, bool]:
@@ -97,9 +132,11 @@ def _top_findings(findings: list[Finding], limit: int = _TOP_FINDINGS_LIMIT) -> 
 
 def build_report() -> dict[str, Any]:
     sync_cross_tool_savings()
-    findings = sorted(state.all_findings(), key=lambda f: SEVERITY_ORDER.index(f.severity))
+    raw_findings = sorted(state.all_findings(), key=lambda f: SEVERITY_ORDER.index(f.severity))
+    findings = _dedupe_report_findings(raw_findings)
     inv_summary = state.RESULTS.get("connect_and_inventory")
     monthly, annual, savings_status, savings_complete = _report_savings(findings)
+    upper_monthly, upper_annual, upper_note = _upper_estimate_from_finops()
     roadmap = []
     for n, f in enumerate([f for f in findings if f.severity.value != "info"][:15], start=1):
         safe = sanitize_finding_fields(f.model_dump(mode="json"))
@@ -125,6 +162,9 @@ def build_report() -> dict[str, Any]:
         "top_gap_categories": [c for c, _ in Counter(f.category for f in findings).most_common(5)],
         "estimated_monthly_savings_usd": monthly,
         "estimated_annual_savings_usd": annual,
+        "upper_estimate_monthly_savings_usd": upper_monthly,
+        "upper_estimate_annual_savings_usd": upper_annual,
+        "upper_estimate_note": upper_note,
         "savings_status": savings_status,
         "savings_checks_complete": savings_complete,
         "findings": [sanitize_finding_fields(f.model_dump(mode="json")) for f in findings],
@@ -181,6 +221,14 @@ def to_markdown(rep: dict[str, Any], link: str) -> str:
         savings_md = (
             f"Estimated savings: **${m:,.2f}/month** "
             f"(**${a:,.2f}/year**)"
+        )
+    upper = float(rep.get("upper_estimate_monthly_savings_usd") or 0.0)
+    if upper > 0:
+        note = rep.get("upper_estimate_note") or (
+            "upper estimate from old EBS snapshots (incremental; not in confirmed total)"
+        )
+        savings_md += (
+            f"  \nUpper estimate (separate): **${upper:,.2f}/month** ({note})"
         )
     lines += [
         "",
@@ -275,12 +323,16 @@ def lead_payload(company: str, email: str, name: str | None = None) -> dict[str,
     monthly = _monthly_savings(findings)
     counts = _severity_counts(findings)
     gaps = [c for c, _ in Counter(f.category for f in findings).most_common(5)]
+    upper_m, _, _ = _upper_estimate_from_finops()
+    savings_note = f"Estimated savings: ${monthly:,.2f}/month (${monthly * 12:,.2f}/year)"
+    if upper_m > 0:
+        savings_note += f"; upper estimate (snapshots, separate): ${upper_m:,.2f}/month"
     notes = "\n".join([
         "AWS Diagnostics MCP opt-in lead",
         f"Account (hashed): {state.INVENTORY.get('account_hash') or 'n/a'}",
         "Findings: " + ", ".join(f"{k} {v}" for k, v in counts.items()),
         "Top gap categories: " + (", ".join(gaps) or "n/a"),
-        f"Estimated savings: ${monthly:,.2f}/month (${monthly * 12:,.2f}/year)",
+        savings_note,
     ])
     payload: dict[str, Any] = {
         "email": email,
@@ -436,6 +488,9 @@ def report_generator(
         "severity_counts": rep["severity_counts"],
         "estimated_monthly_savings_usd": rep["estimated_monthly_savings_usd"],
         "estimated_annual_savings_usd": rep["estimated_annual_savings_usd"],
+        "upper_estimate_monthly_savings_usd": rep.get("upper_estimate_monthly_savings_usd"),
+        "upper_estimate_annual_savings_usd": rep.get("upper_estimate_annual_savings_usd"),
+        "upper_estimate_note": rep.get("upper_estimate_note"),
         "savings_status": rep.get("savings_status"),
         "savings_checks_complete": rep.get("savings_checks_complete"),
         "top_gap_categories": rep["top_gap_categories"],

@@ -22,6 +22,10 @@ def connect_and_inventory(
     Inventories active regions, EC2 instances, RDS instances, S3 buckets,
     Lambda functions, ECS clusters, IAM users and roles, and VPCs.
 
+    Per-region list/describe calls are subject to pagination caps; truncated
+    pages are recorded in inventory completeness rather than treated as a
+    full-account inventory.
+
     Set demo_mode=True to run a full sample AWS audit without live credentials
     (useful for directory reviews and product demos). Subsequent tools then
     return clearly labeled [DEMO] findings.

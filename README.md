@@ -220,12 +220,13 @@ These nine read-only actions were added for `finops_cost_auditor` and appear in 
 - `ce:GetReservationUtilization`
 - `ce:GetSavingsPlansCoverage`
 - `ce:GetSavingsPlansUtilization`
-- `budgets:DescribeBudgets`
+- `budgets:ViewBudget` (boto3 method remains `describe_budgets`)
 - `compute-optimizer:GetEC2InstanceRecommendations`
+- `compute-optimizer:GetEnrollmentStatus` (optional; clarifies whether empty rightsizing lists mean “enabled with nothing to fix” vs “not enrolled”)
 
 The AssumeRole session policy keeps `ce:Get*` and `compute-optimizer:Get*` wildcards. Expanding them to the specific Cost Explorer / Compute Optimizer actions used (duplicated in the Deny `NotAction` list) exceeds the STS 2048-byte session-policy limit (~2199 bytes with ~1887 bytes today). The managed policy JSON above still lists each action explicitly.
 
-When any of these optional actions are denied, `finops_cost_auditor` lists them under `unavailable_checks` and will not report `$0` estimated savings as if rightsizing/waste scans completed.
+When any of these optional actions are denied, `finops_cost_auditor` lists them under `unavailable_checks` and will not report `$0` estimated savings as if rightsizing/waste scans completed. `GetEnrollmentStatus` is optional: without it the tool still runs recommendations when possible and reports enrollment as unknown instead of a complete zero.
 
 ## Privacy and trust
 

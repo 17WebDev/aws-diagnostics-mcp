@@ -60,8 +60,9 @@
         "ce:GetReservationUtilization",
         "ce:GetSavingsPlansCoverage",
         "ce:GetSavingsPlansUtilization",
-        "budgets:DescribeBudgets",
-        "compute-optimizer:GetEC2InstanceRecommendations"
+        "budgets:ViewBudget",
+        "compute-optimizer:GetEC2InstanceRecommendations",
+        "compute-optimizer:GetEnrollmentStatus"
       ],
       "Resource": "*"
     },
