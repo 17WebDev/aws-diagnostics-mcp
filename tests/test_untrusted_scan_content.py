@@ -558,7 +558,7 @@ def test_cost_and_report_sanitize_resource_names(monkeypatch: pytest.MonkeyPatch
             assert "\\(" not in str(f["resource"])
         assert "\u202e" not in (f.get("title") or "")
 
-    md = report.to_markdown(rep, "https://www.oneseventech.com/call")
+    md = report.to_markdown(rep, "https://www.oneseventech.com/book-a-call")
     assert "<script>" not in md.lower()
     assert "untrusted data" in md.lower()
     presented = present.present_tool_result("report", {**rep, "findings": rep["findings"]})

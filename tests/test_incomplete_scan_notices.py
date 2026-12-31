@@ -16,7 +16,7 @@ from botocore.exceptions import ParamValidationError
 from aws_diagnostics_mcp import present, state
 from aws_diagnostics_mcp.models import Finding, Severity, ToolResult
 from aws_diagnostics_mcp.tools import cost, report
-from aws_diagnostics_mcp.tools.report_pdf import _incomplete_scan_plain, build_pdf
+from aws_diagnostics_mcp.tools.report_pdf import _incomplete_scan_plain, build_detailed_pdf, build_pdf
 from aws_diagnostics_mcp.ui import load_dashboard_html
 from aws_diagnostics_mcp.untrusted import UNTRUSTED_MARKER, sanitize_error_text
 
@@ -591,8 +591,9 @@ def test_report_fallback_and_unavailable_spend_wording(tmp_path: Path) -> None:
     assert sc["spend"]["record_type_fallback"] is True
     dash = _dashboard_call("renderReport", sc)
     assert "record-type breakdown unavailable" in dash
+    # Spend-table wording lives on the detailed PDF (executive brief stays 1–2 pages).
     pdf_path = tmp_path / "fallback.pdf"
-    build_pdf(rep, "https://example.com/call", pdf_path)
+    build_detailed_pdf(rep, "https://example.com/call", pdf_path)
     from pypdf import PdfReader
 
     pdf_text = "\n".join(p.extract_text() or "" for p in PdfReader(str(pdf_path)).pages)
@@ -607,11 +608,11 @@ def test_pdf_phase_empty_message_incomplete_vs_clean(tmp_path: Path) -> None:
     state.INVENTORY.update({"account_hash": "abc", "counts": {}})
     from pypdf import PdfReader
 
-    # Clean account — keep "No findings in this phase."
+    # Clean account — keep "No findings in this phase." (detailed roadmap PDF)
     state.save_result(ToolResult(tool="security_scanner"))
     clean = report.build_report()
     clean_pdf = tmp_path / "phase-clean.pdf"
-    build_pdf(clean, "https://example.com/call", clean_pdf)
+    build_detailed_pdf(clean, "https://example.com/call", clean_pdf)
     clean_text = "\n".join(p.extract_text() or "" for p in PdfReader(str(clean_pdf)).pages)
     assert "No findings in this phase" in clean_text
     assert "may be incomplete" not in clean_text
@@ -625,7 +626,7 @@ def test_pdf_phase_empty_message_incomplete_vs_clean(tmp_path: Path) -> None:
     incomplete = report.build_report()
     assert incomplete["errors_total"] == 3
     inc_pdf = tmp_path / "phase-incomplete.pdf"
-    build_pdf(incomplete, "https://example.com/call", inc_pdf)
+    build_detailed_pdf(incomplete, "https://example.com/call", inc_pdf)
     inc_text = "\n".join(p.extract_text() or "" for p in PdfReader(str(inc_pdf)).pages)
     assert "Checks for this phase may be incomplete" in inc_text
     assert "No findings in this phase" not in inc_text

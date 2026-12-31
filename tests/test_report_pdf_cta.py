@@ -38,12 +38,12 @@ def test_pdf_cta_uses_next_steps_not_book_a_fix(tmp_path: Path) -> None:
         "errors": [],
     }
     out = tmp_path / "report.pdf"
-    build_pdf(rep, "https://www.oneseventech.com/call", out)
+    build_pdf(rep, "https://www.oneseventech.com/book-a-call", out)
     text = "\n".join((page.extract_text() or "") for page in PdfReader(str(out)).pages)
     assert "BOOK A FIX" not in text
     assert "NEXT STEPS" in text
     assert "Review Your Findings" in text
-    assert "oneseventech.com/call" in text
+    assert "oneseventech.com/book-a-call" in text
     # Single plain untrusted-data notice (no per-name labels).
     assert "untrusted data" in text.lower()
     assert text.lower().count("untrusted data") == 1
@@ -87,7 +87,7 @@ def test_pdf_does_not_show_markdown_backslash_escapes(tmp_path: Path) -> None:
         "errors": [],
     }
     out = tmp_path / "report-escapes.pdf"
-    build_pdf(rep, "https://www.oneseventech.com/call", out)
+    build_pdf(rep, "https://www.oneseventech.com/book-a-call", out)
     reader = PdfReader(str(out))
     text = "\n".join((page.extract_text() or "") for page in reader.pages)
     assert "Public S3 bucket" in text

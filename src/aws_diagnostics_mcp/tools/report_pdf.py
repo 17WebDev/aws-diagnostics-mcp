@@ -1,4 +1,8 @@
-"""OneSeven Tech branded executive PDF report (ReportLab).
+"""OneSeven Tech branded PDF reports (ReportLab).
+
+``build_pdf`` renders the 1–2 page **executive brief** for leadership sharing
+(headline verdict, grade, top risks, estimated monthly waste, priority actions,
+CTA). ``build_detailed_pdf`` keeps the multi-page engineer diagnostic.
 
 Light-mode pages (white #FFFFFF, subtle #F7F8FA card tint, #E5E7EB borders,
 charcoal headings, slate body text) with the OneSeven Tech Capabilities Deck
@@ -183,6 +187,162 @@ def _phases(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out.append({"name": name, "timing": timing, "blurb": blurb, "color": color,
                     "count": len(items), "groups": list(groups.values())})
     return out
+
+
+# Plain-English business impact for leadership (category → impact sentence).
+BUSINESS_IMPACT = {
+    "public_storage": "Public exposure can leak data, trigger regulatory fines, and damage trust.",
+    "network_exposure": "Open network paths raise the odds of unauthorized access and ransomware.",
+    "identity": "Weak identity controls let attackers take over accounts and escalate privileges.",
+    "unencrypted_storage": "Unencrypted data increases breach impact and compliance exposure.",
+    "idle_compute": "Idle compute burns budget every month with no business return.",
+    "orphaned_storage": "Orphaned storage is pure waste that accumulates quietly on the bill.",
+    "oversized_database": "Oversized databases inflate monthly spend without improving outcomes.",
+    "spend_trend": "Rising spend without ownership can hide waste and surprise finance.",
+    "config_drift": "Drift from intended config creates silent security and reliability gaps.",
+    "tagging": "Poor tagging blocks cost ownership and slows incident response.",
+    "outdated_runtime": "Unsupported runtimes miss security patches and invite exploit risk.",
+    "cost_waste": "Identified waste is money leaving the business every month.",
+    "rightsizing": "Rightsizing recovers spend while keeping the needed performance.",
+    "commitment_discounts": "Missing commitments leave easy, low-risk savings on the table.",
+    "finops_governance": "Weak FinOps governance lets waste and shadow spend grow.",
+    "legacy_compute": "Legacy compute raises support cost and slows delivery.",
+    "legacy_database": "Legacy databases increase operating cost and change risk.",
+    "modernization_opportunity": "Modernization can cut cost and improve resilience together.",
+    "network_readiness": "Network gaps can block migration and increase outage risk.",
+    "on_prem_blocker": "On-prem blockers delay cloud value and extend dual-running cost.",
+}
+
+
+def _plain_title(title: str | None) -> str:
+    text = format_untrusted_plain(title or "")
+    for prefix in ("[DEMO] ", "[DEMO]"):
+        if text.startswith(prefix):
+            text = text[len(prefix):].lstrip()
+    return text
+
+
+def _business_impact(finding: dict[str, Any]) -> str:
+    cat = str(finding.get("category") or "")
+    if cat in BUSINESS_IMPACT:
+        return BUSINESS_IMPACT[cat]
+    detail = format_untrusted_plain(finding.get("detail") or "")
+    if detail:
+        return detail if len(detail) <= 140 else detail[:137] + "..."
+    return "This issue increases cloud risk, cost, or operational drag."
+
+
+def _risk_grade(counts: dict[str, Any], *, incomplete: bool) -> dict[str, str]:
+    """Letter grade + label for the executive score visual."""
+    crit = int(counts.get("critical") or 0)
+    high = int(counts.get("high") or 0)
+    med = int(counts.get("medium") or 0)
+    low = int(counts.get("low") or 0)
+    if incomplete and crit + high + med + low == 0:
+        return {"grade": "?", "label": "Incomplete scan", "color": MUTED,
+                "blurb": "Do not treat this as a clean account until checks finish."}
+    if crit:
+        return {"grade": "F", "label": "Critical attention", "color": "#D92D20",
+                "blurb": "Critical exposures need containment before they become incidents."}
+    if high:
+        return {"grade": "D", "label": "High risk", "color": "#F97316",
+                "blurb": "High-severity gaps leave the account open to avoidable damage."}
+    if med >= 3:
+        return {"grade": "C", "label": "Elevated risk", "color": "#E0B13A",
+                "blurb": "Medium issues are stacking into material business risk."}
+    if med or low:
+        return {"grade": "B", "label": "Watch list", "color": ACCENT_DARK,
+                "blurb": "No critical gaps, but hygiene items still deserve a plan."}
+    return {"grade": "A", "label": "Healthy", "color": "#1FB89A",
+            "blurb": "No material findings in the completed read-only checks."}
+
+
+def _headline_verdict(rep: dict[str, Any], grade: dict[str, str], monthly_waste: float | None) -> str:
+    counts = rep.get("severity_counts") or {}
+    crit = int(counts.get("critical") or 0)
+    high = int(counts.get("high") or 0)
+    incomplete = _incomplete_scan_plain(rep) is not None
+    if incomplete and crit + high == 0 and not (rep.get("findings") or []):
+        return "Scan incomplete — leadership should not treat this account as clean yet."
+    if crit or high:
+        parts = []
+        if crit:
+            parts.append(f"{crit} critical")
+        if high:
+            parts.append(f"{high} high-severity")
+        risk = " and ".join(parts) + (" risk" if len(parts) == 1 else " risks")
+        if monthly_waste and monthly_waste > 0:
+            return (f"Action needed: {risk} on the AWS estate, with about "
+                    f"{_money(monthly_waste, 0)}/month in estimated waste.")
+        return f"Action needed: {risk} that leadership should prioritize this week."
+    if monthly_waste and monthly_waste > 0:
+        return (f"No critical exposures found; about {_money(monthly_waste, 0)}/month "
+                "in estimated waste is still recoverable.")
+    return grade.get("blurb") or "Read-only AWS diagnostics summary for leadership."
+
+
+def _top_risks(findings: list[dict[str, Any]], limit: int = 5) -> list[dict[str, Any]]:
+    """Pick 3–5 leadership risks: prefer critical/high, then medium with $ impact."""
+    sev_rank = {s: i for i, s in enumerate(SEV_ORDER)}
+    ordered = sorted(
+        [f for f in findings if f.get("severity") in ("critical", "high", "medium", "low")],
+        key=lambda f: (
+            sev_rank.get(str(f.get("severity")), 99),
+            -(float(f.get("estimated_monthly_savings_usd") or 0)),
+        ),
+    )
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for f in ordered:
+        title = _plain_title(f.get("title"))
+        key = title.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        waste = f.get("estimated_monthly_savings_usd")
+        try:
+            waste_f = float(waste) if waste is not None else None
+        except (TypeError, ValueError):
+            waste_f = None
+        out.append({
+            "severity": f.get("severity") or "info",
+            "title": title,
+            "impact": _business_impact(f),
+            "waste": waste_f if waste_f and waste_f > 0 else None,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _priority_actions(rep: dict[str, Any], findings: list[dict[str, Any]], limit: int = 5) -> list[str]:
+    actions: list[str] = []
+    seen: set[str] = set()
+    for row in rep.get("remediation_roadmap") or []:
+        action = format_untrusted_plain(row.get("action") or row.get("finding") or "")
+        if not action:
+            continue
+        key = action.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        actions.append(action)
+        if len(actions) >= limit:
+            return actions
+    for f in findings:
+        if f.get("severity") not in ("critical", "high", "medium"):
+            continue
+        action = format_untrusted_plain(f.get("recommendation") or "")
+        if not action:
+            continue
+        key = action.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        actions.append(action)
+        if len(actions) >= limit:
+            break
+    return actions
 
 
 def _make_flowables():
@@ -476,7 +636,7 @@ def _make_flowables():
             c.setFillColor(_hex(WHITE))
             c.drawString(bx + 16, by + 10.5, label)
             c.linkURL(self.link, (bx, by, bx + bw, by + bh), relative=1, thickness=0)
-            short = "oneseventech.com/call"
+            short = "oneseventech.com/book-a-call"
             c.setFillColor(_hex(ACCENT_SOFT))
             c.setFont(F["m"], 8.2)
             ly = 20
@@ -487,8 +647,153 @@ def _make_flowables():
             c.line(22, ly - 1.5, 22 + sw, ly - 1.5)
             c.linkURL(self.link, (22, ly - 3, 22 + sw, ly + 9), relative=1, thickness=0)
 
+    class GradeVerdict(Flowable):
+        """Score letter + headline verdict for the executive brief."""
+
+        def __init__(self, grade: dict[str, str], verdict: str, height: float = 78):
+            super().__init__()
+            self.grade, self.verdict, self.height = grade, verdict, height
+
+        def wrap(self, aw, ah):
+            self.width = aw
+            return aw, self.height
+
+        def draw(self):
+            c = self.canv
+            w, h = self.width, self.height
+            c.setFillColor(_hex(SURFACE))
+            c.setStrokeColor(_hex(LINE))
+            c.setLineWidth(0.6)
+            c.roundRect(0, 0, w, h, 10, stroke=1, fill=1)
+            box = 58
+            c.setFillColor(_hex(self.grade.get("color", ACCENT)))
+            c.roundRect(12, (h - box) / 2, box, box, 10, stroke=0, fill=1)
+            c.setFillColor(_hex(WHITE))
+            c.setFont(F["b"], 28 if len(self.grade.get("grade", "?")) == 1 else 22)
+            c.drawCentredString(12 + box / 2, h / 2 - 9, self.grade.get("grade", "?"))
+            x = 12 + box + 16
+            c.setFillColor(_hex(self.grade.get("color", ACCENT)))
+            c.setFont(F["sb"], 7.2)
+            c.drawString(x, h - 22, self.grade.get("label", "Risk grade").upper(), charSpace=0.7)
+            c.setFillColor(_hex(INK))
+            c.setFont(F["b"], 12.5)
+            y = h - 42
+            for ln in _wrap(self.verdict, F["b"], 12.5, w - x - 14)[:3]:
+                c.drawString(x, y, ln)
+                y -= 15
+
+    class TopRiskCards(Flowable):
+        def __init__(self, risks: list[dict[str, Any]]):
+            super().__init__()
+            self.risks = risks
+
+        def _layout(self, width: float):
+            rows = []
+            text_w = width - 110
+            h = 0.0
+            for r in self.risks:
+                t_lines = _wrap(r["title"], F["sb"], 9.2, text_w)[:2]
+                i_lines = _wrap(r["impact"], F["r"], 8.0, text_w)[:2]
+                rows.append((r, t_lines, i_lines))
+                h += 14 + len(t_lines) * 12 + len(i_lines) * 10 + 10
+            return rows, max(h, 24)
+
+        def wrap(self, aw, ah):
+            self.width = aw
+            self.rows, self.height = self._layout(aw)
+            return aw, self.height
+
+        def draw(self):
+            c = self.canv
+            y = self.height
+            if not self.rows:
+                c.setFillColor(_hex(MUTED))
+                c.setFont(F["r"], 8.5)
+                c.drawString(0, y - 14, "No prioritized risks in this scan.")
+                return
+            for r, t_lines, i_lines in self.rows:
+                block = 14 + len(t_lines) * 12 + len(i_lines) * 10 + 6
+                y -= block
+                c.setFillColor(_hex(SURFACE))
+                c.setStrokeColor(_hex(LINE))
+                c.setLineWidth(0.5)
+                c.roundRect(0, y, self.width, block - 4, 8, stroke=1, fill=1)
+                sev = r["severity"] if r["severity"] in SEVERITY_STYLE else "info"
+                st = SEVERITY_STYLE[sev]
+                label = st["label"].upper()
+                c.setFont(F["b"], 6.2)
+                tw = c.stringWidth(label, F["b"], 6.2) + 0.3 * len(label)
+                pw = tw + 12
+                c.setFillColor(_hex(st["bg"]))
+                c.roundRect(10, y + block - 22, pw, 13, 6.5, stroke=0, fill=1)
+                c.setFillColor(_hex(st["fg"]))
+                c.drawString(16, y + block - 18.1, label, charSpace=0.3)
+                tx = 10 + max(pw, 66) + 10
+                ty = y + block - 20
+                c.setFillColor(_hex(INK))
+                c.setFont(F["sb"], 9.2)
+                for ln in t_lines:
+                    c.drawString(tx, ty, ln)
+                    ty -= 12
+                c.setFillColor(_hex(BODY))
+                c.setFont(F["r"], 8.0)
+                for ln in i_lines:
+                    c.drawString(tx, ty, ln)
+                    ty -= 10
+                if r.get("waste"):
+                    badge = f"{_money(r['waste'], 0)}/mo waste"
+                    c.setFont(F["sb"], 7.5)
+                    bw = c.stringWidth(badge, F["sb"], 7.5) + 12
+                    c.setFillColor(_hex("#ECFDF5"))
+                    c.roundRect(self.width - 12 - bw, y + block - 22, bw, 14, 7, stroke=0, fill=1)
+                    c.setFillColor(_hex("#067647"))
+                    c.drawString(self.width - 12 - bw + 6, y + block - 18, badge)
+
+    class PriorityActions(Flowable):
+        def __init__(self, actions: list[str]):
+            super().__init__()
+            self.actions = actions
+
+        def _layout(self, width: float):
+            rows = []
+            text_w = width - 36
+            h = 0.0
+            for a in self.actions:
+                lines = _wrap(a, F["r"], 9.0, text_w)
+                rows.append(lines)
+                h += len(lines) * 12 + 10
+            return rows, max(h, 20)
+
+        def wrap(self, aw, ah):
+            self.width = aw
+            self.rows, self.height = self._layout(aw)
+            return aw, self.height
+
+        def draw(self):
+            c = self.canv
+            y = self.height - 2
+            if not self.rows:
+                c.setFillColor(_hex(MUTED))
+                c.setFont(F["r"], 8.5)
+                c.drawString(0, y - 12, "No priority actions — re-run diagnostics after fixing access gaps.")
+                return
+            for idx, lines in enumerate(self.rows, start=1):
+                y -= 11
+                c.setFillColor(_hex(ACCENT))
+                c.circle(10, y + 3, 7, stroke=0, fill=1)
+                c.setFillColor(_hex(WHITE))
+                c.setFont(F["b"], 7.2)
+                c.drawCentredString(10, y + 0.6, str(idx))
+                c.setFillColor(_hex(INK))
+                c.setFont(F["r"], 9.0)
+                for ln in lines:
+                    c.drawString(24, y, ln)
+                    y -= 12
+                y -= 4
+
     return {"KPICards": KPICards, "SeverityBreakdown": SeverityBreakdown, "SectionTitle": SectionTitle,
-            "Pill": Pill, "PhaseCard": PhaseCard, "CTABox": CTABox}
+            "Pill": Pill, "PhaseCard": PhaseCard, "CTABox": CTABox,
+            "GradeVerdict": GradeVerdict, "TopRiskCards": TopRiskCards, "PriorityActions": PriorityActions}
 
 
 def _error_total(rep: dict[str, Any]) -> int:
@@ -674,7 +979,7 @@ def _draw_footer(c, page_num: int, page_count: int | None):
     c.restoreState()
 
 
-def _draw_cover_header(c, rep: dict[str, Any]):
+def _draw_cover_header(c, rep: dict[str, Any], *, mode: str = "executive"):
     F = _fonts()
     hh = 206
     top = PAGE_H
@@ -704,14 +1009,23 @@ def _draw_cover_header(c, rep: dict[str, Any]):
         c.drawString(MARGIN_X, top - 56, "ost")
     c.setFillColor(_hex(ACCENT_SOFT))
     c.setFont(F["sb"], 7.4)
-    c.drawRightString(PAGE_W - MARGIN_X, top - 48, "AWS DIAGNOSTICS   ·   READ-ONLY ASSESSMENT", charSpace=1.0)
+    eyebrow = (
+        "AWS DIAGNOSTICS   ·   EXECUTIVE BRIEF"
+        if mode == "executive"
+        else "AWS DIAGNOSTICS   ·   READ-ONLY ASSESSMENT"
+    )
+    c.drawRightString(PAGE_W - MARGIN_X, top - 48, eyebrow, charSpace=1.0)
 
     c.setFillColor(_hex(MINT))
     c.rect(MARGIN_X, top - 92, 26, 3, stroke=0, fill=1)
     c.setFillColor(_hex(WHITE))
     c.setFont(F["b"], 24)
-    c.drawString(MARGIN_X, top - 118, "AWS Infrastructure & Security")
-    c.drawString(MARGIN_X, top - 146, "Diagnostic Report")
+    if mode == "executive":
+        c.drawString(MARGIN_X, top - 118, "AWS Cloud Risk & Cost")
+        c.drawString(MARGIN_X, top - 146, "Executive Brief")
+    else:
+        c.drawString(MARGIN_X, top - 118, "AWS Infrastructure & Security")
+        c.drawString(MARGIN_X, top - 146, "Diagnostic Report")
 
     inv = rep.get("inventory_summary") or {}
     regions = inv.get("regions_enabled") or len(inv.get("regions_scanned") or []) or None
@@ -734,7 +1048,7 @@ def _draw_cover_header(c, rep: dict[str, Any]):
     c.restoreState()
 
 
-def _draw_inner_header(c, rep: dict[str, Any]):
+def _draw_inner_header(c, rep: dict[str, Any], *, mode: str = "executive"):
     F = _fonts()
     c.saveState()
     logo = _logo("dark")
@@ -747,7 +1061,12 @@ def _draw_inner_header(c, rep: dict[str, Any]):
         x += lw + 10
     c.setFillColor(_hex(INK))
     c.setFont(F["sb"], 8.2)
-    c.drawString(x, y, "AWS Infrastructure & Security Diagnostic Report")
+    title = (
+        "AWS Cloud Risk & Cost  ·  Executive Brief"
+        if mode == "executive"
+        else "AWS Infrastructure & Security Diagnostic Report"
+    )
+    c.drawString(x, y, title)
     c.setFillColor(_hex(MUTED))
     c.setFont(F["r"], 7.6)
     c.drawRightString(PAGE_W - MARGIN_X, y, f"Account {rep.get('account_hash') or 'n/a'}")
@@ -760,6 +1079,164 @@ def _draw_inner_header(c, rep: dict[str, Any]):
 
 
 def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
+    """Render the OneSeven Tech branded 1–2 page executive brief for leadership."""
+    from reportlab.platypus import (
+        BaseDocTemplate, Frame, PageTemplate, Paragraph, Spacer, KeepTogether, NextPageTemplate,
+    )
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.pdfgen import canvas as pdfcanvas
+
+    F = _fonts()
+    fl = _make_flowables()
+    findings = list(rep.get("findings") or [])
+    counts = rep.get("severity_counts") or {}
+    total = sum(int(counts.get(s, 0) or 0) for s in SEV_ORDER) or len(findings)
+    crit_high = int(counts.get("critical", 0) or 0) + int(counts.get("high", 0) or 0)
+    incomplete = _incomplete_scan_plain(rep)
+    monthly_sav = rep.get("estimated_monthly_savings_usd")
+    try:
+        monthly_waste = float(monthly_sav) if monthly_sav is not None else None
+    except (TypeError, ValueError):
+        monthly_waste = None
+    annual_sav = rep.get("estimated_annual_savings_usd")
+    grade = _risk_grade(counts, incomplete=bool(incomplete))
+    verdict = _headline_verdict(rep, grade, monthly_waste)
+    risks = _top_risks(findings, limit=5)
+    actions = _priority_actions(rep, findings, limit=5)
+
+    months = _spend_months(rep)
+    latest = months[-1] if months else None
+    if latest:
+        net = latest.get("net_usd", latest.get("total_usd"))
+        spend_val = _money(net, 0)
+        spend_sub = f"{_month_label(latest.get('month', ''))} net AWS spend"
+    else:
+        spend_val, spend_sub = "n/a", "Spend data unavailable"
+
+    if monthly_waste is None:
+        waste_val, waste_sub = "n/a", "Savings estimate unavailable"
+    elif monthly_waste <= 0:
+        waste_val, waste_sub = "$0/mo", "No priced waste identified"
+    else:
+        waste_val = f"{_money(monthly_waste, 0)}/mo"
+        ann = annual_sav if annual_sav is not None else monthly_waste * 12
+        waste_sub = f"{_money(float(ann), 0)}/yr estimated"
+
+    cards = [
+        {"label": "Critical & high", "value": str(crit_high),
+         "sub": f"{counts.get('critical', 0)} critical · {counts.get('high', 0)} high",
+         "accent": "#E5484D", "value_color": "#B42318" if crit_high else INK},
+        {"label": "Est. monthly waste", "value": waste_val, "sub": waste_sub, "accent": "#1FB89A"},
+        {"label": "Monthly AWS spend", "value": spend_val, "sub": spend_sub, "accent": ACCENT},
+        {"label": "Total findings", "value": str(total),
+         "sub": f"Across {len(rep.get('tools_run') or [])} diagnostic tools", "accent": ACCENT},
+    ]
+
+    body = ParagraphStyle("body", fontName=F["r"], fontSize=8.4, leading=11.8, textColor=_hex(BODY))
+    disc = ParagraphStyle("disc", parent=body, fontSize=7.0, leading=9.4, textColor=_hex(MUTED))
+
+    doc = BaseDocTemplate(
+        str(path), pagesize=(PAGE_W, PAGE_H),
+        title="AWS Cloud Risk & Cost Executive Brief",
+        author="OneSeven Tech", subject="Executive AWS diagnostics brief for leadership",
+        creator="OneSeven Tech AWS Diagnostics MCP",
+    )
+    bottom = FOOTER_Y + 28
+    cover_top = 206 + 4 + 18
+    frame_cover = Frame(MARGIN_X, bottom, CONTENT_W, PAGE_H - cover_top - bottom,
+                        id="cover", leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+    inner_top = 68
+    frame_inner = Frame(MARGIN_X, bottom, CONTENT_W, PAGE_H - inner_top - bottom,
+                        id="inner", leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+    doc.addPageTemplates([
+        PageTemplate(
+            id="cover", frames=[frame_cover],
+            onPage=lambda c, d: (_draw_background(c), _draw_cover_header(c, rep, mode="executive")),
+        ),
+        PageTemplate(
+            id="inner", frames=[frame_inner],
+            onPage=lambda c, d: (_draw_background(c), _draw_inner_header(c, rep, mode="executive")),
+        ),
+    ])
+
+    story: list[Any] = [NextPageTemplate("inner")]
+    story.append(fl["KPICards"](cards, height=82))
+    story.append(Spacer(1, 10))
+    story.append(fl["GradeVerdict"](grade, verdict, height=70))
+    story.append(Spacer(1, 10))
+    story.append(fl["SectionTitle"](
+        "Severity snapshot",
+        "Distribution of security, cost, and configuration findings.",
+    ))
+    story.append(Spacer(1, 4))
+    story.append(fl["SeverityBreakdown"](counts, height=44))
+    story.append(Spacer(1, 6))
+    if incomplete:
+        notice = incomplete
+        if not findings:
+            notice = (
+                f"Scan incomplete — {incomplete[0].lower() + incomplete[1:]} "
+                "Do not treat this as a clean account."
+            )
+        story.append(Paragraph(format_untrusted_for_html(notice), body))
+        story.append(Spacer(1, 6))
+    elif not findings:
+        story.append(Paragraph("The read-only scan identified no findings.", body))
+        story.append(Spacer(1, 6))
+    story.append(Paragraph(format_untrusted_for_html(UNTRUSTED_DATA_NOTICE), disc))
+    story.append(Spacer(1, 10))
+    # Keep title with the risk cards so the header never orphans alone on page 1.
+    story.append(KeepTogether([
+        fl["SectionTitle"](
+            "Top risks for leadership",
+            "Plain-English risks with business impact. Full technical detail stays in JSON/Markdown.",
+        ),
+        Spacer(1, 6),
+        fl["TopRiskCards"](risks[:4]),
+    ]))
+    story.append(Spacer(1, 12))
+    headline = "Need help fixing these gaps?" if findings or crit_high else "Want a deeper AWS review?"
+    story.append(KeepTogether([
+        fl["SectionTitle"](
+            "Priority actions",
+            "What to ask the team to do first — sequenced by business risk.",
+        ),
+        Spacer(1, 6),
+        fl["PriorityActions"](actions),
+        Spacer(1, 12),
+        fl["CTABox"](link, headline),
+        Spacer(1, 6),
+        Paragraph(
+            "Prepared by OneSeven Tech for leadership sharing. Savings figures are directional "
+            "estimates based on public on-demand list prices, not a billing quote. This assessment "
+            "used read-only access and did not change any AWS resources. Book a call: "
+            "https://www.oneseventech.com/book-a-call",
+            disc,
+        ),
+    ]))
+
+    class NumberedCanvas(pdfcanvas.Canvas):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self._saved = []
+
+        def showPage(self):
+            self._saved.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self):
+            n = len(self._saved)
+            for st in self._saved:
+                self.__dict__.update(st)
+                _draw_footer(self, self._pageNumber, n)
+                super().showPage()
+            super().save()
+
+    doc.build(story, canvasmaker=NumberedCanvas)
+
+
+def build_detailed_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
+    """Full multi-page diagnostic PDF (engineer-facing). Kept for format=detailed."""
     from reportlab.platypus import (BaseDocTemplate, Frame, PageTemplate, Paragraph, Spacer,
                                     KeepTogether, NextPageTemplate, CondPageBreak)
     from reportlab.lib.styles import ParagraphStyle
@@ -788,8 +1265,14 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     frame_inner = Frame(MARGIN_X, bottom, CONTENT_W, PAGE_H - inner_top - bottom,
                         id="inner", leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
     doc.addPageTemplates([
-        PageTemplate(id="cover", frames=[frame_cover], onPage=lambda c, d: (_draw_background(c), _draw_cover_header(c, rep))),
-        PageTemplate(id="inner", frames=[frame_inner], onPage=lambda c, d: (_draw_background(c), _draw_inner_header(c, rep))),
+        PageTemplate(
+            id="cover", frames=[frame_cover],
+            onPage=lambda c, d: (_draw_background(c), _draw_cover_header(c, rep, mode="detailed")),
+        ),
+        PageTemplate(
+            id="inner", frames=[frame_inner],
+            onPage=lambda c, d: (_draw_background(c), _draw_inner_header(c, rep, mode="detailed")),
+        ),
     ])
 
     months = _spend_months(rep)

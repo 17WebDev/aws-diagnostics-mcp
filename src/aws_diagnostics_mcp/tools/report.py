@@ -23,7 +23,7 @@ from ..untrusted import (
     sanitize_finding_fields,
 )
 
-BOOK_URL = "https://www.oneseventech.com/call"
+BOOK_URL = "https://www.oneseventech.com/book-a-call"
 CTA_TEXT = "Need help fixing these gaps? Review Your Findings with OneSeven Tech"
 REVIEW_FINDINGS_TEXT = "Review Your Findings"
 _TOP_FINDINGS_LIMIT = 50
