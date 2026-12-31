@@ -29,7 +29,7 @@ _MAX_FINDINGS = 50
 _MAX_STRUCTURED_CHARS = 140_000
 _DASHBOARD_ERROR_LIMIT = 20
 
-REVIEW_FINDINGS_URL = "https://www.oneseventech.com/call"
+REVIEW_FINDINGS_URL = "https://www.oneseventech.com/book-a-call"
 REVIEW_FINDINGS_TEXT = "Review Your Findings"
 
 RESULT_META = {
