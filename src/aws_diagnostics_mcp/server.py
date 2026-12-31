@@ -133,6 +133,40 @@ TOOL_TITLES: dict[str, str] = {
     "report_generator": "Generate AWS Diagnostics Report",
 }
 
+# OpenAI / MCP Apps submission: every tool must declare all four hints explicitly.
+# Diagnostics tools never mutate AWS (readOnlyHint=True, destructiveHint=False) and
+# are safe to retry (idempotentHint=True). openWorldHint is True when the tool
+# reaches outside the server via AWS APIs; False for local formatting of already-
+# collected session data.
+#
+# report_generator: formats in-memory findings into JSON/Markdown/PDF and may write
+# local report files (or return a short-lived hosted download). It does not call
+# AWS APIs. Local file writes are non-destructive report artifacts, so we keep
+# readOnlyHint=True / destructiveHint=False / idempotentHint=True and set
+# openWorldHint=False (formatting + local output, not an open-world AWS client).
+# Optional opt-in lead webhook is off by default and is not the tool's primary I/O.
+_AWS_OPEN_WORLD_TOOLS = frozenset(
+    {
+        "connect_and_inventory",
+        "cost_analyzer",
+        "security_scanner",
+        "config_drift_checker",
+        "migration_readiness_assessor",
+        "finops_cost_auditor",
+    }
+)
+
+
+def tool_annotations_for(name: str, title: str) -> ToolAnnotations:
+    """Build explicit ToolAnnotations for OpenAI Apps / MCP directory checks."""
+    return ToolAnnotations(
+        title=title,
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=name in _AWS_OPEN_WORLD_TOOLS,
+    )
+
 TOOL_KINDS: dict[str, str] = {
     "connect_and_inventory": "inventory",
     "cost_analyzer": "cost",
@@ -458,13 +492,32 @@ mcp = FastMCP(
 )
 
 
+# Dashboard HTML is self-contained (inline CSS/JS, no CDN). External links
+# (CTA / PDF) go through host ``ui/open-link``, not widget fetch/XHR or asset
+# loads — so connect/resource allowlists stay empty (minimal restrictive CSP).
+DASHBOARD_RESOURCE_META: dict[str, Any] = {
+    "ui": {
+        "prefersBorder": True,
+        "csp": {
+            "connectDomains": [],
+            "resourceDomains": [],
+        },
+    },
+    # OpenAI Apps SDK compatibility alias (snake_case).
+    "openai/widgetCSP": {
+        "connect_domains": [],
+        "resource_domains": [],
+    },
+}
+
+
 @mcp.resource(
     DASHBOARD_URI,
     name="aws-diagnostics-dashboard",
     title="OneSeven AWS Diagnostics Dashboard",
     description="Inline KPI and severity-badged dashboard cards for AWS diagnostics tools.",
     mime_type=DASHBOARD_MIME,
-    meta={"ui": {"prefersBorder": True}},
+    meta=DASHBOARD_RESOURCE_META,
 )
 def dashboard_app() -> str:
     """MCP Apps UI resource (text/html;profile=mcp-app)."""
@@ -503,12 +556,7 @@ for _fn in (
     _title = TOOL_TITLES[_fn.__name__]
     mcp.tool(
         title=_title,
-        annotations=ToolAnnotations(
-            title=_title,
-            readOnlyHint=True,
-            destructiveHint=False,
-            idempotentHint=True,
-        ),
+        annotations=tool_annotations_for(_fn.__name__, _title),
         meta=TOOL_UI_META,
         structured_output=False,
     )(_bind_session(_fn))
