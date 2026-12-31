@@ -522,8 +522,11 @@ def test_all_signup_routes_never_log_sensitive_values(
             assert body["ok"] is True
             assert body["key"].startswith("ost_")
             assert FAKE_WORK_EMAIL not in json.dumps(body) or body.get("key")
-            # User-facing response still includes key / personalized URL.
-            assert "key=" in body["mcp_url"]
+            # User-facing response uses the plain /mcp URL (key kept as a field only).
+            assert body["mcp_url"].endswith("/mcp")
+            assert "key=" not in body["mcp_url"]
+            assert body["key"] not in body["mcp_url"]
+            assert body["key"] not in body["claude_instructions"]
             issued_key = body["key"]
 
             keys.set_current_key(issued_key)
@@ -689,9 +692,12 @@ def test_all_signup_routes_never_log_sensitive_values(
             )
         )
         assert onboard_resp.status_code == 200
-        # User-facing HTML still shows email + personalized MCP URL.
-        assert FAKE_WORK_EMAIL in onboard_resp.body.decode()
-        assert "mcp?key=" in onboard_resp.body.decode() or "key=ost_" in onboard_resp.body.decode()
+        # User-facing HTML shows the plain /mcp URL and sign-in guidance (no key/email).
+        onboard_html = onboard_resp.body.decode()
+        assert "/mcp" in onboard_html
+        assert "mcp?key=" not in onboard_html
+        assert "ost_" not in onboard_html
+        assert FAKE_WORK_EMAIL not in onboard_html
 
         # CRM still received real identity fields (not redacted for the webhook).
         assert any(

@@ -32,13 +32,14 @@ def _severity_counts(findings: list[Finding]) -> dict[str, int]:
 
 
 def book_a_fix_link(company: str | None = None, email: str | None = None) -> str:
-    """Build the pre-filled Review Your Findings CTA link (aggregate context only)."""
+    """Build the Review Your Findings CTA link (aggregate context only).
+
+    ``company`` and ``email`` are accepted for call-site compatibility but are
+    never placed in the URL — users enter those details on the booking page.
+    """
+    _ = (company, email)  # API compatibility; never embedded in URLs
     findings = state.all_findings()
     params: dict[str, str] = {"utm_source": "aws-diagnostics-mcp", "utm_medium": "report"}
-    if company:
-        params["company"] = company
-    if email:
-        params["email"] = email
     cats = [c for c, _ in Counter(f.category for f in findings).most_common(3)]
     if cats:
         params["top_gaps"] = ",".join(cats)
