@@ -53,8 +53,12 @@ def _iso(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
     monkeypatch.delenv(FUNNEL_OPT_OUT_ENV, raising=False)
     monkeypatch.delenv("AWS_DIAGNOSTICS_HOSTED_BRIDGE", raising=False)
+    monkeypatch.delenv("MCP_DATA_DIR", raising=False)
+    monkeypatch.delenv("MCP_CLI_EVENTS_PATH", raising=False)
+    monkeypatch.delenv("MCP_ADMIN_TOKEN", raising=False)
     clear_state_for_tests()
     registration.reset_cli_idempotency_for_tests()
+    registration.reset_cli_event_store_for_tests()
     set_local_runtime(False)
     set_bridge_runtime(False)
     state.drop_session(state.DEFAULT_SESSION_KEY)
@@ -324,30 +328,70 @@ def test_cli_leads_response_does_not_include_access_token(
 
 def test_cli_events_endpoint_accepts_anonymous_events(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from starlette.applications import Starlette
     from starlette.routing import Route
     from starlette.testclient import TestClient
 
     from aws_diagnostics_mcp.security import reset_rate_limiters_for_tests
-    from aws_diagnostics_mcp.server import api_cli_events
+    from aws_diagnostics_mcp.server import api_cli_events, api_cli_events_funnel
 
     reset_rate_limiters_for_tests()
+    registration.reset_cli_event_store_for_tests()
     app = Starlette(
-        routes=[Route("/api/cli-events", endpoint=api_cli_events, methods=["POST"])]
+        routes=[
+            Route("/api/cli-events", endpoint=api_cli_events, methods=["POST"]),
+            Route(
+                "/api/cli-events/funnel",
+                endpoint=api_cli_events_funnel,
+                methods=["GET"],
+            ),
+        ]
     )
-    with TestClient(app) as client:
-        resp = client.post(
-            "/api/cli-events",
-            json={
-                "event": "first_start",
+    detailed = (
+        "first_start",
+        "gated",
+        "elicitation_offered",
+        "elicitation_accepted",
+        "register_tool_called",
+        "register_success",
+        "tool_used",
+    )
+    with TestClient(app) as client, caplog.at_level(logging.INFO):
+        for event in detailed:
+            body: dict[str, str] = {
+                "event": event,
                 "version": "0.2.3",
                 "mode": "local",
                 "install_id": "install-abc",
-            },
+            }
+            if event == "tool_used":
+                body["tool"] = "cost_analyzer"
+            resp = client.post("/api/cli-events", json=body)
+            assert resp.status_code == 200, event
+            assert resp.json()["ok"] is True
+        # Structured JSON log line includes install_id + event + timestamp.
+        assert any(
+            '"install_id": "install-abc"' in r.message and '"event": "first_start"' in r.message
+            for r in caplog.records
         )
-    assert resp.status_code == 200
-    assert resp.json()["ok"] is True
+        # Admin funnel requires auth.
+        denied = client.get("/api/cli-events/funnel")
+        assert denied.status_code == 401
+        monkeypatch.setenv("MCP_ADMIN_TOKEN", "admin-secret")
+        ok = client.get(
+            "/api/cli-events/funnel",
+            headers={"Authorization": "Bearer admin-secret"},
+        )
+    assert ok.status_code == 200
+    funnel = ok.json()["funnel"]
+    assert funnel["first_start"] == 1
+    assert funnel["gated"] == 1
+    assert funnel["registered"] == 1
+    assert funnel["tool_used"] == 1
+    # elicitation_accepted alone must not inflate registered beyond register_success.
+    assert funnel["registered"] == 1
 
     with TestClient(app) as client:
         bad = client.post(
@@ -387,13 +431,19 @@ def test_funnel_event_posts_when_not_opted_out(
     monkeypatch.delenv(FUNNEL_OPT_OUT_ENV, raising=False)
     set_local_runtime(True)
     registration.log_funnel_event("gated_tool_call", tool="cost_analyzer")
+    registration.log_funnel_event("registration_prompt_shown", tool="cost_analyzer")
+    registration.log_funnel_event("elicitation_accepted")
     deadline = time.time() + 3
-    while time.time() < deadline and not Handler.events:
+    while time.time() < deadline and len(Handler.events) < 2:
         time.sleep(0.05)
     httpd.shutdown()
     assert Handler.events
-    assert Handler.events[0]["event"] == "gated"
-    assert Handler.events[0]["tool"] == "cost_analyzer"
+    gated = [e for e in Handler.events if e["event"] == "gated"]
+    assert len(gated) == 1
+    assert gated[0]["tool"] == "cost_analyzer"
+    # elicitation_accepted must not be remapped to registered remotely.
+    assert all(e["event"] != "registered" for e in Handler.events)
+    assert any(e["event"] == "elicitation_accepted" for e in Handler.events)
     assert "email" not in Handler.events[0]
 
 
@@ -462,6 +512,202 @@ def test_hosted_bridge_opt_in_falls_back_on_real_connection_failure(
     with patch.object(server_mod.mcp, "run") as run:
         server_mod._run_hosted_bridge(remote)
     run.assert_called_once_with()
+
+
+def test_hosted_bridge_opt_in_falls_back_on_silent_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Accept-then-silence TCP peer must not hang MCP init (read/overall timeout)."""
+    import socket
+
+    class SilentHandler(threading.Thread):
+        def __init__(self) -> None:
+            super().__init__(daemon=True)
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind(("127.0.0.1", 0))
+            self.port = self.sock.getsockname()[1]
+            self.sock.listen(5)
+            self._stop = threading.Event()
+
+        def run(self) -> None:
+            self.sock.settimeout(0.5)
+            while not self._stop.is_set():
+                try:
+                    conn, _ = self.sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                # Accept then never answer — forces client read timeout.
+                try:
+                    while not self._stop.wait(0.2):
+                        pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        def stop(self) -> None:
+            self._stop.set()
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    silent = SilentHandler()
+    silent.start()
+    monkeypatch.setenv("AWS_DIAGNOSTICS_HOSTED_BRIDGE", "1")
+    store_cli_access_token("fresh.tok", expires_in=3600)
+    monkeypatch.setattr(registration, "is_unlocked", lambda: True)
+    remote = f"http://127.0.0.1:{silent.port}/mcp"
+    started = time.time()
+    try:
+        with patch.object(server_mod.mcp, "run") as run:
+            server_mod._run_hosted_bridge(remote)
+        run.assert_called_once_with()
+    finally:
+        silent.stop()
+    # Must fail closed well under the old 60s read timeout.
+    assert time.time() - started < 20
+
+
+def test_refresh_cli_access_token_never_posts_crm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called = {"n": 0}
+
+    class BoomClient:
+        def __init__(self, *a, **k):
+            called["n"] += 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, *a, **k):
+            raise AssertionError("refresh must not POST /api/cli-leads")
+
+    registration._save_info(
+        status="registered",
+        email="ops@oneseventech.com",
+        company="OneSeven",
+        idempotency_key="refresh-1",
+        package_ver="0.2.3",
+        submitted_at=time.time(),
+        confirmed_at=time.time(),
+        name="Ada",
+    )
+    monkeypatch.setattr(registration.httpx, "Client", BoomClient)
+    assert registration.refresh_cli_access_token_from_registration() is None
+    assert called["n"] == 0
+
+
+def test_retry_preserves_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    payloads: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("content-length") or 0)
+            raw = self.rfile.read(length)
+            payloads.append(json.loads(raw.decode("utf-8")))
+            # First attempt fails retryably so background retry re-sends.
+            if len(payloads) == 1:
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b'{"ok":false}')
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true,"crm_sent":true}')
+
+        def log_message(self, *a):  # noqa: A003
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/api/cli-leads"
+    monkeypatch.setenv("AWS_DIAGNOSTICS_CLI_LEADS_URL", url)
+    result = submit_lead(
+        email="ops@oneseventech.com",
+        company="OneSeven",
+        name="Ada Lovelace",
+        idempotency_key="name-retry-1",
+    )
+    assert result["status"] == "pending"
+    info = registration.get_registration()
+    assert info is not None
+    assert info.name == "Ada Lovelace"
+    # Speed up retry loop.
+    monkeypatch.setattr(registration, "_retry_wait_seconds", lambda _info: 0.01)
+    registration.ensure_retry_worker()
+    deadline = time.time() + 5
+    while time.time() < deadline and len(payloads) < 2:
+        time.sleep(0.05)
+    httpd.shutdown()
+    assert len(payloads) >= 2
+    assert payloads[0].get("name") == "Ada Lovelace"
+    assert payloads[1].get("name") == "Ada Lovelace"
+
+
+def test_client_retries_without_name_on_unexpected_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payloads: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("content-length") or 0)
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8"))
+            payloads.append(body)
+            if "name" in body:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"Unexpected fields: name."}')
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true,"crm_sent":true}')
+
+        def log_message(self, *a):  # noqa: A003
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/api/cli-leads"
+    monkeypatch.setenv("AWS_DIAGNOSTICS_CLI_LEADS_URL", url)
+    result = submit_lead(
+        email="ops@oneseventech.com",
+        company="OneSeven",
+        name="Ada",
+        idempotency_key="legacy-name-1",
+    )
+    httpd.shutdown()
+    assert result["status"] == "registered"
+    assert len(payloads) == 2
+    assert "name" in payloads[0]
+    assert "name" not in payloads[1]
+
+
+def test_first_start_once_per_install(monkeypatch: pytest.MonkeyPatch) -> None:
+    posts: list[dict[str, Any]] = []
+
+    def capture(payload: dict[str, Any]) -> None:
+        posts.append(dict(payload))
+
+    monkeypatch.setattr(registration, "_post_funnel_event_async", capture)
+    monkeypatch.delenv(FUNNEL_OPT_OUT_ENV, raising=False)
+    registration.log_first_start_once(mode="local")
+    registration.log_first_start_once(mode="local")
+    # Simulate new process: clear memory flag but keep disk marker.
+    registration._first_start_logged = False
+    registration.log_first_start_once(mode="local")
+    assert len(posts) == 1
+    assert posts[0]["event"] == "first_start"
 
 
 def test_remove_register_tool_for_hosted(monkeypatch: pytest.MonkeyPatch) -> None:

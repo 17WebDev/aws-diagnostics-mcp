@@ -304,19 +304,20 @@ async def run_hosted_bridge_with_bearer(
     access_token: str,
     *,
     connect_timeout: float = 3.0,
+    read_timeout: float = 3.0,
 ) -> None:
     """Stdio ↔ hosted MCP using a registration-issued Bearer token (no browser).
 
-    ``connect_timeout`` bounds the initial TCP/TLS handshake so a dead host
-    cannot hang MCP client startup.
+    ``connect_timeout`` and ``read_timeout`` bound the TCP/TLS handshake and
+    response reads so a dead or silent host cannot hang MCP client startup.
     """
     remote_url = _validate_remote_url(remote_url)
     auth = BearerTokenAuth(access_token)
     _eprint(f"Connecting to hosted MCP at {remote_url} (Bearer; no browser sign-in)")
     timeout = httpx.Timeout(
         connect=float(connect_timeout),
-        read=60.0,
-        write=60.0,
+        read=float(read_timeout),
+        write=float(read_timeout),
         pool=float(connect_timeout),
     )
     try:

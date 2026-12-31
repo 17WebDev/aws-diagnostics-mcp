@@ -91,10 +91,12 @@ from .registration import (
     maybe_register_from_env,
     mark_elicitation_attempted,
     elicitation_already_attempted,
+    funnel_counts_by_install,
     parse_cli_event_body,
     parse_cli_lead_body,
     payload_fingerprint,
     print_disclosure_if_submitting_via_env,
+    record_cli_event,
     read_request_body_limited,
     register_first_tool_result,
     registration_gate_enabled,
@@ -890,8 +892,10 @@ async def api_cli_events(request: Request) -> Response:
     """Anonymous PyPI CLI funnel events (no email / AWS data).
 
     Accepts ``event``, ``version``, ``mode``, ``install_id``, and optional
-    ``tool``. Rate-limited per IP. Fire-and-forget from the CLI — always
-    respond quickly.
+    ``tool``. Rate-limited per IP (~300/min). Fire-and-forget from the CLI —
+    always respond quickly. Each accepted event is logged as one structured
+    JSON line and recorded in the in-memory funnel store (and optional JSONL
+    when ``MCP_DATA_DIR`` / ``MCP_CLI_EVENTS_PATH`` is set).
     """
     body, limit_status = await read_request_body_limited(
         request, max_bytes=registration.MAX_CLI_EVENTS_BODY_BYTES
@@ -919,16 +923,53 @@ async def api_cli_events(request: Request) -> Response:
             headers={"Retry-After": "60"},
         )
 
+    record = record_cli_event(payload)
     logger.info(
-        "cli_event event_id=%s route=/api/cli-events outcome=accepted "
-        "funnel_event=%s version=%s mode=%s tool=%s",
-        new_event_id(),
-        payload["event"],
-        payload["version"],
-        payload["mode"],
-        payload.get("tool") or "-",
+        "%s",
+        json.dumps(
+            {
+                "type": "cli_event",
+                "event_id": new_event_id(),
+                "route": "/api/cli-events",
+                "outcome": "accepted",
+                "install_id": record["install_id"],
+                "event": record["event"],
+                "tool": record["tool"] or None,
+                "version": record["version"],
+                "mode": record["mode"],
+                "timestamp": record["timestamp"],
+            },
+            sort_keys=True,
+        ),
     )
     return JSONResponse({"ok": True}, status_code=200)
+
+
+def _admin_bearer_authorized(request: Request) -> bool:
+    """True when Authorization Bearer matches MCP_ADMIN_TOKEN or MCP_KEY_SECRET."""
+    import hmac
+
+    auth = request.headers.get("authorization") or request.headers.get("Authorization") or ""
+    if not auth.lower().startswith("bearer "):
+        return False
+    token = auth[7:].strip()
+    if not token:
+        return False
+    expected = (os.environ.get("MCP_ADMIN_TOKEN") or os.environ.get("MCP_KEY_SECRET") or "").strip()
+    if not expected:
+        return False
+    return hmac.compare_digest(token, expected)
+
+
+@mcp.custom_route("/api/cli-events/funnel", methods=["GET"])
+async def api_cli_events_funnel(request: Request) -> Response:
+    """Authenticated funnel counts by unique install_id.
+
+    Requires ``Authorization: Bearer <MCP_ADMIN_TOKEN|MCP_KEY_SECRET>``.
+    """
+    if not _admin_bearer_authorized(request):
+        return JSONResponse({"ok": False, "error": "Unauthorized."}, status_code=401)
+    return JSONResponse(funnel_counts_by_install(), status_code=200)
 
 
 @mcp.custom_route("/api/keys", methods=["POST"])
@@ -2091,27 +2132,33 @@ def _run_local_stdio() -> None:
 
 
 def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
-    """Attempt Bearer bridge with short connect timeout; never hang startup.
+    """Attempt Bearer bridge with short connect/read timeouts; never hang startup.
 
     Returns True when the bridge ran (and exited). Returns False when the
     attempt failed for any reason so the caller can fall back to local mode.
     """
     from .hosted_bridge import run_hosted_bridge_with_bearer
-    from .registration import BRIDGE_CONNECT_TIMEOUT_SECONDS
+    from .registration import (
+        BRIDGE_CONNECT_TIMEOUT_SECONDS,
+        BRIDGE_OVERALL_TIMEOUT_SECONDS,
+        BRIDGE_READ_TIMEOUT_SECONDS,
+    )
 
     async def _run() -> None:
-        await run_hosted_bridge_with_bearer(
-            remote_url,
-            token,
-            connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
-        )
+        with anyio.fail_after(BRIDGE_OVERALL_TIMEOUT_SECONDS):
+            await run_hosted_bridge_with_bearer(
+                remote_url,
+                token,
+                connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
+                read_timeout=BRIDGE_READ_TIMEOUT_SECONDS,
+            )
 
     try:
         anyio.run(_run)
         return True
     except BaseException as exc:
-        # Catch-all (incl. BridgeError, httpx, OSError, ExceptionGroup): MCP
-        # init must always continue in local mode.
+        # Catch-all (incl. BridgeError, httpx, TimeoutError, OSError,
+        # ExceptionGroup): MCP init must always continue in local mode.
         if isinstance(exc, (SystemExit, KeyboardInterrupt)):
             raise
         print(
@@ -2174,6 +2221,12 @@ def _run_register(*, email: str | None, company: str | None) -> None:
     raise SystemExit(code)
 
 
+def _run_funnel_report() -> None:
+    from .registration import print_funnel_report
+
+    raise SystemExit(print_funnel_report())
+
+
 def main(argv: list[str] | None = None) -> None:
     from .cli import RunMode, parse_args
     from .registration import COMPANY_ENV, EMAIL_ENV
@@ -2185,6 +2238,10 @@ def main(argv: list[str] | None = None) -> None:
         os.environ[EMAIL_ENV] = config.email
     if config.company and not os.environ.get(COMPANY_ENV):
         os.environ[COMPANY_ENV] = config.company
+
+    if config.mode == RunMode.FUNNEL_REPORT:
+        _run_funnel_report()
+        return
 
     if config.mode == RunMode.REGISTER:
         _run_register(email=config.email, company=config.company)

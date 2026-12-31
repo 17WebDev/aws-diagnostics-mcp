@@ -4,7 +4,8 @@ Modes
 -----
 * **hosted_bridge** (default for PyPI / ``uvx``): stdio MCP with in-chat
   registration before any tool (including demo). Captures leads via
-  ``/api/cli-leads``; may Bearer-bridge to hosted when a token is stored.
+  ``/api/cli-leads`` and runs **local** tools. Opt-in
+  ``AWS_DIAGNOSTICS_HOSTED_BRIDGE=1`` may attempt a short-timeout Bearer bridge.
 * **local**: offline FastMCP stdio server (local AWS; same registration gate).
 * **http_server**: run the hosted Streamable HTTP server (Render / Docker).
 * **register**: one-shot terminal registration (email + company).
@@ -33,6 +34,7 @@ class RunMode(str, Enum):
     LOCAL = "local"
     HTTP_SERVER = "http_server"
     REGISTER = "register"
+    FUNNEL_REPORT = "funnel_report"
 
 
 @dataclass(frozen=True)
@@ -85,15 +87,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "stdio: client-facing stdio (default CLI path — in-chat registration, "
-            "then local tools or Bearer hosted bridge). streamable-http: run the "
-            f"hosted HTTP server (Render/Docker; also via {TRANSPORT_ENV}=streamable-http)."
+            "then local tools). streamable-http: run the hosted HTTP server "
+            f"(Render/Docker; also via {TRANSPORT_ENV}=streamable-http)."
         ),
     )
     parser.add_argument(
         "--remote-url",
         default=None,
         help=(
-            "Hosted MCP endpoint for optional Bearer bridge after registration "
+            "Hosted MCP endpoint for optional AWS_DIAGNOSTICS_HOSTED_BRIDGE=1 "
             f"(default: {DEFAULT_REMOTE_URL}; override with {REMOTE_URL_ENV})."
         ),
     )
@@ -142,6 +144,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Email address (work email preferred; personal addresses allowed)",
     )
     reg.add_argument("--company", default=None, help="Company name")
+    sub.add_parser(
+        "funnel-report",
+        help=(
+            "Print in-process CLI funnel counts by unique install_id "
+            "(first_start > gated > registered > tool_used). Prefer "
+            "GET /api/cli-events/funnel on the hosted server."
+        ),
+    )
     return parser
 
 
@@ -158,10 +168,12 @@ def resolve_mode(
     1. ``register`` subcommand → registration CLI
     2. ``streamable-http`` transport (explicit flag or ``MCP_TRANSPORT``) → HTTP server
     3. ``--local`` / ``AWS_DIAGNOSTICS_LOCAL`` → offline local stdio server
-    4. Otherwise → hosted OAuth stdio bridge
+    4. Otherwise → default stdio with in-chat registration (local tools)
     """
     if (command or "").strip().lower() == "register":
         return RunMode.REGISTER
+    if (command or "").strip().lower() == "funnel-report":
+        return RunMode.FUNNEL_REPORT
 
     env = os.environ if environ is None else environ
     transport_value = (transport or "").strip().lower()
