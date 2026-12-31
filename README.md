@@ -32,7 +32,7 @@ Run the seven read-only tools in order:
 | 4 | `config_drift_checker` | Check AWS Config Drift | Flags CloudFormation stacks that have drifted or failed, EC2/RDS resources not managed by CloudFormation, resources missing Owner/Environment tags, and outdated Lambda runtimes and RDS engine versions. |
 | 5 | `migration_readiness_assessor` | Assess Cloud Migration Readiness | Read-only migration readiness score covering legacy EC2 families, outdated RDS/Lambda runtimes, uncontainerized workloads, IAM/VPC readiness, and modernization opportunities. Accepts optional `workload_context` (on-prem blockers, legacy apps, compliance constraints). |
 | 6 | `finops_cost_auditor` | Audit Cloud Cost & FinOps | Deeper FinOps audit complementary to `cost_analyzer`: idle Elastic IPs, old snapshots, idle load balancers, Compute Optimizer rightsizing, Savings Plans/RI coverage, budgets, and cost-allocation tagging gaps. Inventory waste KPIs (unattached EBS / stopped EC2) are counted but priced only by `cost_analyzer` to avoid double-counting. When CE/Compute Optimizer/Budgets permissions are missing, names the unavailable checks and does not present `$0` savings as if those checks ran. |
-| 7 | `report_generator` | Generate AWS Diagnostics Report | Compiles findings by severity, estimated savings, and a prioritized remediation roadmap into JSON, Markdown, and PDF. Default `pdf` is a 1–2 page executive brief; pass `detailed` / `detailed_pdf` / `full` for the multi-page engineer PDF (`files.detailed_pdf`). In **local mode**, files default to `~/Downloads/AWS Diagnostics Reports` (or `~/aws-diagnostics-reports` if Downloads is missing/unwritable); override with `AWS_DIAGNOSTICS_REPORT_DIR`. Relative `output_dir` values resolve against that folder, not the process cwd. Absolute paths are returned in the result, and the PDF is embedded as an MCP resource for chat clients when under ~4 MB. Hosted mode still returns a short-lived download link. Adds the OneSeven Tech **Review Your Findings** link. |
+| 7 | `report_generator` | Generate AWS Diagnostics Report | Compiles findings by severity, estimated savings, and a prioritized remediation roadmap into JSON, Markdown, and PDF. Default `pdf` is a 1–2 page executive brief; pass `detailed` / `detailed_pdf` / `full` for the multi-page engineer PDF (`files.detailed_pdf`). In **local mode**, files default to `~/Downloads/AWS Diagnostics Reports` (or `~/aws-diagnostics-reports` if Downloads is missing/unwritable); override with `AWS_DIAGNOSTICS_REPORT_DIR`. Relative `output_dir` values resolve against that folder, not the process cwd. Absolute paths are returned in the result, and the PDF is embedded as an MCP resource for chat clients when under ~4 MB. Hosted mode still returns a short-lived download link. Adds the OneSeven Tech **Book a call to fix the findings** link. |
 
 Each tool returns a styled dashboard card in clients that support MCP Apps, with a Markdown fallback for text-only clients.
 
@@ -253,7 +253,7 @@ When any of these optional actions are denied, `finops_cost_auditor` lists them 
 
 Questions, access issues, or remediation help: **[mcp@oneseventech.com](mailto:mcp@oneseventech.com)** · [Support page](https://www.oneseventech.com/support)
 
-**[Review Your Findings with OneSeven Tech →](https://oneseventech.com/book-a-call)**
+**[Book a call to fix the findings →](https://www.oneseventech.com/book-a-call)**
 
 Every report includes this link, pre-filled with aggregate context (top gap categories and estimated savings) so the OneSeven team knows where to start.
 

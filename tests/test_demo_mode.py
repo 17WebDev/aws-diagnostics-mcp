@@ -129,7 +129,7 @@ def test_full_demo_pipeline_report_markdown_json_pdf(tmp_path: Path) -> None:
     assert "email=" not in report["cta"]["url"]
     assert "company=" not in report["cta"]["url"]
     assert report["cta"].get("review_findings_url") == "https://www.oneseventech.com/book-a-call"
-    assert "Review Your Findings" in report["cta"]["text"]
+    assert "Book a call to fix the findings" in report["cta"]["text"]
 
     assert "[DEMO]" in report["markdown_preview"]
 
@@ -151,7 +151,7 @@ def test_full_demo_pipeline_report_markdown_json_pdf(tmp_path: Path) -> None:
     md_path = Path(report["files"]["markdown"])
     md_full = md_path.read_text()
     assert "[DEMO]" in md_full
-    assert "Review Your Findings" in md_full
+    assert "Book a call to fix the findings" in md_full
     assert "OneSeven Tech" in md_full
     assert "https://www.oneseventech.com/book-a-call" in md_full
 

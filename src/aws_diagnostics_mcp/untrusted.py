@@ -262,5 +262,42 @@ def sanitize_finding_fields(finding: dict[str, Any]) -> dict[str, Any]:
         out["resource"] = format_untrusted_structured_text(
             sanitize_untrusted(out["resource"], mark=False)
         )
+    # Remediation prose is mostly static catalog text; still sanitize any
+    # interpolated AWS-derived fragments and keep list types stable.
+    if out.get("why_it_matters") is not None:
+        out["why_it_matters"] = format_untrusted_structured_text(
+            sanitize_finding_text(out["why_it_matters"], max_len=FINDING_TEXT_MAX_LEN)
+        )
+    if out.get("docs_url") is not None and out.get("docs_url") != "":
+        docs = strip_untrusted_controls(out["docs_url"])
+        # Only allow http(s) docs links through unchanged; otherwise drop.
+        if isinstance(docs, str) and docs.startswith("https://"):
+            out["docs_url"] = docs[:512]
+        else:
+            out["docs_url"] = ""
+    if out.get("effort") is not None:
+        out["effort"] = format_untrusted_structured_text(
+            sanitize_finding_text(out["effort"], max_len=64)
+        )
+    if out.get("get_help") is not None:
+        out["get_help"] = format_untrusted_structured_text(
+            sanitize_finding_text(out["get_help"], max_len=FINDING_TEXT_MAX_LEN)
+        )
+    if isinstance(out.get("fix_steps"), list):
+        out["fix_steps"] = [
+            format_untrusted_structured_text(sanitize_finding_text(s, max_len=FINDING_TEXT_MAX_LEN))
+            for s in out["fix_steps"][:20]
+            if s is not None
+        ]
+    if isinstance(out.get("fix_commands"), list):
+        # Commands should stay copy-pasteable; strip controls / peel markers only.
+        cleaned_cmds: list[str] = []
+        for cmd in out["fix_commands"][:12]:
+            if cmd is None:
+                continue
+            text = format_untrusted_plain(strip_untrusted_controls(cmd))[:FINDING_TEXT_MAX_LEN]
+            if text:
+                cleaned_cmds.append(text)
+        out["fix_commands"] = cleaned_cmds
     return out
 

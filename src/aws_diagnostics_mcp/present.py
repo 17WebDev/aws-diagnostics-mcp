@@ -30,7 +30,7 @@ _MAX_STRUCTURED_CHARS = 140_000
 _DASHBOARD_ERROR_LIMIT = 20
 
 REVIEW_FINDINGS_URL = "https://www.oneseventech.com/book-a-call"
-REVIEW_FINDINGS_TEXT = "Review Your Findings"
+REVIEW_FINDINGS_TEXT = "Book a call to fix the findings"
 
 RESULT_META = {
     "ui": {"resourceUri": DASHBOARD_URI},
@@ -264,6 +264,8 @@ def _severity_rank(sev: str) -> int:
 
 
 def _cap_findings(findings: list[Any] | None, limit: int = _MAX_FINDINGS) -> list[dict[str, Any]]:
+    from .remediation import remediation_fields_for_structured
+
     items: list[dict[str, Any]] = []
     for f in findings or []:
         if isinstance(f, dict):
@@ -281,9 +283,45 @@ def _cap_findings(findings: list[Any] | None, limit: int = _MAX_FINDINGS) -> lis
             "category": f.get("category"),
             "resource": f.get("resource"),
             "recommendation": (f.get("recommendation") or "")[:240] or None,
+            "why_it_matters": f.get("why_it_matters"),
+            "fix_steps": f.get("fix_steps"),
+            "fix_commands": f.get("fix_commands"),
+            "docs_url": f.get("docs_url"),
+            "effort": f.get("effort"),
+            "get_help": f.get("get_help"),
         })
+        rem = remediation_fields_for_structured(sanitized)
+        for k, v in rem.items():
+            if v is not None:
+                sanitized[k] = v
         compact.append(sanitized)
     return compact
+
+
+def _append_finding_remediation_md(
+    lines: list[str],
+    findings: list[dict[str, Any]],
+    *,
+    full_limit: int = 10,
+) -> None:
+    """Append How-to-fix blocks; first full_limit get full steps, rest condensed."""
+    from .remediation import REMEDIATION_SECTION_FOOTER, format_remediation_markdown
+
+    actionable = [f for f in findings if f.get("why_it_matters") or f.get("fix_steps")]
+    if not actionable:
+        return
+    lines += ["", "### How to fix", ""]
+    for i, f in enumerate(actionable):
+        condensed = i >= full_limit
+        lines.append(
+            f"- **[{_escape_md(str(f.get('severity', '')).upper())}]** "
+            f"{_escape_md(f.get('title'))}"
+        )
+        for row in format_remediation_markdown(f, condensed=condensed):
+            # format_remediation_markdown already indents; escape dynamic parts lightly
+            lines.append(row)
+        lines.append("")
+    lines.append(REMEDIATION_SECTION_FOOTER)
 
 
 def _count_by_severity(findings: list[dict[str, Any]]) -> dict[str, int]:
@@ -570,7 +608,8 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
     cta = data.get("cta") if isinstance(data.get("cta"), dict) else {}
     cta_url = cta.get("url") or REVIEW_FINDINGS_URL
     cta_text = cta.get("text") or REVIEW_FINDINGS_TEXT
-    if "book a fix" in str(cta_text).lower():
+    lowered = str(cta_text).lower()
+    if "book a fix" in lowered or "review your findings" in lowered:
         cta_text = REVIEW_FINDINGS_TEXT
     inventory_counts = data.get("inventory_counts") or {}
     if not inventory_counts:
@@ -743,6 +782,7 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
                     f"- **[{_escape_md(str(f.get('severity', '')).upper())}]** "
                     f"{_escape_md(f.get('title'))}"
                 )
+            _append_finding_remediation_md(lines, findings[:15], full_limit=8)
         if data.get("next_step"):
             lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
         return "\n".join(lines)
@@ -775,6 +815,8 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             )
         if not findings:
             lines.append(_findings_empty_row(data))
+        else:
+            _append_finding_remediation_md(lines, findings, full_limit=8)
         if data.get("next_step"):
             lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
         return "\n".join(lines)
@@ -805,6 +847,8 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             )
         if not findings:
             lines.append(_findings_empty_row(data))
+        else:
+            _append_finding_remediation_md(lines, findings, full_limit=8)
         if data.get("next_step"):
             lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
         return "\n".join(lines)
@@ -837,6 +881,8 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             )
         if not findings:
             lines.append(_findings_empty_row(data))
+        else:
+            _append_finding_remediation_md(lines, findings, full_limit=8)
         if data.get("next_step"):
             lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
         return "\n".join(lines)
@@ -888,6 +934,8 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             )
         if not findings:
             lines.append(_findings_empty_row(data))
+        else:
+            _append_finding_remediation_md(lines, findings, full_limit=8)
         if data.get("next_step"):
             lines += ["", f"_Next:_ {_escape_md(data['next_step'])}"]
         return "\n".join(lines)
@@ -940,6 +988,8 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             )
         if not findings:
             lines.append(_findings_empty_row(data))
+        else:
+            _append_finding_remediation_md(lines, findings, full_limit=10)
         files = data.get("files") if isinstance(data.get("files"), dict) else {}
         if files:
             lines += ["", "**Saved files (absolute paths):**"]
