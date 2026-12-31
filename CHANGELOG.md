@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- `/oauth/authorize` CSP no longer sets `form-action`. Chrome enforces that
+  directive across the full post-POST redirect chain (ChatGPT → OpenAI platform
+  relay and further hops), which blocked connector sign-in even after allowing
+  `https://chatgpt.com`. `redirect_uri` remains strictly validated against the
+  registered DCR client. Marketplace fulfillment pages still use
+  `form-action 'self'`.
 - OAuth Dynamic Client Registration `client_id` values are HMAC-signed with
   `MCP_KEY_SECRET` (compact `sc.<payload>.<sig>` tokens) so ChatGPT / Claude /
   Cursor connectors keep working across Render deploys without re-registering.
