@@ -6,13 +6,14 @@ CTA). ``build_detailed_pdf`` keeps the multi-page engineer diagnostic.
 
 Light-mode pages (white #FFFFFF, subtle #F7F8FA card tint, #E5E7EB borders,
 charcoal headings, slate body text) with the OneSeven Tech Capabilities Deck
-2026 accents: the cover header and "Review Your Findings" card keep the deck's
-near-black #010101 / #141414 surfaces with the white "ost" wordmark,
-periwinkle #6C80FC and mint #60F4D0. Logo assets live in ../assets.
+2026 accents: the cover header and "Book a call to fix the findings" CTA card
+keep the deck's near-black #010101 / #141414 surfaces with the white "ost"
+wordmark, periwinkle #6C80FC and mint #60F4D0. Logo assets live in ../assets.
 """
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -222,11 +223,107 @@ def _plain_title(title: str | None) -> str:
     return text
 
 
+# Leadership-facing titles by category (technical IDs stay in the detailed PDF).
+LEADERSHIP_TITLE = {
+    "public_storage": "Public cloud storage is reachable from the internet",
+    "network_exposure": "Network rules allow public access to sensitive systems",
+    "identity": "Cloud sign-in lacks multi-factor protection",
+    "unencrypted_storage": "Stored data is not encrypted at rest",
+    "idle_compute": "Servers are running with little or no useful work",
+    "orphaned_storage": "Unused storage volumes are still billing every month",
+    "oversized_database": "Database capacity looks larger than the workload needs",
+    "spend_trend": "Monthly AWS spend is rising sharply",
+    "config_drift": "Live infrastructure has drifted from the intended setup",
+    "tagging": "Resources lack ownership tags that finance and ops need",
+    "outdated_runtime": "Software runtimes are past support and missing patches",
+    "cost_waste": "Cloud spend includes identifiable monthly waste",
+    "rightsizing": "Workloads are oversized for what they actually use",
+    "commitment_discounts": "Discount commitments are missing easy savings",
+    "finops_governance": "Cost ownership and spend controls are weak",
+    "legacy_compute": "Legacy compute is raising cost and change risk",
+    "legacy_database": "Legacy databases are raising cost and change risk",
+    "modernization_opportunity": "Modernization could cut cost and improve resilience",
+    "network_readiness": "Network gaps could block migration or raise outage risk",
+    "on_prem_blocker": "On-prem blockers are delaying cloud value",
+}
+
+LEADERSHIP_ACTION = {
+    "public_storage": "Block public access on exposed storage and review who can reach it.",
+    "network_exposure": "Limit inbound access to known networks or a VPN — do not leave admin ports open to the world.",
+    "identity": "Require multi-factor authentication for root and every console user.",
+    "unencrypted_storage": "Encrypt data at rest (new volume or snapshot restore) and turn encryption on by default.",
+    "idle_compute": "Stop, downsize, or schedule idle servers so they are not burning budget unused.",
+    "orphaned_storage": "Snapshot if needed, then delete unused volumes that are no longer attached.",
+    "oversized_database": "Right-size the database class to match real demand, after a short performance check.",
+    "spend_trend": "Review the month-over-month spend jump with finance and the service owners.",
+    "config_drift": "Reconcile live resources with the intended infrastructure definition.",
+    "tagging": "Require Owner and Environment tags so cost and incidents have clear owners.",
+    "outdated_runtime": "Upgrade unsupported runtimes onto a supported version and re-test.",
+    "cost_waste": "Remove or right-size the waste items FinOps flagged this month.",
+    "rightsizing": "Downsize oversized workloads after confirming utilization headroom.",
+    "commitment_discounts": "Evaluate savings plans or reserved capacity for steady workloads.",
+    "finops_governance": "Assign cost owners and add budgets/alerts for the top spenders.",
+    "legacy_compute": "Plan a modernization path for legacy compute that is hard to patch.",
+    "legacy_database": "Plan a supported database upgrade or managed migration path.",
+    "modernization_opportunity": "Scope a fixed modernization slice with clear cost and risk goals.",
+    "network_readiness": "Close network readiness gaps before a migration cutover.",
+    "on_prem_blocker": "Resolve on-prem blockers that force dual-running cost.",
+}
+
+
+def _scrub_tech_ids(text: str) -> str:
+    """Remove raw AWS IDs / CIDRs from leadership-facing copy."""
+    out = text
+    out = re.sub(r"\[DEMO\]-?", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bsg-[0-9a-f]+\b", "a security group", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bi-[0-9a-f]+\b", "an instance", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bvol-[0-9a-f]+\b", "a volume", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bdb-[0-9a-z]+\b", "a database", out, flags=re.IGNORECASE)
+    out = re.sub(r"0\.0\.0\.0/0", "the public internet", out)
+    out = re.sub(r"::/0", "the public internet", out)
+    out = re.sub(r"\bon ports?\s*\[[^\]]*\]", "on sensitive ports", out, flags=re.IGNORECASE)
+    out = re.sub(r"\s{2,}", " ", out).strip(" -")
+    return out
+
+
+def _leadership_title(finding: dict[str, Any]) -> str:
+    """Plain-English risk title for executives (no SG IDs / 0.0.0.0/0)."""
+    cat = str(finding.get("category") or "")
+    raw = _plain_title(finding.get("title")).lower()
+    if cat == "identity":
+        if "root" in raw:
+            return "Root account login is not protected with MFA"
+        if "console" in raw or "iam user" in raw:
+            return "Console users can sign in without MFA"
+    if cat == "network_exposure":
+        if "rds" in raw or "database" in raw or "publicly accessible" in raw:
+            return "A database is publicly reachable from the internet"
+        if "security group" in raw or "0.0.0.0/0" in raw or "open to" in raw:
+            return "Firewall rules leave admin access open to the public internet"
+    if cat == "public_storage":
+        return LEADERSHIP_TITLE["public_storage"]
+    if cat in LEADERSHIP_TITLE:
+        return LEADERSHIP_TITLE[cat]
+    scrubbed = _scrub_tech_ids(_plain_title(finding.get("title")))
+    return scrubbed if scrubbed else "Cloud risk requiring leadership attention"
+
+
+def _leadership_action(finding: dict[str, Any] | None = None, *, action: str | None = None) -> str:
+    """Plain-English remediation ask for the priority-actions list."""
+    if finding:
+        cat = str(finding.get("category") or "")
+        if cat in LEADERSHIP_ACTION:
+            return LEADERSHIP_ACTION[cat]
+        raw = format_untrusted_plain(finding.get("recommendation") or action or "")
+        return _scrub_tech_ids(raw) if raw else "Review and remediate this finding with the owners."
+    return _scrub_tech_ids(format_untrusted_plain(action or "")) or "Review and remediate this finding."
+
+
 def _business_impact(finding: dict[str, Any]) -> str:
     cat = str(finding.get("category") or "")
     if cat in BUSINESS_IMPACT:
         return BUSINESS_IMPACT[cat]
-    detail = format_untrusted_plain(finding.get("detail") or "")
+    detail = _scrub_tech_ids(format_untrusted_plain(finding.get("detail") or ""))
     if detail:
         return detail if len(detail) <= 140 else detail[:137] + "..."
     return "This issue increases cloud risk, cost, or operational drag."
@@ -294,7 +391,7 @@ def _top_risks(findings: list[dict[str, Any]], limit: int = 5) -> list[dict[str,
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for f in ordered:
-        title = _plain_title(f.get("title"))
+        title = _leadership_title(f)
         key = title.lower()
         if key in seen:
             continue
@@ -318,8 +415,11 @@ def _top_risks(findings: list[dict[str, Any]], limit: int = 5) -> list[dict[str,
 def _priority_actions(rep: dict[str, Any], findings: list[dict[str, Any]], limit: int = 5) -> list[str]:
     actions: list[str] = []
     seen: set[str] = set()
-    for row in rep.get("remediation_roadmap") or []:
-        action = format_untrusted_plain(row.get("action") or row.get("finding") or "")
+    # Prefer finding-backed plain-English actions (category maps), then roadmap.
+    for f in findings:
+        if f.get("severity") not in ("critical", "high", "medium"):
+            continue
+        action = _leadership_action(f)
         if not action:
             continue
         key = action.lower()
@@ -329,10 +429,8 @@ def _priority_actions(rep: dict[str, Any], findings: list[dict[str, Any]], limit
         actions.append(action)
         if len(actions) >= limit:
             return actions
-    for f in findings:
-        if f.get("severity") not in ("critical", "high", "medium"):
-            continue
-        action = format_untrusted_plain(f.get("recommendation") or "")
+    for row in rep.get("remediation_roadmap") or []:
+        action = _leadership_action(action=str(row.get("action") or row.get("finding") or ""))
         if not action:
             continue
         key = action.lower()
@@ -358,6 +456,18 @@ def _make_flowables():
 
         def wrap(self, aw, ah):
             self.width = aw
+            # Floor height from caption depth so short labels stay compact and
+            # long captions never collide with the value band.
+            n = max(len(self.cards), 1)
+            gap = 10
+            card_w = (aw - gap * (n - 1)) / n if aw and aw > 0 else 120.0
+            max_lines = 1
+            for card in self.cards:
+                sub = card.get("sub", "") or ""
+                lines = _wrap(sub, F["r"], 7.0, max(card_w - 22, 40))
+                max_lines = max(max_lines, min(len(lines), 3))
+            floor = 78.0 + max(0, max_lines - 1) * 10.0
+            self.height = max(float(self.height), floor)
             return aw, self.height
 
         def draw(self):
@@ -382,7 +492,9 @@ def _make_flowables():
                 while size > 12 and c.stringWidth(card["value"], F["b"], size) > w - 24:
                     size -= 1
                 c.setFont(F["b"], size)
-                c.drawString(x + 12, h - 57, card["value"])
+                # Value sits in the upper-middle band; captions are reserved below it.
+                value_y = h - 54
+                c.drawString(x + 12, value_y, card["value"])
                 c.setFillColor(_hex(MUTED))
                 # Shrink subtitle font until the full text fits in up to 3 lines.
                 sub = card.get("sub", "") or ""
@@ -393,9 +505,17 @@ def _make_flowables():
                     if len(lines) <= 3:
                         break
                     sub_size -= 0.4
+                lines = lines[:3]
+                # Keep a clear gap under the value glyph (ascent ~0.8*size).
+                gap_under_value = 8
+                sub_top = value_y - (size * 0.15) - gap_under_value
+                line_step = sub_size + 2.0
+                # If captions would clip the card floor, drop lines rather than overlap.
+                while lines and (sub_top - (len(lines) - 1) * line_step) < 7:
+                    lines = lines[:-1]
                 c.setFont(F["r"], sub_size)
-                for j, ln in enumerate(lines[:3]):
-                    c.drawString(x + 12, 28 - j * (sub_size + 2.2), ln)
+                for j, ln in enumerate(lines):
+                    c.drawString(x + 12, sub_top - j * line_step, ln)
 
     class SeverityBreakdown(Flowable):
         def __init__(self, counts: dict[str, int], height: float = 50):
@@ -620,21 +740,26 @@ def _make_flowables():
             c.setFillColor(_hex(WHITE))
             c.setFont(F["b"], 16)
             c.drawString(22, h - 52, self.headline)
+            label = "Book a call to fix the findings   →"
+            # Slightly smaller type so the longer approved CTA still fits the card.
+            btn_size = 8.8
+            c.setFont(F["sb"], btn_size)
+            bw = min(c.stringWidth(label, F["sb"], btn_size) + 28, w * 0.55)
+            bh = 30
+            bx, by = w - 22 - bw, 30
             c.setFillColor(_hex("#B3B3B3"))
             c.setFont(F["r"], 8.8)
             text = ("Our senior AWS engineers remediate these findings with you: lock down public exposure, "
                     "tighten IAM, and right-size spend. Read-only review first, fixed-scope plan after.")
-            for j, ln in enumerate(_wrap(text, F["r"], 8.8, w - 220)[:3]):
+            # Leave a gap so body copy never runs under the wider button.
+            body_w = max(w - bw - 48, 160)
+            for j, ln in enumerate(_wrap(text, F["r"], 8.8, body_w)[:3]):
                 c.drawString(22, h - 70 - j * 11.5, ln)
-            label = "Review Your Findings   →"
-            c.setFont(F["sb"], 9.5)
-            bw = c.stringWidth(label, F["sb"], 9.5) + 32
-            bh = 30
-            bx, by = w - 22 - bw, 30
             c.setFillColor(_hex(ACCENT))
             c.roundRect(bx, by, bw, bh, 15, stroke=0, fill=1)
             c.setFillColor(_hex(WHITE))
-            c.drawString(bx + 16, by + 10.5, label)
+            c.setFont(F["sb"], btn_size)
+            c.drawString(bx + 14, by + 10.5, label)
             c.linkURL(self.link, (bx, by, bx + bw, by + bh), relative=1, thickness=0)
             short = "oneseventech.com/book-a-call"
             c.setFillColor(_hex(ACCENT_SOFT))
@@ -750,18 +875,31 @@ def _make_flowables():
                     c.drawString(self.width - 12 - bw + 6, y + block - 18, badge)
 
     class PriorityActions(Flowable):
+        """Numbered leadership actions. Height must match draw() exactly.
+
+        Earlier math under-counted per-row chrome (circle offset + trailing gap),
+        so a following CTABox could be placed on top of the last action.
+        """
+
+        _TOP_PAD = 2.0
+        _ROW_CHROME = 15.0  # y -= 11 before lines, then y -= 4 after
+        _LINE_STEP = 12.0
+        _BOTTOM_PAD = 6.0  # clear air before the next flowable
+
         def __init__(self, actions: list[str]):
             super().__init__()
-            self.actions = actions
+            # Hard cap so page-2 CTA always has room below (or on the next page).
+            self.actions = list(actions or [])[:5]
 
         def _layout(self, width: float):
             rows = []
             text_w = width - 36
-            h = 0.0
+            h = self._TOP_PAD
             for a in self.actions:
-                lines = _wrap(a, F["r"], 9.0, text_w)
+                lines = _wrap(a, F["r"], 9.0, text_w) or [""]
                 rows.append(lines)
-                h += len(lines) * 12 + 10
+                h += self._ROW_CHROME + len(lines) * self._LINE_STEP
+            h += self._BOTTOM_PAD
             return rows, max(h, 20)
 
         def wrap(self, aw, ah):
@@ -771,7 +909,7 @@ def _make_flowables():
 
         def draw(self):
             c = self.canv
-            y = self.height - 2
+            y = self.height - self._TOP_PAD
             if not self.rows:
                 c.setFillColor(_hex(MUTED))
                 c.setFont(F["r"], 8.5)
@@ -788,7 +926,7 @@ def _make_flowables():
                 c.setFont(F["r"], 9.0)
                 for ln in lines:
                     c.drawString(24, y, ln)
-                    y -= 12
+                    y -= self._LINE_STEP
                 y -= 4
 
     return {"KPICards": KPICards, "SeverityBreakdown": SeverityBreakdown, "SectionTitle": SectionTitle,
@@ -1113,14 +1251,30 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     else:
         spend_val, spend_sub = "n/a", "Spend data unavailable"
 
+    savings_status = str(rep.get("savings_status") or "")
+    upper_sav = float(rep.get("upper_estimate_monthly_savings_usd") or 0.0)
+    # Keep card captions to one short line; long partial/upper notes go in a footnote.
+    waste_footnote: str | None = None
     if monthly_waste is None:
-        waste_val, waste_sub = "n/a", "Savings estimate unavailable"
+        waste_val, waste_sub = "n/a", "Unavailable"
+    elif savings_status == "partial" and monthly_waste > 0:
+        waste_val = f"at least {_money(monthly_waste, 0)}/mo"
+        ann = annual_sav if annual_sav is not None else monthly_waste * 12
+        waste_sub = f"{_money(float(ann), 0)}/yr · partial"
     elif monthly_waste <= 0:
-        waste_val, waste_sub = "$0/mo", "No priced waste identified"
+        waste_val, waste_sub = "$0/mo", "No priced waste"
     else:
         waste_val = f"{_money(monthly_waste, 0)}/mo"
         ann = annual_sav if annual_sav is not None else monthly_waste * 12
-        waste_sub = f"{_money(float(ann), 0)}/yr estimated"
+        waste_sub = f"{_money(float(ann), 0)}/yr"
+    if savings_status == "partial" or upper_sav > 0:
+        note_bits: list[str] = []
+        if savings_status == "partial" and monthly_waste and monthly_waste > 0:
+            note_bits.append("at least (partial)")
+        if upper_sav > 0:
+            note_bits.append(f"snapshots +{_money_compact(upper_sav)}/mo")
+        if note_bits:
+            waste_footnote = "Savings note: " + "; ".join(note_bits) + "."
 
     cards = [
         {"label": "Critical & high", "value": str(crit_high),
@@ -1129,11 +1283,12 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
         {"label": "Est. monthly waste", "value": waste_val, "sub": waste_sub, "accent": "#1FB89A"},
         {"label": "Monthly AWS spend", "value": spend_val, "sub": spend_sub, "accent": ACCENT},
         {"label": "Total findings", "value": str(total),
-         "sub": f"Across {len(rep.get('tools_run') or [])} diagnostic tools", "accent": ACCENT},
+         "sub": f"{len(rep.get('tools_run') or [])} diagnostic tools", "accent": ACCENT},
     ]
 
     body = ParagraphStyle("body", fontName=F["r"], fontSize=8.4, leading=11.8, textColor=_hex(BODY))
     disc = ParagraphStyle("disc", parent=body, fontSize=7.0, leading=9.4, textColor=_hex(MUTED))
+    kpi_note = ParagraphStyle("kpi_note", parent=body, fontSize=7.0, leading=9.0, textColor=_hex(MUTED))
 
     doc = BaseDocTemplate(
         str(path), pagesize=(PAGE_W, PAGE_H),
@@ -1160,17 +1315,23 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     ])
 
     story: list[Any] = [NextPageTemplate("inner")]
+    # Short one-line captions → compact KPI height (~78–88); wrap() still prevents overlap.
     story.append(fl["KPICards"](cards, height=82))
-    story.append(Spacer(1, 10))
-    story.append(fl["GradeVerdict"](grade, verdict, height=70))
-    story.append(Spacer(1, 10))
+    if waste_footnote:
+        story.append(Spacer(1, 3))
+        story.append(Paragraph(format_untrusted_for_html(waste_footnote), kpi_note))
+        story.append(Spacer(1, 6))
+    else:
+        story.append(Spacer(1, 8))
+    story.append(fl["GradeVerdict"](grade, verdict, height=62))
+    story.append(Spacer(1, 8))
     story.append(fl["SectionTitle"](
         "Severity snapshot",
-        "Distribution of security, cost, and configuration findings.",
+        "Security, cost, and configuration findings by severity.",
     ))
+    story.append(Spacer(1, 3))
+    story.append(fl["SeverityBreakdown"](counts, height=40))
     story.append(Spacer(1, 4))
-    story.append(fl["SeverityBreakdown"](counts, height=44))
-    story.append(Spacer(1, 6))
     if incomplete:
         notice = incomplete
         if not findings:
@@ -1179,31 +1340,36 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                 "Do not treat this as a clean account."
             )
         story.append(Paragraph(format_untrusted_for_html(notice), body))
-        story.append(Spacer(1, 6))
+        story.append(Spacer(1, 4))
     elif not findings:
         story.append(Paragraph("The read-only scan identified no findings.", body))
-        story.append(Spacer(1, 6))
-    story.append(Paragraph(format_untrusted_for_html(UNTRUSTED_DATA_NOTICE), disc))
-    story.append(Spacer(1, 10))
+        story.append(Spacer(1, 4))
+    # Untrusted handling stays in sanitize/format helpers; no visible notice on the brief.
     # Keep title with the risk cards so the header never orphans alone on page 1.
     story.append(KeepTogether([
         fl["SectionTitle"](
             "Top risks for leadership",
-            "Plain-English risks with business impact. Full technical detail stays in JSON/Markdown.",
+            "Plain-English risks; technical IDs stay in the detailed PDF.",
         ),
-        Spacer(1, 6),
+        Spacer(1, 4),
         fl["TopRiskCards"](risks[:4]),
     ]))
-    story.append(Spacer(1, 12))
+    story.append(Spacer(1, 10))
     headline = "Need help fixing these gaps?" if findings or crit_high else "Want a deeper AWS review?"
+    # Keep title with actions, but do NOT KeepTogether the CTA with them: if the
+    # frame runs out of room, the CTA must move to the next page — never overlap
+    # the last action (a KeepTogether of actions+CTA previously painted over #5
+    # when PriorityActions under-reported its height).
     story.append(KeepTogether([
         fl["SectionTitle"](
             "Priority actions",
             "What to ask the team to do first — sequenced by business risk.",
         ),
         Spacer(1, 6),
-        fl["PriorityActions"](actions),
-        Spacer(1, 12),
+        fl["PriorityActions"](actions[:5]),
+    ]))
+    story.append(Spacer(1, 14))
+    story.append(KeepTogether([
         fl["CTABox"](link, headline),
         Spacer(1, 6),
         Paragraph(

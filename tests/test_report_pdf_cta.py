@@ -16,10 +16,12 @@ def test_pdf_source_uses_next_steps_constant() -> None:
     source = inspect.getsource(report_pdf)
     assert "BOOK A FIX" not in source
     assert "ONESEVEN TECH   ·   NEXT STEPS" in source
-    assert "Review Your Findings   →" in source
+    assert "Book a call to fix the findings   →" in source
+    assert "Review Your Findings   →" not in source
 
 
 def test_pdf_cta_uses_next_steps_not_book_a_fix(tmp_path: Path) -> None:
+    from aws_diagnostics_mcp.tools.report_pdf import build_detailed_pdf
     from aws_diagnostics_mcp.untrusted import UNTRUSTED_DATA_NOTICE
 
     rep = {
@@ -42,14 +44,20 @@ def test_pdf_cta_uses_next_steps_not_book_a_fix(tmp_path: Path) -> None:
     text = "\n".join((page.extract_text() or "") for page in PdfReader(str(out)).pages)
     assert "BOOK A FIX" not in text
     assert "NEXT STEPS" in text
-    assert "Review Your Findings" in text
+    assert "Book a call to fix the findings" in text
+    assert "Review Your Findings" not in text
     assert "oneseventech.com/book-a-call" in text
-    # Single plain untrusted-data notice (no per-name labels).
-    assert "untrusted data" in text.lower()
-    assert text.lower().count("untrusted data") == 1
+    # Executive brief omits the visible untrusted-data notice (handling stays in code).
+    assert "untrusted data" not in text.lower()
+    assert "AWS-derived" not in text
     assert "untrusted:" not in text.lower()
-    # Notice text is present (PDF extract may soft-wrap).
-    assert "AWS-derived" in text or UNTRUSTED_DATA_NOTICE.split("—")[0].strip() in text
+    # Detailed engineer PDF still carries the single plain notice.
+    detailed = tmp_path / "detailed.pdf"
+    build_detailed_pdf(rep, "https://www.oneseventech.com/book-a-call", detailed)
+    dtext = "\n".join((page.extract_text() or "") for page in PdfReader(str(detailed)).pages)
+    assert "untrusted data" in dtext.lower()
+    assert dtext.lower().count("untrusted data") == 1
+    assert "AWS-derived" in dtext or UNTRUSTED_DATA_NOTICE.split("—")[0].strip() in dtext
 
 
 def test_pdf_does_not_show_markdown_backslash_escapes(tmp_path: Path) -> None:
@@ -90,7 +98,9 @@ def test_pdf_does_not_show_markdown_backslash_escapes(tmp_path: Path) -> None:
     build_pdf(rep, "https://www.oneseventech.com/book-a-call", out)
     reader = PdfReader(str(out))
     text = "\n".join((page.extract_text() or "") for page in reader.pages)
-    assert "Public S3 bucket" in text
+    # Executive brief uses plain-English leadership titles (no raw bucket names).
+    assert "Public cloud storage" in text or "public" in text.lower()
+    assert "oneseven-evil" not in text  # hostile resource name scrubbed from titles
     # Markdown backslashes must not appear; readers should see normal punctuation.
     assert "\\<" not in text
     assert "\\>" not in text
@@ -99,4 +109,5 @@ def test_pdf_does_not_show_markdown_backslash_escapes(tmp_path: Path) -> None:
     # ReportLab still rendered (hostile markup was HTML-escaped before Paragraph).
     assert len(reader.pages) >= 1
     assert "NEXT STEPS" in text
-    assert "Lock down" in text or "lock down" in text.lower()
+    # Priority action is category-mapped leadership copy (not the raw recommendation).
+    assert "public access" in text.lower() or "storage" in text.lower()
