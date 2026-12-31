@@ -596,10 +596,13 @@ def test_clients_store_evicts_when_full(monkeypatch: pytest.MonkeyPatch) -> None
     c1 = oauth.register_client(redirect_uris=["http://127.0.0.1:1/cb"])
     c2 = oauth.register_client(redirect_uris=["http://127.0.0.1:2/cb"])
     c3 = oauth.register_client(redirect_uris=["http://127.0.0.1:3/cb"])
-    assert oauth.get_client(c1["client_id"]) is None
+    # Oldest entry leaves the in-memory LRU…
+    assert c1["client_id"] not in store
+    assert len(store) == 2
+    # …but signed client_ids still resolve after eviction.
+    assert oauth.get_client(c1["client_id"]) is not None
     assert oauth.get_client(c2["client_id"]) is not None
     assert oauth.get_client(c3["client_id"]) is not None
-    assert len(store) == 2
 
 
 def test_auth_codes_store_evicts_when_full(monkeypatch: pytest.MonkeyPatch) -> None:

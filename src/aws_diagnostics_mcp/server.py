@@ -1777,6 +1777,9 @@ def streamable_http_app():
 def _run_http_server(*, host: str, port: int) -> None:
     """Run the hosted Streamable HTTP server (Render / Docker path)."""
     os.environ["MCP_REMOTE_MODE"] = "1"
+    # Fail closed before binding: signed DCR client_ids + access tokens need a
+    # stable secret across Render deploys (see oauth.ensure_oauth_signing_configured).
+    oauth.ensure_oauth_signing_configured()
     # Re-resolve after setting remote mode: FastMCP was constructed at import
     # time (often before CLI flags), and session manager reads this once.
     mcp.settings.transport_security = transport_security_settings()

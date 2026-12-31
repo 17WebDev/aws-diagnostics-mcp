@@ -33,6 +33,7 @@ def _oauth_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
+    monkeypatch.delenv("OAUTH_STATIC_CLIENTS", raising=False)
     oauth.reset_oauth_state_for_tests()
     reset_rate_limiters_for_tests()
     yield
@@ -553,6 +554,159 @@ def test_pkce_s256_matches_rfc7636() -> None:
     assert oauth.pkce_challenge_s256(verifier) == expected
     assert oauth.verify_pkce(verifier, expected)
     assert not oauth.verify_pkce(verifier, "wrong")
+
+
+# --- Stateless DCR client_ids (survive Render deploys) -------------------------
+
+OPENAI_CHATGPT_CLIENT_ID = "wOdQSYaKcP8BQfaKZRhwjg"
+OPENAI_CHATGPT_REDIRECT = "https://chatgpt.com/connector/oauth/bG3ADDDC5zfm"
+
+
+def test_register_returns_signed_client_id() -> None:
+    reg = oauth.register_client(
+        redirect_uris=["http://127.0.0.1:8765/callback"],
+        client_name="Pytest MCP Client",
+    )
+    assert reg["client_id"].startswith(oauth.SIGNED_CLIENT_ID_PREFIX)
+    assert len(reg["client_id"]) < 400  # keep within typical client_id limits
+    decoded = oauth.verify_signed_client_id(reg["client_id"])
+    assert decoded is not None
+    assert decoded["redirect_uris"] == ["http://127.0.0.1:8765/callback"]
+    assert decoded["client_name"] == "Pytest MCP Client"
+    assert decoded["token_endpoint_auth_method"] == "none"
+
+
+def test_signed_client_survives_in_memory_clear() -> None:
+    """Register, simulate a restart (clear LRU), authorize still resolves the client."""
+    reg = _register_client(redirect_uri=OPENAI_CHATGPT_REDIRECT)
+    client_id = reg["client_id"]
+    assert oauth.get_client(client_id) is not None
+
+    # Simulate Render redeploy: drop in-memory DCR state only.
+    oauth.clients_store_for_tests().clear()
+    assert client_id not in oauth.clients_store_for_tests()
+
+    restored = oauth.get_client(client_id)
+    assert restored is not None
+    assert restored["redirect_uris"] == [OPENAI_CHATGPT_REDIRECT]
+
+    _, challenge = _pkce_pair()
+    query = (
+        f"client_id={client_id}"
+        f"&redirect_uri={quote_plus(OPENAI_CHATGPT_REDIRECT)}"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=after-restart"
+    )
+    resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
+    assert resp.status_code == 200, resp.body
+    html = resp.body.decode()
+    assert "Connect AWS Diagnostics MCP" in html
+    # #33 CSP: validated redirect origin remains in form-action after restart.
+    csp = resp.headers.get("content-security-policy", "")
+    assert "form-action 'self' https://chatgpt.com" in csp
+
+
+def test_tampered_signed_client_id_rejected() -> None:
+    reg = oauth.register_client(redirect_uris=["http://127.0.0.1:8765/callback"])
+    client_id = reg["client_id"]
+    # Flip a character in the signature / payload.
+    assert "." in client_id
+    body, sig = client_id.rsplit(".", 1)
+    tampered_sig = ("A" if not sig.startswith("A") else "B") + sig[1:]
+    tampered = f"{body}.{tampered_sig}"
+    assert oauth.verify_signed_client_id(tampered) is None
+    assert oauth.get_client(tampered) is None
+
+    oauth.clients_store_for_tests().clear()
+    _, challenge = _pkce_pair()
+    query = (
+        f"client_id={tampered}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256"
+    )
+    resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
+    assert resp.status_code == 400
+    assert "Unknown or unregistered OAuth client" in resp.body.decode()
+
+
+def test_static_oauth_client_works(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "OAUTH_STATIC_CLIENTS",
+        json.dumps(
+            [
+                {
+                    "client_id": OPENAI_CHATGPT_CLIENT_ID,
+                    "redirect_uris": [OPENAI_CHATGPT_REDIRECT],
+                    "client_name": "ChatGPT",
+                }
+            ]
+        ),
+    )
+    oauth.reset_oauth_state_for_tests()
+    client = oauth.get_client(OPENAI_CHATGPT_CLIENT_ID)
+    assert client is not None
+    assert client["client_name"] == "ChatGPT"
+    assert oauth.client_allows_redirect(client, OPENAI_CHATGPT_REDIRECT)
+
+    _, challenge = _pkce_pair()
+    query = (
+        f"client_id={OPENAI_CHATGPT_CLIENT_ID}"
+        f"&redirect_uri={quote_plus(OPENAI_CHATGPT_REDIRECT)}"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256"
+    )
+    resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
+    assert resp.status_code == 200, resp.body
+    csp = resp.headers.get("content-security-policy", "")
+    assert "form-action 'self' https://chatgpt.com" in csp
+
+
+def test_static_oauth_client_rejects_unregistered_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "OAUTH_STATIC_CLIENTS",
+        json.dumps(
+            [
+                {
+                    "client_id": OPENAI_CHATGPT_CLIENT_ID,
+                    "redirect_uris": [OPENAI_CHATGPT_REDIRECT],
+                    "client_name": "ChatGPT",
+                }
+            ]
+        ),
+    )
+    oauth.reset_oauth_state_for_tests()
+    client = oauth.get_client(OPENAI_CHATGPT_CLIENT_ID)
+    assert client is not None
+    evil = "https://evil.example/steal"
+    assert not oauth.client_allows_redirect(client, evil)
+
+    _, challenge = _pkce_pair()
+    query = (
+        f"client_id={OPENAI_CHATGPT_CLIENT_ID}"
+        f"&redirect_uri={quote_plus(evil)}"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256"
+    )
+    resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
+    assert resp.status_code == 400
+    assert "redirect_uri is not registered" in resp.body.decode()
+    # Unvalidated redirect must not appear in CSP form-action.
+    csp = resp.headers.get("content-security-policy", "")
+    assert "evil.example" not in csp
+    assert csp == oauth.authorize_content_security_policy()
+
+
+def test_ensure_oauth_signing_configured_fails_closed_in_remote(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.delenv("MCP_KEY_SECRET", raising=False)
+    with pytest.raises(SystemExit) as excinfo:
+        oauth.ensure_oauth_signing_configured()
+    assert "MCP_KEY_SECRET" in str(excinfo.value)
 
 
 def test_authorize_requires_company(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -182,6 +182,7 @@ def test_main_local_from_env(monkeypatch: pytest.MonkeyPatch):
 
 def test_run_http_server_sets_remote_mode(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+    monkeypatch.setenv("MCP_KEY_SECRET", "test-http-server-signing-secret")
     fake_uvicorn = MagicMock()
 
     class _Cfg:
@@ -206,6 +207,15 @@ def test_run_http_server_sets_remote_mode(monkeypatch: pytest.MonkeyPatch):
     assert server_mod.mcp.settings.host == "127.0.0.1"
     assert server_mod.mcp.settings.port == 18080
     assert server_mod.mcp.settings.streamable_http_path == "/mcp"
+
+
+def test_run_http_server_requires_mcp_key_secret(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+    monkeypatch.delenv("MCP_KEY_SECRET", raising=False)
+    with pytest.raises(SystemExit) as excinfo:
+        server_mod._run_http_server(host="127.0.0.1", port=18080)
+    assert "MCP_KEY_SECRET" in str(excinfo.value)
+    assert os.environ.get("MCP_REMOTE_MODE") == "1"
 
 
 def test_run_local_stdio_clears_remote_mode_unless_forced(monkeypatch: pytest.MonkeyPatch):

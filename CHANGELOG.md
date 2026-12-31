@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- OAuth Dynamic Client Registration `client_id` values are HMAC-signed with
+  `MCP_KEY_SECRET` (compact `sc.<payload>.<sig>` tokens) so ChatGPT / Claude /
+  Cursor connectors keep working across Render deploys without re-registering.
+  Optional `OAUTH_STATIC_CLIENTS` restores known pre-signed client IDs with
+  exact `redirect_uri` matching. Remote mode fails closed at startup when
+  `MCP_KEY_SECRET` is missing. Access tokens were already signed; auth codes
+  remain short-lived in-memory (5-minute TTL).
+
 ## 0.2.2
 
 Migration readiness and FinOps tools (ships after 0.2.1).
