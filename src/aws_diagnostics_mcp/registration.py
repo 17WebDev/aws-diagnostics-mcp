@@ -75,6 +75,8 @@ BRIDGE_CONNECT_TIMEOUT_SECONDS = 3.0
 BRIDGE_INIT_READ_TIMEOUT_SECONDS = 3.0
 # Scans (inventory / FinOps) can run for minutes on the hosted server.
 BRIDGE_READ_TIMEOUT_SECONDS = 300.0
+# Max wait for any remote activity after forwarding a client message (dead host).
+BRIDGE_RESPONSE_WAIT_SECONDS = 5.0
 ELICIT_TIMEOUT_SECONDS = 90.0
 # Cap for exponential backoff (attempts continue across process restarts).
 MAX_RETRY_ATTEMPTS_FOR_BACKOFF = 8
@@ -1584,6 +1586,23 @@ def parse_cli_lead_body(body: bytes) -> tuple[dict[str, str] | None, str | None,
     return payload, None, 200
 
 
+def _cli_event_field_clean(value: str) -> str | None:
+    """Strip C0 controls / NUL. Returns None when the value is unusable."""
+    # Reject NUL and other C0 controls (except TAB) that break Postgres text.
+    cleaned_chars: list[str] = []
+    for ch in value:
+        code = ord(ch)
+        if ch == "\t":
+            cleaned_chars.append(ch)
+            continue
+        if code < 32 or code == 127:
+            if code == 0:
+                return None  # hard-reject NUL rather than silently drop
+            continue
+        cleaned_chars.append(ch)
+    return "".join(cleaned_chars).strip()
+
+
 def parse_cli_event_body(body: bytes) -> tuple[dict[str, str] | None, str | None, int]:
     """Validate anonymous funnel event JSON. Returns ``(payload, error, status)``."""
     if len(body) > MAX_CLI_EVENTS_BODY_BYTES:
@@ -1600,15 +1619,22 @@ def parse_cli_event_body(body: bytes) -> tuple[dict[str, str] | None, str | None
     for field in ALLOWED_CLI_EVENT_FIELDS:
         if field in raw and not isinstance(raw[field], str):
             return None, f"{field} must be a string.", 400
-    event = (raw.get("event") if isinstance(raw.get("event"), str) else "").strip()
+        if field in raw and isinstance(raw[field], str) and "\x00" in raw[field]:
+            return None, f"{field} contains invalid characters.", 400
+    event_raw = raw.get("event") if isinstance(raw.get("event"), str) else ""
+    version_raw = raw.get("version") if isinstance(raw.get("version"), str) else ""
+    mode_raw = raw.get("mode") if isinstance(raw.get("mode"), str) else ""
+    install_raw = raw.get("install_id") if isinstance(raw.get("install_id"), str) else ""
+    tool_raw = raw.get("tool") if isinstance(raw.get("tool"), str) else ""
+    event = _cli_event_field_clean(event_raw)
+    version = _cli_event_field_clean(version_raw)
+    mode = _cli_event_field_clean(mode_raw)
+    install_id = _cli_event_field_clean(install_raw)
+    tool = _cli_event_field_clean(tool_raw) or ""
+    if event is None or version is None or mode is None or install_id is None:
+        return None, "Event fields contain invalid characters.", 400
     if event not in CLI_EVENT_NAMES:
         return None, f"event must be one of: {', '.join(sorted(CLI_EVENT_NAMES))}.", 400
-    version = (raw.get("version") if isinstance(raw.get("version"), str) else "").strip()
-    mode = (raw.get("mode") if isinstance(raw.get("mode"), str) else "").strip()
-    install_id = (
-        raw.get("install_id") if isinstance(raw.get("install_id"), str) else ""
-    ).strip()
-    tool = (raw.get("tool") if isinstance(raw.get("tool"), str) else "").strip()
     if not version or len(version) > 32:
         return None, "version is required.", 400
     if not mode or len(mode) > 32:

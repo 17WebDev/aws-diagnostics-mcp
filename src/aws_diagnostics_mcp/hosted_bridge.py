@@ -368,13 +368,30 @@ async def _relay_stdio_until_remote_fails(
     http_client: httpx.AsyncClient,
     stdio_read: Any,
     stdio_write: Any,
+    *,
+    response_wait_seconds: float = 5.0,
 ) -> SessionMessage | None:
     """Forward stdio↔remote until the host fails.
 
     Does **not** close the stdio streams so the caller can hand them to a local
     server. Returns the last in-flight client message (if any) for local retry.
+
+    ``response_wait_seconds`` bounds how long we wait for *any* remote activity
+    after forwarding a client message (dead-host detection). Long scan reads
+    still use the HTTP client's read timeout once bytes are flowing; quiet
+    gaps while a request is outstanding are limited by this watchdog. Client
+    stdin close cancels the relay promptly.
     """
     in_flight: dict[str, SessionMessage | None] = {"msg": None}
+    last_activity = {"t": time.monotonic()}
+
+    def _message_expects_response(message: SessionMessage) -> bool:
+        """JSON-RPC requests (with id) expect a response; notifications do not."""
+        try:
+            root = message.message.root
+        except Exception:  # noqa: BLE001
+            return True
+        return getattr(root, "id", None) is not None
 
     async with streamable_http_client(remote_url, http_client=http_client) as (
         http_read,
@@ -386,39 +403,84 @@ async def _relay_stdio_until_remote_fails(
 
                 async def client_to_remote() -> None:
                     # Do not `async with stdio_read` — that would close it for handoff.
-                    async for item in stdio_read:
-                        if isinstance(item, Exception):
-                            raise BridgeError(
-                                f"stdio→remote transport error: {item}",
-                                failed_message=in_flight["msg"],
-                            ) from item
-                        in_flight["msg"] = item
-                        try:
-                            await http_write.send(item)
-                        except Exception as exc:  # noqa: BLE001
-                            raise BridgeError(
-                                f"stdio→remote send failed: {type(exc).__name__}: {exc}",
-                                failed_message=item,
-                            ) from exc
-                    tg.cancel_scope.cancel()
+                    try:
+                        async for item in stdio_read:
+                            if isinstance(item, Exception):
+                                raise BridgeError(
+                                    f"stdio→remote transport error: {item}",
+                                    failed_message=in_flight["msg"],
+                                ) from item
+                            if _message_expects_response(item):
+                                in_flight["msg"] = item
+                                last_activity["t"] = time.monotonic()
+                            try:
+                                await http_write.send(item)
+                            except Exception as exc:  # noqa: BLE001
+                                raise BridgeError(
+                                    f"stdio→remote send failed: {type(exc).__name__}: {exc}",
+                                    failed_message=item
+                                    if _message_expects_response(item)
+                                    else in_flight["msg"],
+                                ) from exc
+                    finally:
+                        # Client closed stdin — exit the bridge promptly.
+                        tg.cancel_scope.cancel()
 
                 async def remote_to_client() -> None:
-                    async for item in http_read:
-                        if isinstance(item, Exception):
+                    try:
+                        async for item in http_read:
+                            if isinstance(item, Exception):
+                                raise BridgeError(
+                                    f"remote→stdio transport error: {item}",
+                                    failed_message=in_flight["msg"],
+                                ) from item
+                            last_activity["t"] = time.monotonic()
+                            await stdio_write.send(item)
+                            # A response arrived; clear retry candidate for completed round-trips.
+                            in_flight["msg"] = None
+                    finally:
+                        tg.cancel_scope.cancel()
+
+                async def response_watchdog() -> None:
+                    # Short bound while waiting for the first remote activity after
+                    # forwarding a request. Once bytes flow, last_activity keeps
+                    # resetting (progress / SSE keep-alives) so long scans survive.
+                    wait = max(0.5, float(response_wait_seconds))
+                    while True:
+                        await anyio.sleep(0.2)
+                        if in_flight["msg"] is None:
+                            continue
+                        idle = time.monotonic() - last_activity["t"]
+                        if idle >= wait:
                             raise BridgeError(
-                                f"remote→stdio transport error: {item}",
+                                f"Hosted MCP did not respond within {wait:.0f}s",
                                 failed_message=in_flight["msg"],
-                            ) from item
-                        await stdio_write.send(item)
-                        # A response arrived; clear retry candidate for completed round-trips.
-                        in_flight["msg"] = None
-                    tg.cancel_scope.cancel()
+                            )
 
                 tg.start_soon(client_to_remote)
                 tg.start_soon(remote_to_client)
+                tg.start_soon(response_watchdog)
         except BaseException as exc:
             if isinstance(exc, (SystemExit, KeyboardInterrupt)):
                 raise
+            # anyio TaskGroup wraps the first failure in ExceptionGroup.
+            nested = getattr(exc, "exceptions", None)
+            if nested:
+                for item in nested:
+                    if isinstance(item, BridgeError):
+                        if item.failed_message is None and in_flight["msg"] is not None:
+                            item.failed_message = in_flight["msg"]
+                        raise item from exc
+                    inner = getattr(item, "exceptions", None)
+                    if inner:
+                        for sub in inner:
+                            if isinstance(sub, BridgeError):
+                                if (
+                                    sub.failed_message is None
+                                    and in_flight["msg"] is not None
+                                ):
+                                    sub.failed_message = in_flight["msg"]
+                                raise sub from exc
             if isinstance(exc, BridgeError):
                 if exc.failed_message is None and in_flight["msg"] is not None:
                     exc.failed_message = in_flight["msg"]
@@ -519,6 +581,7 @@ async def run_hosted_bridge_with_local_handoff(
     *,
     connect_timeout: float = 3.0,
     read_timeout: float = 300.0,
+    response_wait_seconds: float = 5.0,
     local_runner: Callable[..., Awaitable[None]],
 ) -> None:
     """Relay to hosted MCP; on first failure switch stdio to ``local_runner``.
@@ -547,7 +610,11 @@ async def run_hosted_bridge_with_local_handoff(
         try:
             async with create_mcp_http_client(auth=auth, timeout=timeout) as http_client:
                 await _relay_stdio_until_remote_fails(
-                    remote_url, http_client, stdio_read, stdio_write
+                    remote_url,
+                    http_client,
+                    stdio_read,
+                    stdio_write,
+                    response_wait_seconds=response_wait_seconds,
                 )
             return  # remote session ended cleanly (client disconnected)
         except BaseException as exc:

@@ -80,7 +80,7 @@ class _FakeCursor:
         if "pg_advisory_unlock" in text:
             self.locked = False
             return
-        if text.startswith("set "):
+        if text.startswith("set ") or "set_config" in text:
             return
         if text.startswith("create "):
             return
@@ -351,8 +351,123 @@ def test_parse_since_rejects_nan_inf_out_of_range() -> None:
         parse_since("-1")
     with pytest.raises(ValueError):
         parse_since(str(10**15))
-    # float("nan") path via weird casing already covered; ensure finite check
+    # More than one day in the future → reject (not 200 empty).
+    future = str(time.time() + 86_400 * 2)
+    with pytest.raises(ValueError, match="one day"):
+        parse_since(future)
     assert math.isfinite(parse_since("1700000000") or 0)
+
+
+def test_advisory_lock_key_fits_signed_bigint() -> None:
+    assert -(2**63) <= _SCHEMA_ADVISORY_LOCK_KEY <= (2**63 - 1)
+
+
+def test_outage_default_report_includes_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+
+    def boom() -> _FakeConn:
+        raise RuntimeError("database is down")
+
+    set_connect_override_for_tests(boom)
+    from aws_diagnostics_mcp import cli_events_store as store
+
+    # Pretend schema already exists so the read path hits the dead connector.
+    store._schema_ready = True
+    record_cli_event(_payload("first_start", "inst-buf"), timestamp=1_700_000_000)
+    time.sleep(0.2)
+    default = funnel_counts_by_install()
+    since_zero = funnel_counts_by_install(since=0)
+    assert default["storage"] == "memory_fallback"
+    assert default["funnel"]["first_start"] == 1
+    assert since_zero["funnel"]["first_start"] == 1
+
+
+def test_nul_rejected_at_validation() -> None:
+    body = json.dumps(
+        {
+            "event": "first_start",
+            "version": "0.2.4",
+            "mode": "local",
+            "install_id": "inst\x00bad",
+        }
+    ).encode()
+    payload, err, status = registration.parse_cli_event_body(body)
+    assert payload is None
+    assert status == 400
+    assert err and "invalid" in err.lower()
+
+
+def test_permanent_row_error_does_not_block_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows: list[tuple[Any, ...]] = []
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+
+    class _NulConn(_FakeConn):
+        def cursor(self) -> _FakeCursor:  # type: ignore[override]
+            cur = super().cursor()
+            original = cur.execute
+
+            def _execute(sql: str, params: Any = None) -> None:
+                text = " ".join(sql.split()).lower()
+                if text.startswith("insert ") and params and any(
+                    isinstance(p, str) and "\x00" in p for p in params
+                ):
+                    raise RuntimeError("unsupported Unicode escape sequence: \\u0000")
+                return original(sql, params)
+
+            cur.execute = _execute  # type: ignore[method-assign]
+            return cur
+
+    set_connect_override_for_tests(lambda: _NulConn(rows))
+    # Bypass HTTP validation and inject a bad row ahead of a good one.
+    from aws_diagnostics_mcp import cli_events_store as store
+
+    bad = {
+        "install_id": "bad\x00id",
+        "event": "first_start",
+        "tool": "",
+        "version": "0.2.4",
+        "mode": "local",
+        "timestamp": 1_700_000_000.0,
+    }
+    good = {
+        "install_id": "good-id",
+        "event": "gated",
+        "tool": "",
+        "version": "0.2.4",
+        "mode": "local",
+        "timestamp": 1_700_000_001.0,
+    }
+    with store._cli_event_stages_lock:
+        store._pending_writes.append(bad)
+        store._pending_writes.append(good)
+    store._ensure_worker()
+    store._worker_wake.set()
+    flush_pending_writes_for_tests(timeout=2.0)
+    assert any(row[0] == "good-id" for row in rows)
+    with store._cli_event_stages_lock:
+        assert not any(
+            "\x00" in str(item.get("install_id")) for item in store._pending_writes
+        )
+
+
+def test_shutdown_flush_drains_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aws_diagnostics_mcp.cli_events_store import shutdown_cli_event_writer
+
+    rows: list[tuple[Any, ...]] = []
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+    set_connect_override_for_tests(lambda: _FakeConn(rows))
+    for i in range(100):
+        record_cli_event(
+            _payload("first_start", f"inst-flush-{i}"),
+            timestamp=1_700_000_000 + i,
+        )
+    remaining = shutdown_cli_event_writer(timeout=5.0)
+    assert remaining == 0
+    assert len(rows) == 100
 
 
 def test_funnel_endpoint_since_filter(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -386,18 +501,18 @@ def test_funnel_endpoint_since_filter(monkeypatch: pytest.MonkeyPatch) -> None:
             headers={"Authorization": "Bearer admin-secret"},
         )
         assert bad.status_code == 400
-        for since in ("nan", "inf", "-1"):
+        for since in ("nan", "inf", "-1", "9999999999"):
             resp = client.get(
                 f"/api/cli-events/funnel?since={since}",
                 headers={"Authorization": "Bearer admin-secret"},
             )
             assert resp.status_code == 400, since
-        future = client.get(
-            "/api/cli-events/funnel?since=9999999999",
+        ok = client.get(
+            "/api/cli-events/funnel?since=0",
             headers={"Authorization": "Bearer admin-secret"},
         )
-    assert future.status_code == 200
-    assert future.json()["funnel"]["first_start"] == 0
+    assert ok.status_code == 200
+    assert ok.json()["funnel"]["first_start"] == 1
 
 
 def test_health_exposes_db_permission_error(
@@ -472,10 +587,8 @@ def test_readme_admin_token_before_key_secret() -> None:
     assert admin_at != -1
     assert key_at != -1
     assert admin_at < key_at
-    # Funnel auth sentence must prefer ADMIN then KEY.
-    funnel_auth = text.find("Bearer <MCP_ADMIN_TOKEN>")
-    assert funnel_auth != -1
-    assert text.find("falls back to `MCP_KEY_SECRET`", funnel_auth) > funnel_auth
+    assert "prefer `MCP_ADMIN_TOKEN`" in text
+    assert "otherwise `MCP_KEY_SECRET`" in text
 
 
 def test_markers_written_only_after_successful_send(
@@ -736,4 +849,60 @@ def test_bridge_read_timeout_is_scan_length() -> None:
     assert registration.BRIDGE_CONNECT_TIMEOUT_SECONDS == 3.0
     assert registration.BRIDGE_INIT_READ_TIMEOUT_SECONDS == 3.0
     assert registration.BRIDGE_READ_TIMEOUT_SECONDS >= 120.0
+    assert registration.BRIDGE_RESPONSE_WAIT_SECONDS == 5.0
     assert not hasattr(registration, "BRIDGE_OVERALL_TIMEOUT_SECONDS")
+
+
+def test_response_watchdog_fails_fast_and_keeps_replay() -> None:
+    """Dead host with an in-flight request must fail in ~response_wait, not scan-length."""
+    import anyio
+    from mcp.shared.message import SessionMessage
+    from mcp.types import JSONRPCMessage, JSONRPCRequest
+
+    req = JSONRPCRequest(jsonrpc="2.0", id=9, method="tools/call", params={})
+    pending = SessionMessage(message=JSONRPCMessage(req))
+
+    class _SilentRead:
+        def __aiter__(self) -> "_SilentRead":
+            return self
+
+        async def __anext__(self) -> Any:
+            await anyio.sleep(60)
+            raise StopAsyncIteration
+
+    class _Write:
+        async def send(self, item: Any) -> None:
+            return None
+
+    async def go() -> None:
+        from aws_diagnostics_mcp.hosted_bridge import _relay_stdio_until_remote_fails
+
+        class _HttpCM:
+            async def __aenter__(self) -> tuple[Any, Any, Any]:
+                return _SilentRead(), _Write(), None
+
+            async def __aexit__(self, *a: Any) -> None:
+                return None
+
+        with patch(
+            "aws_diagnostics_mcp.hosted_bridge.streamable_http_client",
+            return_value=_HttpCM(),
+        ):
+            # One request, then keep stdin open so we don't cancel on EOF first.
+            send, recv = anyio.create_memory_object_stream(8)
+            await send.send(pending)
+            started = time.perf_counter()
+            with pytest.raises(BridgeError, match="did not respond") as caught:
+                await _relay_stdio_until_remote_fails(
+                    "https://mcp.oneseventech.com/mcp",
+                    MagicMock(),
+                    recv,
+                    _Write(),
+                    response_wait_seconds=0.5,
+                )
+            elapsed = time.perf_counter() - started
+            await send.aclose()
+            assert elapsed < 2.0
+            assert caught.value.failed_message is pending
+
+    anyio.run(go)

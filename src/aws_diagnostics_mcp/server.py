@@ -2124,7 +2124,16 @@ def _run_http_server(*, host: str, port: int) -> None:
             log_level=mcp.settings.log_level.lower(),
         )
         server = uvicorn.Server(config)
-        await server.serve()
+        try:
+            await server.serve()
+        finally:
+            from .cli_events_store import shutdown_cli_event_writer
+
+            remaining = shutdown_cli_event_writer()
+            if remaining:
+                logger.warning(
+                    "cli_event shutdown flush left %s queued row(s)", remaining
+                )
 
     anyio.run(_run)
 
@@ -2200,6 +2209,7 @@ def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
         BRIDGE_CONNECT_TIMEOUT_SECONDS,
         BRIDGE_INIT_READ_TIMEOUT_SECONDS,
         BRIDGE_READ_TIMEOUT_SECONDS,
+        BRIDGE_RESPONSE_WAIT_SECONDS,
     )
 
     if hosted_bridge_unavailable():
@@ -2217,6 +2227,7 @@ def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
             token,
             connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
             read_timeout=BRIDGE_READ_TIMEOUT_SECONDS,
+            response_wait_seconds=BRIDGE_RESPONSE_WAIT_SECONDS,
             local_runner=_local_stdio_handoff,
         )
 

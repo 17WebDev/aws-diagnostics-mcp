@@ -193,12 +193,11 @@ aggregates — not a full table load into Python. When `DATABASE_URL` is unset,
 only the capped in-memory store is used. `/health` includes a `funnel_storage`
 object with `ok` / `error` when permissions or schema are wrong.
 
-`GET /api/cli-events/funnel` requires
-`Authorization: Bearer <MCP_ADMIN_TOKEN>` (then falls back to `MCP_KEY_SECRET`)
-and returns unique `install_id` counts for
+`GET /api/cli-events/funnel` requires a Bearer token: prefer `MCP_ADMIN_TOKEN`,
+otherwise `MCP_KEY_SECRET`. It returns unique `install_id` counts for
 `first_start` > `gated` > `registered` > `tool_used`. Optional query
 `since=` is a finite unix timestamp or ISO-8601 datetime (`nan` / `inf` /
-out-of-range → 400).
+out-of-range / more than one day in the future → 400).
 
 ```bash
 MCP_ADMIN_TOKEN=… aws-diagnostics-mcp funnel-report

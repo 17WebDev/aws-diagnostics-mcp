@@ -7,13 +7,14 @@ process keeps a capped in-memory ring buffer (lost on restart/deploy).
 Writes never block the request path: ``record_cli_event`` enqueues and returns
 immediately; a background worker drains the queue with short DB timeouts.
 During a DB outage, events stay in a bounded memory buffer and flush when the
-DB recovers.
+DB recovers. Graceful shutdown drains the queue with a bounded wait.
 
 Never stores email, company, AWS data, or tokens.
 """
 
 from __future__ import annotations
 
+import atexit
 import logging
 import math
 import os
@@ -43,8 +44,9 @@ _CLI_EVENT_STAGES_MAX = 100_000
 
 CONNECT_TIMEOUT_SECONDS = 3.0
 STATEMENT_TIMEOUT_MS = 2000
-# Stable lock id for schema creation (avoid concurrent CREATE races).
-_SCHEMA_ADVISORY_LOCK_KEY = 0xA45D_1467_C11E_0001
+SHUTDOWN_FLUSH_SECONDS = 5.0
+# Must fit in signed int64 (pg_advisory_lock(bigint)).
+_SCHEMA_ADVISORY_LOCK_KEY = 0x0A45_D146_7C11_E001  # 740227814431776769
 
 _cli_event_stages: Any = None
 # Ring buffer: memory-only store and/or durable outage fallback.
@@ -58,6 +60,7 @@ _worker_lock = threading.Lock()
 _worker_thread: threading.Thread | None = None
 _worker_wake = threading.Event()
 _worker_stop = threading.Event()
+_atexit_registered = False
 
 # Last known DB health (exposed via /health). Cleared on successful ops.
 _db_health_lock = threading.Lock()
@@ -152,7 +155,8 @@ def reset_cli_event_store_for_tests() -> None:
 def parse_since(raw: str | None) -> float | None:
     """Parse ``since`` as unix seconds or ISO-8601. None means no filter.
 
-    Rejects NaN, Infinity, and out-of-range timestamps with ``ValueError``.
+    Rejects NaN, Infinity, out-of-range, and timestamps more than one day in
+    the future with ``ValueError``.
     """
     text = (raw or "").strip()
     if not text:
@@ -179,13 +183,7 @@ def parse_since(raw: str | None) -> float | None:
         except ValueError:
             pass
         else:
-            if not math.isfinite(value):
-                raise ValueError(
-                    "since must be a finite unix timestamp or ISO-8601 datetime."
-                )
-            if value < 0 or value > 1_000_000_000_000:
-                raise ValueError("since is out of range.")
-            return float(value)
+            return _validate_since_timestamp(value)
 
     iso = text.replace("Z", "+00:00")
     try:
@@ -194,10 +192,18 @@ def parse_since(raw: str | None) -> float | None:
         raise ValueError("since must be a unix timestamp or ISO-8601 datetime.") from exc
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    ts = parsed.timestamp()
-    if not math.isfinite(ts) or ts < 0 or ts > 1_000_000_000_000:
+    return _validate_since_timestamp(parsed.timestamp())
+
+
+def _validate_since_timestamp(value: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError("since must be a finite unix timestamp or ISO-8601 datetime.")
+    if value < 0 or value > 1_000_000_000_000:
         raise ValueError("since is out of range.")
-    return ts
+    # More than one day ahead of "now" is almost certainly a client mistake.
+    if value > time.time() + 86_400:
+        raise ValueError("since cannot be more than one day in the future.")
+    return float(value)
 
 
 def _memory_record(record: dict[str, Any]) -> None:
@@ -214,38 +220,60 @@ def _memory_record(record: dict[str, Any]) -> None:
         store[install_id] = frozenset(existing)
 
 
-def _memory_counts(*, since: float | None = None) -> dict[str, Any]:
+def _counts_from_rows(rows: list[dict[str, Any]], *, since: float) -> dict[str, Any]:
     counts = {stage: 0 for stage in FUNNEL_STAGES}
     seen: dict[str, set[str]] = {}
-    with _cli_event_stages_lock:
-        if since is None:
-            store = _cli_event_stages_store()
-            for install_id, stages in store.items():
-                seen[str(install_id)] = set(stages)
-        else:
-            for row in _cli_event_memory_rows:
-                if float(row.get("timestamp") or 0) < since:
-                    continue
-                stage = _FUNNEL_STAGE_FOR_EVENT.get(str(row.get("event") or ""))
-                install_id = str(row.get("install_id") or "")
-                if not install_id:
-                    continue
-                bucket = seen.setdefault(install_id, set())
-                if stage:
-                    bucket.add(stage)
-        for stages in seen.values():
-            for stage in stages:
-                if stage in counts:
-                    counts[stage] += 1
-        installs = len(seen)
+    for row in rows:
+        if float(row.get("timestamp") or 0) < since:
+            continue
+        stage = _FUNNEL_STAGE_FOR_EVENT.get(str(row.get("event") or ""))
+        install_id = str(row.get("install_id") or "")
+        if not install_id:
+            continue
+        bucket = seen.setdefault(install_id, set())
+        if stage:
+            bucket.add(stage)
+    for stages in seen.values():
+        for stage in stages:
+            if stage in counts:
+                counts[stage] += 1
     return {
         "ok": True,
-        "installs": installs,
+        "installs": len(seen),
         "funnel": counts,
         "stages": list(FUNNEL_STAGES),
-        "since": since,
+        "since": None if since == 0.0 else since,
         "storage": "memory",
     }
+
+
+def _memory_counts(*, since: float | None = None) -> dict[str, Any]:
+    """Count from the ring buffer.
+
+    ``since=None`` matches ``since=0`` so default reports include every buffered
+    row (important during a Postgres outage when the stage LRU was never filled).
+    """
+    effective = 0.0 if since is None else float(since)
+    with _cli_event_stages_lock:
+        rows = [dict(row) for row in _cli_event_memory_rows]
+    report = _counts_from_rows(rows, since=effective)
+    report["since"] = since
+    return report
+
+
+def _merge_funnel_reports(primary: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    """Union distinct install coverage from two funnel snapshots (best-effort)."""
+    # Without per-install sets we can only take the max per stage / installs.
+    # That under-counts when the same install is only in one side, but never
+    # under-counts relative to either side alone — enough for the lag window.
+    merged = dict(primary)
+    funnel = dict(primary.get("funnel") or {})
+    extra_funnel = extra.get("funnel") or {}
+    for stage in FUNNEL_STAGES:
+        funnel[stage] = max(int(funnel.get(stage) or 0), int(extra_funnel.get(stage) or 0))
+    merged["funnel"] = funnel
+    merged["installs"] = max(int(primary.get("installs") or 0), int(extra.get("installs") or 0))
+    return merged
 
 
 def _connect():
@@ -262,15 +290,19 @@ def _connect():
     # Render internal URLs often omit sslmode; require TLS on public hosts.
     kwargs: dict[str, Any] = {
         "connect_timeout": int(CONNECT_TIMEOUT_SECONDS),
+        # Bound statement runtime via libpq options (SET ... %s is invalid SQL).
+        "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
     }
     if "sslmode=" not in url and parsed.hostname not in {None, "localhost", "127.0.0.1"}:
         kwargs["sslmode"] = "require"
-    # Bound statement runtime so a stuck query cannot freeze the process.
-    kwargs["options"] = f"-c statement_timeout={STATEMENT_TIMEOUT_MS}"
     conn = psycopg.connect(url, **kwargs)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET statement_timeout TO %s", (STATEMENT_TIMEOUT_MS,))
+            # Reinforce timeout with a parameterized GUC setter (valid SQL).
+            cur.execute(
+                "SELECT set_config('statement_timeout', %s, false)",
+                (str(STATEMENT_TIMEOUT_MS),),
+            )
         conn.commit()
     except Exception:
         try:
@@ -388,9 +420,41 @@ def _postgres_counts(*, since: float | None = None) -> dict[str, Any]:
     }
 
 
+def _is_permanent_row_error(exc: BaseException) -> bool:
+    """True when retrying the same row cannot succeed (bad data, not outage)."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    markers = (
+        "nul",
+        "null character",
+        "invalid byte",
+        "unsupported unicode",
+        "character encoding",
+        "string contains null",
+        "unsupported unicode escape",
+    )
+    return any(marker in text for marker in markers)
+
+
+def _pop_pending(record: dict[str, Any]) -> None:
+    with _cli_event_stages_lock:
+        if _pending_writes and _pending_writes[0] is record:
+            _pending_writes.popleft()
+            return
+        if _pending_writes and _pending_writes[0] == record:
+            _pending_writes.popleft()
+            return
+        try:
+            _pending_writes.remove(record)
+        except ValueError:
+            pass
+
+
 def _ensure_worker() -> None:
-    global _worker_thread
+    global _worker_thread, _atexit_registered
     with _worker_lock:
+        if not _atexit_registered:
+            atexit.register(_atexit_flush)
+            _atexit_registered = True
         if _worker_thread is not None and _worker_thread.is_alive():
             return
         _worker_stop.clear()
@@ -403,7 +467,7 @@ def _ensure_worker() -> None:
 
 
 def _worker_loop() -> None:
-    """Drain ``_pending_writes`` with short DB timeouts; re-queue on failure."""
+    """Drain ``_pending_writes`` with short DB timeouts; drop permanent bad rows."""
     while not _worker_stop.is_set():
         _worker_wake.wait(timeout=1.0)
         _worker_wake.clear()
@@ -411,43 +475,89 @@ def _worker_loop() -> None:
             break
         if not using_postgres():
             continue
-        while True:
-            with _cli_event_stages_lock:
-                if not _pending_writes:
-                    break
-                record = _pending_writes[0]
-            try:
-                ensure_schema()
-                with _connect() as conn:
-                    _postgres_insert_one(conn, record)
-                with _cli_event_stages_lock:
-                    if _pending_writes and _pending_writes[0] is record:
-                        _pending_writes.popleft()
-                    elif _pending_writes and _pending_writes[0] == record:
-                        _pending_writes.popleft()
-                    else:
-                        try:
-                            _pending_writes.remove(record)
-                        except ValueError:
-                            pass
-                _clear_db_error()
-            except Exception as exc:  # noqa: BLE001 — keep buffering; retry later
+        _drain_pending_once(stop_on_transient=True)
+
+
+def _drain_pending_once(*, stop_on_transient: bool) -> None:
+    """Process queued rows. Permanent errors drop the row; transient may stop."""
+    while True:
+        with _cli_event_stages_lock:
+            if not _pending_writes:
+                return
+            record = _pending_writes[0]
+        try:
+            ensure_schema()
+            with _connect() as conn:
+                _postgres_insert_one(conn, record)
+            _pop_pending(record)
+            _clear_db_error()
+        except Exception as exc:  # noqa: BLE001
+            if _is_permanent_row_error(exc):
+                logger.error(
+                    "cli_event dropping unsavable row install_id=%s event=%s: %s",
+                    record.get("install_id"),
+                    record.get("event"),
+                    type(exc).__name__,
+                )
+                _pop_pending(record)
                 _set_db_error(exc)
-                # Back off briefly so a wedged DB cannot spin the worker.
+                continue
+            _set_db_error(exc)
+            if stop_on_transient:
+                # Back off so a wedged DB cannot spin the worker.
                 _worker_stop.wait(0.5)
-                break
+                return
+            # Shutdown flush: leave remaining rows and stop.
+            return
 
 
-def flush_pending_writes_for_tests(timeout: float = 2.0) -> None:
-    """Block until the write queue drains or timeout (tests only)."""
-    deadline = time.time() + timeout
+def flush_pending_writes(*, timeout: float = SHUTDOWN_FLUSH_SECONDS) -> int:
+    """Block until the write queue drains or ``timeout`` elapses.
+
+    Returns the number of rows still pending when the wait ends.
+    """
+    if not using_postgres():
+        with _cli_event_stages_lock:
+            return len(_pending_writes)
+    _ensure_worker()
+    deadline = time.time() + max(0.0, timeout)
     _worker_wake.set()
     while time.time() < deadline:
         with _cli_event_stages_lock:
             if not _pending_writes:
-                return
+                return 0
         _worker_wake.set()
+        # Also drain inline so shutdown does not depend solely on the thread.
+        _drain_pending_once(stop_on_transient=False)
+        with _cli_event_stages_lock:
+            if not _pending_writes:
+                return 0
         time.sleep(0.02)
+    with _cli_event_stages_lock:
+        return len(_pending_writes)
+
+
+def flush_pending_writes_for_tests(timeout: float = 2.0) -> None:
+    """Block until the write queue drains or timeout (tests only)."""
+    flush_pending_writes(timeout=timeout)
+
+
+def shutdown_cli_event_writer(*, timeout: float = SHUTDOWN_FLUSH_SECONDS) -> int:
+    """Flush queued writes then stop the background worker."""
+    remaining = flush_pending_writes(timeout=timeout)
+    _worker_stop.set()
+    _worker_wake.set()
+    thread = _worker_thread
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=min(2.0, timeout))
+    return remaining
+
+
+def _atexit_flush() -> None:
+    try:
+        shutdown_cli_event_writer(timeout=SHUTDOWN_FLUSH_SECONDS)
+    except Exception:  # noqa: BLE001 — never raise from atexit
+        logger.exception("cli_event atexit flush failed")
 
 
 def record_cli_event(payload: dict[str, str], *, timestamp: float | None = None) -> dict[str, Any]:
@@ -468,7 +578,7 @@ def record_cli_event(payload: dict[str, str], *, timestamp: float | None = None)
     }
     if using_postgres():
         with _cli_event_stages_lock:
-            # Outage / lag buffer only — not a full durable replica in memory.
+            # Outage / lag buffer — also feeds default funnel during outage.
             _cli_event_memory_rows.append(dict(record))
             _pending_writes.append(dict(record))
         _ensure_worker()
@@ -480,15 +590,26 @@ def record_cli_event(payload: dict[str, str], *, timestamp: float | None = None)
 
 
 def funnel_counts_by_install(*, since: float | None = None) -> dict[str, Any]:
-    """Unique install_id counts per funnel stage."""
+    """Unique install_id counts per funnel stage.
+
+    Default (``since=None``) includes every buffered in-memory row, matching
+    ``since=0``. When Postgres is healthy, SQL aggregates are merged with the
+    pending buffer so unflushed events still appear.
+    """
     if using_postgres():
+        buffered = _memory_counts(since=since)
         try:
             report = _postgres_counts(since=since)
             _clear_db_error()
+            # Include not-yet-flushed rows in the default/lag window.
+            with _cli_event_stages_lock:
+                pending = len(_pending_writes)
+            if pending:
+                report = _merge_funnel_reports(report, buffered)
+                report["storage"] = "postgres+buffer"
             return report
         except Exception as exc:  # noqa: BLE001
             _set_db_error(exc)
-            report = _memory_counts(since=since)
-            report["storage"] = "memory_fallback"
-            return report
+            buffered["storage"] = "memory_fallback"
+            return buffered
     return _memory_counts(since=since)
