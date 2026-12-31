@@ -570,11 +570,16 @@ def test_inventory_paginates_vpcs(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_pagination_cap_named_in_markdown_and_pdf(tmp_path) -> None:
     from aws_diagnostics_mcp.present import _incomplete_scan_message, _pagination_cap_labels
     from aws_diagnostics_mcp.tools.report_pdf import _incomplete_scan_plain
+    from aws_diagnostics_mcp.untrusted import sanitize_error_text
 
     errs = [
         "us-east-1 ec2:DescribeSnapshots: results truncated at pagination cap (1 pages / 1 items); scan incomplete"
     ]
     assert _pagination_cap_labels(errs) == ["us-east-1 ec2:DescribeSnapshots"]
+    # Sanitized (untrusted:-prefixed) errors must still name the real API/region.
+    assert _pagination_cap_labels([sanitize_error_text(errs[0])]) == [
+        "us-east-1 ec2:DescribeSnapshots"
+    ]
     msg = _incomplete_scan_message({"errors": errs, "errors_total": 1})
     assert msg is not None
     assert "Pagination cap hit for us-east-1 ec2:DescribeSnapshots" in msg

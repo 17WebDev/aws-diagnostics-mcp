@@ -26,6 +26,16 @@ def _is_open_to_world(perm: dict[str, Any]) -> bool:
     )
 
 
+def _open_world_sources(perm: dict[str, Any]) -> str:
+    """Human-readable open-to-world CIDR sources (IPv4 and/or IPv6)."""
+    sources: list[str] = []
+    if any(r.get("CidrIp") == "0.0.0.0/0" for r in perm.get("IpRanges", [])):
+        sources.append("0.0.0.0/0")
+    if any(r.get("CidrIpv6") == "::/0" for r in perm.get("Ipv6Ranges", [])):
+        sources.append("::/0")
+    return " and ".join(sources) if sources else "0.0.0.0/0"
+
+
 def _protocol_kind(perm: dict[str, Any]) -> str:
     """Classify IpProtocol: all | icmp | icmpv6 | ports."""
     proto = str(perm.get("IpProtocol") or "").lower()
@@ -246,10 +256,11 @@ def security_scanner() -> dict[str, Any]:
             else:
                 # ICMP/ICMPv6, real TCP/UDP port 0, or other non-sensitive ports
                 sev = Severity.MEDIUM
+            open_src = _open_world_sources(perm)
             findings.append(Finding(
                 id=f"sec-sg-open-{sg['region']}-{sanitize_id_component(sg['id'])}-{perm.get('FromPort', 'all')}", tool="security_scanner",
                 category="network_exposure", severity=sev,
-                title=f"Security group {sg_id} ({sg_name}) open to 0.0.0.0/0 on {port_desc}",
+                title=f"Security group {sg_id} ({sg_name}) open to {open_src} on {port_desc}",
                 resource=sg_id, region=sg["region"],
                 recommendation="Restrict inbound rules to known IP ranges, or use a VPN / SSM Session Manager.",
             ))

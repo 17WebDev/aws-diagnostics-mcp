@@ -15,6 +15,7 @@ from .untrusted import (
     sanitize_error_list,
     sanitize_error_text,
     sanitize_finding_fields,
+    strip_untrusted_markers_for_display,
 )
 
 # Keep structured payloads well under host limits; never embed base64 PDFs.
@@ -70,32 +71,23 @@ def _savings_display_line(
 ) -> str:
     """Format estimated savings for Markdown (unavailable / at least / exact)."""
     status = (savings_status or "").lower()
+    covers_suffix = f"; covers {zero_context}" if zero_context else ""
     if monthly is None and annual is None:
         base = (
             "Estimated savings: **unavailable** "
-            "(one or more savings checks could not run)"
+            f"(one or more savings checks could not run{covers_suffix})"
         )
     elif status == "partial" and monthly is not None:
         base = (
             f"Estimated savings: **at least {_fmt_usd(monthly)}/mo** "
             f"(**at least {_fmt_usd(annual if annual is not None else round(float(monthly) * 12, 2))}/yr**; "
-            "partial — some savings checks could not run)"
+            f"partial — some savings checks could not run{covers_suffix})"
         )
     else:
-        try:
-            m = float(monthly) if monthly is not None else 0.0
-        except (TypeError, ValueError):
-            m = 0.0
-        if m == 0.0 and zero_context:
-            base = (
-                f"Estimated savings: **{_fmt_usd(monthly)}/mo** "
-                f"(**{_fmt_usd(annual)}/yr**; covers {zero_context})"
-            )
-        else:
-            base = (
-                f"Estimated savings: **{_fmt_usd(monthly)}/mo** "
-                f"(**{_fmt_usd(annual)}/yr**)"
-            )
+        base = (
+            f"Estimated savings: **{_fmt_usd(monthly)}/mo** "
+            f"(**{_fmt_usd(annual)}/yr**{covers_suffix})"
+        )
     try:
         upper = float(upper_estimate_monthly) if upper_estimate_monthly is not None else 0.0
     except (TypeError, ValueError):
@@ -115,6 +107,22 @@ def _fmt_pct(value: Any) -> str:
         return "n/a"
     sign = "+" if n > 0 else ""
     return f"{sign}{n:.1f}%"
+
+
+def _fmt_commitment_metric(pct: Any, status: str | None) -> str:
+    """Format RI/SP coverage or utilization for Markdown.
+
+    ``not applicable`` when there is no eligible usage / no reservations;
+    ``unavailable`` when the check failed or data is missing; otherwise the pct.
+    """
+    st = (status or "").lower()
+    if st in {"no_eligible_usage", "no_reservations"}:
+        return "not applicable"
+    if pct is not None:
+        return _fmt_pct(pct)
+    if st == "applicable":
+        return _fmt_pct(pct)
+    return "unavailable"
 
 
 def _escape_md(text: Any) -> str:
@@ -152,23 +160,27 @@ def _pagination_cap_labels(errors: list[Any]) -> list[str]:
 
     Matches both shared ``paginate()`` notices and Compute Optimizer's
     ``truncated at pagination cap after N pages`` wording.
+
+    Sanitized errors are prefixed with ``untrusted:``; peel that marker and
+    match region + ``service:Action`` (Action starts with an uppercase letter)
+    so labels stay ``us-east-1 ec2:DescribeSnapshots``, not ``untrusted:us``.
     """
     import re
 
     labels: list[str] = []
     seen: set[str] = set()
+    # Region like us-east-1 / ap-southeast-2, then service:PascalCaseAction.
+    label_re = re.compile(
+        r"((?:[a-z]{2}(?:-[a-z0-9]+)+-\d+\s+)?[a-z0-9-]+:[A-Z][A-Za-z0-9]+)"
+    )
     for e in errors:
-        text = str(e or "")
+        text = strip_untrusted_markers_for_display(str(e or ""))
         lower = text.lower()
         if "truncated" not in lower:
             continue
         if "pagination" not in lower and "pagination cap" not in lower:
             continue
-        # Prefer "region service:Action" then fall back to service:Action.
-        m = re.search(
-            r"((?:[a-z0-9-]+\s+)?[a-z0-9-]+:[A-Za-z0-9]+)",
-            text,
-        )
+        m = label_re.search(text)
         if not m:
             continue
         label = m.group(1).strip()
@@ -782,8 +794,10 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             f"old snapshots: **{_fmt_waste(waste.get('old_snapshots'), wst.get('old_snapshots'))}** · "
             f"idle LBs: **{_fmt_waste(waste.get('idle_load_balancers'), wst.get('idle_load_balancers'))}**  ",
             (
-                f"RI coverage: **{_fmt_pct(commitment['reservation_coverage_pct']) if commitment.get('reservation_coverage_pct') is not None else 'unavailable'}** · "
-                f"SP coverage: **{_fmt_pct(commitment['savings_plans_coverage_pct']) if commitment.get('savings_plans_coverage_pct') is not None else 'unavailable'}**"
+                f"RI coverage: **{_fmt_commitment_metric(commitment.get('reservation_coverage_pct'), commitment.get('reservation_coverage_status'))}** · "
+                f"RI utilization: **{_fmt_commitment_metric(commitment.get('reservation_utilization_pct'), commitment.get('reservation_utilization_status'))}** · "
+                f"SP coverage: **{_fmt_commitment_metric(commitment.get('savings_plans_coverage_pct'), commitment.get('savings_plans_coverage_status'))}** · "
+                f"SP utilization: **{_fmt_commitment_metric(commitment.get('savings_plans_utilization_pct'), commitment.get('savings_plans_utilization_status'))}**"
             ),
             "",
         ]

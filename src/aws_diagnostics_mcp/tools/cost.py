@@ -93,13 +93,15 @@ _RDS_FAMILY_SMALLEST_SIZE: dict[str, str] = {
     "r6gd": "large",
     "r6i": "large",
     "r6id": "large",
-    # AWS Support matrix: r6idn / r6in start at xlarge (no .large class).
+    # AWS Support matrix: r6idn starts at xlarge (no .large). r6in has .large, but
+    # keep xlarge as the practical floor (no downsizing advice at .xlarge) per product.
     "r6idn": "xlarge",
     "r6in": "xlarge",
     "r7g": "large",
     "r7i": "large",
     "r8a": "large",
     "r8g": "large",
+    # AWS Support matrix (2026-12): r8gd lists large→48xlarge; 12xlarge is not the floor.
     "r8gd": "large",
     "r8i": "large",
     "r8id": "large",
@@ -118,6 +120,24 @@ _RDS_FAMILY_SMALLEST_SIZE: dict[str, str] = {
 _RDS_FLOOR_SIZES = frozenset({
     "nano", "micro", "small", "medium", "large", "xlarge", "2xlarge", "16xlarge",
 })
+
+# Recognised RDS size tokens, including metal / 10xlarge / 96xlarge variants.
+_RDS_SIZE_TOKENS = frozenset({
+    "nano", "micro", "small", "medium", "large", "xlarge",
+    "2xlarge", "3xlarge", "4xlarge", "6xlarge", "8xlarge", "10xlarge",
+    "12xlarge", "16xlarge", "24xlarge", "32xlarge", "48xlarge", "96xlarge",
+    "metal", "metal-24xl", "metal-48xl", "metal-96xl",
+})
+
+# Relative size order within a family (higher = larger). Metal variants rank above
+# the largest standard size so a smaller class in the family still exists.
+_RDS_SIZE_RANK = {
+    "nano": 0, "micro": 1, "small": 2, "medium": 3, "large": 4,
+    "xlarge": 5, "2xlarge": 6, "3xlarge": 6, "4xlarge": 7, "6xlarge": 7,
+    "8xlarge": 8, "10xlarge": 8, "12xlarge": 9, "16xlarge": 10, "24xlarge": 11,
+    "32xlarge": 12, "48xlarge": 13, "96xlarge": 14,
+    "metal": 15, "metal-24xl": 15, "metal-48xl": 16, "metal-96xl": 17,
+}
 
 # Inventory API checks that feed cost_analyzer savings / downsizing advice.
 SAVINGS_INVENTORY_CHECKS = frozenset({
@@ -175,20 +195,9 @@ def _is_smallest_practical_rds_class(class_name: Any) -> bool:
     # db.<family>.<size>[.tpcN.memNx…] — family may include a metal suffix marker.
     family = parts[0].split("-", 1)[0]
     size = parts[1]
-    if not family or not size or size not in {
-        "nano", "micro", "small", "medium", "large", "xlarge",
-        "2xlarge", "3xlarge", "4xlarge", "6xlarge", "8xlarge",
-        "12xlarge", "16xlarge", "24xlarge", "32xlarge", "48xlarge",
-    }:
+    if not family or not size or size not in _RDS_SIZE_TOKENS:
         # Unrecognised size token — skip rather than guess.
         return True
-    # Size order for "at or below floor" comparisons within a family.
-    _SIZE_RANK = {
-        "nano": 0, "micro": 1, "small": 2, "medium": 3, "large": 4,
-        "xlarge": 5, "2xlarge": 6, "3xlarge": 6, "4xlarge": 7, "6xlarge": 7,
-        "8xlarge": 8, "12xlarge": 9, "16xlarge": 10, "24xlarge": 11,
-        "32xlarge": 12, "48xlarge": 13,
-    }
     smallest = _RDS_FAMILY_SMALLEST_SIZE.get(family)
     if smallest is None:
         # Unknown family: never invent downsizing advice.
@@ -196,8 +205,8 @@ def _is_smallest_practical_rds_class(class_name: Any) -> bool:
     if size == smallest:
         return True
     # Anything at or below the documented floor (e.g. fictional nano under micro).
-    s_rank = _SIZE_RANK.get(size)
-    f_rank = _SIZE_RANK.get(smallest)
+    s_rank = _RDS_SIZE_RANK.get(size)
+    f_rank = _RDS_SIZE_RANK.get(smallest)
     if s_rank is not None and f_rank is not None and s_rank <= f_rank:
         return True
     return False

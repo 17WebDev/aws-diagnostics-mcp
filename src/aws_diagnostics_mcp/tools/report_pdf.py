@@ -102,6 +102,18 @@ def _money(v: float | None, decimals: int = 0) -> str:
     return f"{sign}${abs(v):,.{decimals}f}"
 
 
+def _money_compact(v: float | None) -> str:
+    """Format money for tight KPI subtitles: cents when |v| < 1 so $0.40 ≠ $0."""
+    if v is None:
+        return "n/a"
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return "n/a"
+    decimals = 2 if abs(n) < 1 else 0
+    return _money(n, decimals)
+
+
 def _fmt_date(iso: str | None) -> str:
     if not iso:
         return "n/a"
@@ -180,7 +192,7 @@ def _make_flowables():
     F = _fonts()
 
     class KPICards(Flowable):
-        def __init__(self, cards: list[dict[str, str]], height: float = 88):
+        def __init__(self, cards: list[dict[str, str]], height: float = 102):
             super().__init__()
             self.cards = cards
             self.height = height
@@ -213,9 +225,18 @@ def _make_flowables():
                 c.setFont(F["b"], size)
                 c.drawString(x + 12, h - 57, card["value"])
                 c.setFillColor(_hex(MUTED))
-                c.setFont(F["r"], 7.0)
-                for j, ln in enumerate(_wrap(card.get("sub", ""), F["r"], 7.0, w - 22)[:2]):
-                    c.drawString(x + 12, 18 - j * 9, ln)
+                # Shrink subtitle font until the full text fits in up to 3 lines.
+                sub = card.get("sub", "") or ""
+                sub_size = 7.0
+                lines: list[str] = []
+                while sub_size >= 5.5:
+                    lines = _wrap(sub, F["r"], sub_size, w - 22)
+                    if len(lines) <= 3:
+                        break
+                    sub_size -= 0.4
+                c.setFont(F["r"], sub_size)
+                for j, ln in enumerate(lines[:3]):
+                    c.drawString(x + 12, 28 - j * (sub_size + 2.2), ln)
 
     class SeverityBreakdown(Flowable):
         def __init__(self, counts: dict[str, int], height: float = 50):
@@ -798,20 +819,20 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
         sav_val = "unavailable"
         sav_sub = "One or more savings checks could not run"
     elif savings_status == "partial" and monthly_sav is not None:
-        sav_val = f"at least {_money(float(monthly_sav), 0)}/mo"
+        sav_val = f"at least {_money_compact(float(monthly_sav))}/mo"
         ann = annual_sav if annual_sav is not None else round(float(monthly_sav) * 12, 2)
-        sav_sub = f"at least {_money(float(ann), 0)} per year (partial scan)"
+        sav_sub = f"at least {_money_compact(float(ann))}/yr (partial)"
     else:
         m = float(monthly_sav or 0.0)
-        sav_val = f"{_money(m, 0)}/mo"
+        sav_val = f"{_money_compact(m)}/mo"
         sav_sub = (
-            f"{_money(float(annual_sav if annual_sav is not None else m * 12), 0)} per year"
+            f"{_money_compact(float(annual_sav if annual_sav is not None else m * 12))}/yr"
             if m
             else "No priced savings identified"
         )
     if upper_sav > 0:
         sav_sub = (sav_sub + "; " if sav_sub else "") + (
-            f"up to {_money(upper_sav, 0)}/mo upper estimate (old snapshots, separate)"
+            f"up to {_money_compact(upper_sav)}/mo upper estimate (old snapshots, separate)"
         )
     cards = [
         {"label": "Total findings", "value": str(total),
