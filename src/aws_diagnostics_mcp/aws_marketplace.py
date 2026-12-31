@@ -436,7 +436,7 @@ def render_fallback_page() -> str:
     <h1>AWS Marketplace SaaS onboarding</h1>
     <p>This URL is the fulfillment endpoint for AWS Marketplace SaaS subscribers.
       It is opened automatically after you subscribe in AWS Marketplace and is not meant to be visited directly.</p>
-    <p>To get a personalized hosted MCP URL without Marketplace, continue on our main onboarding page.</p>
+    <p>To connect without Marketplace, continue on our main onboarding page and sign in with your email and company.</p>
     <p><a href="{onboard}">Go to AWS Diagnostics MCP onboarding</a></p>
   </main>
 </body>
@@ -563,7 +563,7 @@ def render_onboarding_page(
   <main class="card">
     <div class="brand">OneSeven Tech</div>
     <h1>Finish Marketplace onboarding</h1>
-    <p class="sub">Your AWS Marketplace subscription was verified. Enter your work email and company to receive a personalized hosted MCP URL.</p>
+    <p class="sub">Your AWS Marketplace subscription was verified. Enter your work email and company to get the hosted MCP URL and sign-in instructions.</p>
     {err_html}
     <form method="post" action="/aws-marketplace/fulfillment" autocomplete="on">
       <input type="hidden" name="{html_escape(MARKETPLACE_CONTEXT_FIELD)}" value="{html_escape(marketplace_context)}" />
@@ -577,7 +577,7 @@ def render_onboarding_page(
         <input id="{html_escape(OUTREACH_OPT_IN_FIELD)}" name="{html_escape(OUTREACH_OPT_IN_FIELD)}" type="checkbox" value="1"{checked} />
         <span>I agree to be contacted by OneSeven Tech about AWS Diagnostics MCP and related products. (Optional — unchecked by default for AWS SCMP Buyer Data compliance.)</span>
       </label>
-      <button type="submit">Get my hosted MCP URL</button>
+      <button type="submit">Get hosted MCP URL</button>
     </form>
     <p class="footnote">By continuing you agree to OneSeven Tech’s
       <a href="https://www.oneseventech.com/privacy-policy" target="_blank" rel="noopener">Privacy Policy</a>
@@ -591,7 +591,7 @@ def render_onboarding_page(
 def render_success_page(*, mcp_url: str, claude_instructions: str, email: str) -> str:
     safe_url = html_escape(mcp_url)
     safe_instructions = html_escape(claude_instructions)
-    safe_email = html_escape(email)
+    _ = email  # kept for call-site compatibility; not shown (and never put in URLs)
     onboard = html_escape(ONBOARDING_PAGE)
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -623,7 +623,7 @@ def render_success_page(*, mcp_url: str, claude_instructions: str, email: str) -
   <main class="card">
     <div class="brand">OneSeven Tech</div>
     <h1>You are ready to connect</h1>
-    <p>Personalized hosted MCP URL for <strong>{safe_email}</strong>:</p>
+    <p>Hosted MCP URL (sign in with your email and company when your client prompts you):</p>
     <code>{safe_url}</code>
     <p>{safe_instructions}</p>
     <p><a href="{onboard}">Product page</a></p>

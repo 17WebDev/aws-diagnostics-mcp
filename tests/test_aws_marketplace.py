@@ -356,8 +356,12 @@ def test_onboarding_issues_mcp_url_and_forwards_lead(
     assert resp.status_code == 200
     html_body = resp.body.decode()
     assert "You are ready to connect" in html_body
-    assert "ost_" in html_body
-    assert "mcp.oneseventech.com/mcp?key=" in html_body
+    assert "mcp.oneseventech.com/mcp" in html_body
+    assert "mcp?key=" not in html_body
+    assert "ost_" not in html_body
+    assert "sign in" in html_body.lower()
+    assert "email" in html_body.lower() and "company" in html_body.lower()
+    assert "buyer@acme.example" not in html_body
     assert captured["lead"]["outreach_opt_in"] is False
     assert captured["lead"]["customer"].customer_identifier == "cust-abc"
     assert captured["lead"]["customer"].customer_aws_account_id == "123456789012"

@@ -263,10 +263,13 @@ def test_uvicorn_signup_routes_and_access_logs_are_private(uvicorn_proc) -> None
         issued = key_body["key"]
         assert issued.startswith("ost_")
         assert UV_EMAIL not in json.dumps(key_body) or "key" in key_body
-        # User-facing personalized URL still includes the key.
-        assert "key=" in key_body["mcp_url"]
+        # User-facing response uses the plain /mcp URL (no key in the link).
+        assert key_body["mcp_url"].endswith("/mcp")
+        assert "key=" not in key_body["mcp_url"]
+        assert issued not in key_body["mcp_url"]
+        assert issued not in key_body.get("claude_instructions", "")
 
-        # Personalized URL as access-log probe (query).
+        # Legacy personalized URL as access-log probe (query still accepted).
         client.post(f"{base}/mcp?key={issued}", content=b"{}")
         # Key embedded in path (and encoded forms).
         client.get(f"{base}/mcp/{issued}")
@@ -432,9 +435,11 @@ def test_uvicorn_signup_routes_and_access_logs_are_private(uvicorn_proc) -> None
             },
         )
         assert mp_ok.status_code == 200, mp_ok.text
-        # User-facing success page still shows email + personalized URL.
-        assert UV_EMAIL in mp_ok.text
-        assert "key=" in mp_ok.text or "ost_" in mp_ok.text
+        # User-facing success page shows the plain /mcp URL (no key/email).
+        assert "/mcp" in mp_ok.text
+        assert "key=" not in mp_ok.text
+        assert "ost_" not in mp_ok.text
+        assert UV_EMAIL not in mp_ok.text
 
         # Report 404 (token path must not leak into access logs).
         client.get(f"{base}/reports/{UV_KEY}.pdf")

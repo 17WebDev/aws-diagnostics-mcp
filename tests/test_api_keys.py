@@ -160,10 +160,15 @@ def test_successful_key_issuance_forwards_lead_and_returns_mcp_url(
     body = resp.json()
     assert body["ok"] is True
     assert body["key"].startswith("ost_")
-    assert body["mcp_url"].startswith("https://mcp.oneseventech.com/mcp?key=ost_")
-    assert body["key"] in body["mcp_url"]
+    assert body["mcp_url"] == "https://mcp.oneseventech.com/mcp"
+    assert "key=" not in body["mcp_url"]
+    assert body["key"] not in body["mcp_url"]
     assert "Settings -> Connectors" in body["claude_instructions"]
-    assert body["key"] in body["claude_instructions"]
+    assert body["mcp_url"] in body["claude_instructions"]
+    assert "sign in" in body["claude_instructions"].lower()
+    assert "email" in body["claude_instructions"].lower()
+    assert "company" in body["claude_instructions"].lower()
+    assert body["key"] not in body["claude_instructions"]
     assert body["lead_forwarded"] is True
     assert len(forwarded) == 1
     assert forwarded[0]["email"] == "platform@acme.io"
@@ -317,16 +322,21 @@ def test_api_keys_mounted_on_real_server(monkeypatch: pytest.MonkeyPatch) -> Non
         mcp._session_manager = None
 
 
-def test_extract_key_from_query_and_bearer() -> None:
+def test_extract_key_from_query_and_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
     class FakeReq:
         def __init__(self, key=None, auth=None):
             self.query_params = {"key": key} if key else {}
             self.headers = {"authorization": auth} if auth else {}
 
+    monkeypatch.delenv("MCP_ACCEPT_QUERY_KEYS", raising=False)
     assert keys.extract_key_from_request(FakeReq(key="ost_abc")) == "ost_abc"
     assert keys.extract_key_from_request(FakeReq(auth="Bearer ost_xyz")) == "ost_xyz"
     assert keys.extract_key_from_request(FakeReq(auth="Bearer other")) is None
     assert keys.extract_key_from_request(FakeReq()) is None
+
+    monkeypatch.setenv("MCP_ACCEPT_QUERY_KEYS", "false")
+    assert keys.extract_key_from_request(FakeReq(key="ost_abc")) is None
+    assert keys.extract_key_from_request(FakeReq(auth="Bearer ost_xyz")) == "ost_xyz"
 
 
 def test_tool_usage_log_never_includes_arguments(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:

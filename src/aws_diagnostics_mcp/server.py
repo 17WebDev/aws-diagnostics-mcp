@@ -20,11 +20,13 @@ CLI modes (see ``cli.parse_args``):
 
 ``/mcp`` requires a Bearer token by default in remote mode
 (``MCP_REMOTE_MODE`` / streamable-http). Set ``MCP_REQUIRE_OAUTH=false`` to
-keep directory reviews on an open ``/mcp``. Optional ``?key=ost_…`` /
-``Authorization: Bearer ost_…`` enables usage logging tied to the lead form
-signup. Signup and access logs never include keys, emails, company names, or
-URL query strings — only opaque event ids, routes, outcomes, and email domain
-type (company vs personal).
+keep directory reviews on an open ``/mcp``. New users get the plain ``/mcp``
+URL and sign in with email + company. Saved ``?key=ost_…`` links (and
+``Authorization: Bearer ost_…``) still attribute usage when present; set
+``MCP_ACCEPT_QUERY_KEYS=false`` later to ignore query keys. Signup and access
+logs never include keys, emails, company names, or URL query strings — only
+opaque event ids, routes, outcomes, and email domain type (company vs
+personal).
 """
 
 from __future__ import annotations
@@ -1169,8 +1171,14 @@ async def oauth_authorize(request: Request) -> Response:
     state = params.get("state")
     scope = params.get("scope")
     resource = params.get("resource")
-    email = params.get("email") or ""
-    company = params.get("company") or ""
+    # GET must not prefill email from the query string (avoids PII in Render
+    # request logs / shared links). POST form values still populate the fields.
+    if request.method == "GET":
+        email = ""
+        company = params.get("company") or ""
+    else:
+        email = params.get("email") or ""
+        company = params.get("company") or ""
 
     csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
     csrf_token = csrf_cookie if csrf_cookie else issue_csrf_token()
