@@ -420,14 +420,13 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
         result = present_tool_result(kind, raw if isinstance(raw, dict) else {"result": raw})
         if isinstance(raw, dict) and should_append_demo_register_note(kind=kind, data=raw):
             # Keep structuredContent valid; only extend the human-readable text.
+            # Preserve non-text blocks (e.g. EmbeddedResource PDF attachments).
             from mcp.types import TextContent
 
-            texts = [
-                c.text if isinstance(c, TextContent) else getattr(c, "text", "")
-                for c in (result.content or [])
-            ]
+            others = [c for c in (result.content or []) if not isinstance(c, TextContent)]
+            texts = [c.text for c in (result.content or []) if isinstance(c, TextContent)]
             combined = append_demo_register_note_text("\n".join(t for t in texts if t))
-            result.content = [TextContent(type="text", text=combined)]
+            result.content = [TextContent(type="text", text=combined), *others]
             if isinstance(result.structuredContent, dict):
                 result.structuredContent = {
                     **result.structuredContent,
@@ -470,6 +469,26 @@ mcp = FastMCP(
 def dashboard_app() -> str:
     """MCP Apps UI resource (text/html;profile=mcp-app)."""
     return load_dashboard_html()
+
+
+@mcp.resource(
+    "aws-diagnostics://reports/{name}",
+    name="aws-diagnostics-report-pdf",
+    title="AWS Diagnostics PDF report",
+    description="Generated local PDF report from report_generator (resources/read).",
+    mime_type="application/pdf",
+)
+def local_report_pdf(name: str) -> bytes:
+    """Serve a PDF previously produced by local ``report_generator``."""
+    from .tools.report import read_registered_report
+
+    data = read_registered_report(name)
+    if data is None:
+        raise ValueError(
+            f"Unknown or expired report resource: {name}. "
+            "Run report_generator again to create a new PDF."
+        )
+    return data
 
 
 for _fn in (

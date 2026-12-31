@@ -377,6 +377,101 @@ def send_lead(company: str, email: str, webhook_url: str | None = None) -> dict[
         return {"sent": False, "reason": f"Webhook failed ({type(exc).__name__})."}
 
 
+REPORT_DIR_ENV = "AWS_DIAGNOSTICS_REPORT_DIR"
+_DOWNLOADS_REPORT_SUBDIR = "AWS Diagnostics Reports"
+_HOME_REPORT_FALLBACK = "aws-diagnostics-reports"
+# Legacy tool default; treat as "use the local default folder", not cwd-relative.
+_LEGACY_OUTPUT_DEFAULT = "./reports"
+# Embed PDF blobs in tool results only under this size (Claude Desktop attachment).
+LOCAL_PDF_EMBED_MAX_BYTES = 4 * 1024 * 1024
+REPORT_RESOURCE_URI_PREFIX = "aws-diagnostics://reports/"
+
+# name → {"path": str|None, "data": bytes|None, "mime_type": str}
+_LOCAL_REPORT_REGISTRY: dict[str, dict[str, Any]] = {}
+
+
+def default_local_report_dir() -> Path:
+    """Local-mode default folder for report files (never cwd-relative).
+
+    Order: ``AWS_DIAGNOSTICS_REPORT_DIR`` → ``~/Downloads/AWS Diagnostics Reports``
+    when Downloads exists and is writable → ``~/aws-diagnostics-reports``.
+    """
+    override = (os.environ.get(REPORT_DIR_ENV) or "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    home = Path.home()
+    downloads = home / "Downloads"
+    preferred = downloads / _DOWNLOADS_REPORT_SUBDIR
+    try:
+        if downloads.is_dir() and os.access(downloads, os.W_OK):
+            return preferred.resolve()
+    except OSError:
+        pass
+    return (home / _HOME_REPORT_FALLBACK).resolve()
+
+
+def resolve_local_output_dir(output_dir: str | None = None) -> Path:
+    """Resolve a local ``output_dir`` without using the process working directory.
+
+    Relative paths (including the legacy ``./reports`` default) resolve against
+    :func:`default_local_report_dir`. Absolute and ``~`` paths expand normally.
+    """
+    base = default_local_report_dir()
+    raw = _LEGACY_OUTPUT_DEFAULT if output_dir is None else str(output_dir).strip()
+    if raw in {"", ".", _LEGACY_OUTPUT_DEFAULT, "reports"}:
+        return base
+    path = Path(raw).expanduser()
+    if path.is_absolute():
+        return path.resolve()
+    return (base / path).resolve()
+
+
+def register_local_report(
+    name: str,
+    *,
+    path: Path | str | None = None,
+    data: bytes | None = None,
+    mime_type: str = "application/pdf",
+) -> str:
+    """Remember a generated report for ``resources/read`` (local mode)."""
+    clean = str(name or "").strip().lstrip("/")
+    if not clean:
+        raise ValueError("report name required")
+    _LOCAL_REPORT_REGISTRY[clean] = {
+        "path": str(Path(path).resolve()) if path else None,
+        "data": data,
+        "mime_type": mime_type,
+    }
+    return f"{REPORT_RESOURCE_URI_PREFIX}{clean}"
+
+
+def read_registered_report(name: str) -> bytes | None:
+    """Return PDF/bytes for a registered local report, or None if missing."""
+    clean = str(name or "").strip().lstrip("/")
+    entry = _LOCAL_REPORT_REGISTRY.get(clean)
+    if not entry:
+        return None
+    data = entry.get("data")
+    if isinstance(data, (bytes, bytearray)) and data:
+        return bytes(data)
+    path = entry.get("path")
+    if path:
+        try:
+            return Path(path).read_bytes()
+        except OSError:
+            return None
+    return None
+
+
+def list_registered_report_names() -> list[str]:
+    return sorted(_LOCAL_REPORT_REGISTRY)
+
+
+def clear_registered_reports() -> None:
+    """Test helper: drop in-memory report registry entries."""
+    _LOCAL_REPORT_REGISTRY.clear()
+
+
 def _pdf_bytes(rep: dict[str, Any], link: str) -> bytes:
     """Render the branded PDF into memory (used for remote delivery)."""
     import tempfile
@@ -387,6 +482,38 @@ def _pdf_bytes(rep: dict[str, Any], link: str) -> bytes:
         return p.read_bytes()
 
 
+def _pdf_delivery_payload(
+    *,
+    filename: str,
+    pdf: bytes,
+    path: Path | None = None,
+    resource_uri: str | None = None,
+) -> dict[str, Any]:
+    """Build reports.pdf metadata; embed base64 only under the size cap."""
+    import base64
+
+    payload: dict[str, Any] = {
+        "filename": filename,
+        "mime_type": "application/pdf",
+        "size_bytes": len(pdf),
+    }
+    if path is not None:
+        payload["path"] = str(path)
+    if resource_uri:
+        payload["resource_uri"] = resource_uri
+    if len(pdf) <= LOCAL_PDF_EMBED_MAX_BYTES:
+        payload["base64"] = base64.b64encode(pdf).decode("ascii")
+        payload["embedded"] = True
+    else:
+        payload["embedded"] = False
+        payload["embed_skipped_reason"] = (
+            f"PDF is {len(pdf)} bytes; over the "
+            f"{LOCAL_PDF_EMBED_MAX_BYTES} byte embed cap — open the saved file path "
+            f"or read {resource_uri or 'the report resource'}."
+        )
+    return payload
+
+
 def report_generator(
     output_dir: str = "./reports",
     formats: list[str] | None = None,
@@ -395,12 +522,22 @@ def report_generator(
     opt_in_lead_capture: bool = False,
     return_pdf_base64: bool = False,
 ) -> dict[str, Any]:
-    """Compile findings into JSON, Markdown, and PDF reports saved locally.
+    """Compile findings into JSON, Markdown, and PDF reports.
 
-    In remote (hosted) mode nothing is written to the server's disk: the PDF is
-    returned as base64 plus a short-lived download link, and the JSON and
-    Markdown reports are returned inline. Set return_pdf_base64=True to also get
-    the base64 PDF when running locally.
+    **Local mode:** files are written under ``~/Downloads/AWS Diagnostics Reports``
+    by default (or ``~/aws-diagnostics-reports`` if Downloads is missing/unwritable).
+    Override with ``AWS_DIAGNOSTICS_REPORT_DIR``. Relative ``output_dir`` values
+    resolve against that default folder — never against the process working
+    directory (Claude Desktop may start the server with cwd ``/``). Absolute
+    paths are returned in ``files``. The PDF is also embedded in the MCP tool
+    result (and listed at ``aws-diagnostics://reports/...``) when under ~4 MB.
+    If the folder cannot be created or written, the report is still returned
+    inline (Markdown + PDF base64 when practical) with a clear error.
+
+    **Hosted/remote mode:** nothing is written to the server disk; the PDF is
+    returned as base64 plus a short-lived download link. Set
+    ``return_pdf_base64=True`` to also request the base64 PDF when running locally
+    (local mode embeds it automatically when under the size cap).
 
     Includes the OneSeven Tech "Review Your Findings" CTA. Lead capture is OFF by
     default; set opt_in_lead_capture=True with company and email to send only the
@@ -421,8 +558,12 @@ def report_generator(
     written: dict[str, str] = {}
     md = to_markdown(rep, link)
     pdf_error = None
+    output_error: str | None = None
+    resolved_output_dir: str | None = None
     remote = state.is_remote_mode()
     remote_delivery: dict[str, Any] = {}
+    inline_markdown = False
+    inline_json: dict[str, Any] | None = None
 
     if remote:
         if "json" in formats:
@@ -450,32 +591,70 @@ def report_generator(
             except Exception as exc:
                 pdf_error = f"PDF generation failed ({type(exc).__name__}); JSON/Markdown still returned."
     else:
-        out = Path(output_dir).expanduser()
-        out.mkdir(parents=True, exist_ok=True)
-        if "json" in formats:
-            p = out / f"aws-diagnostics-report-{stamp}.report.json"
-            p.write_text(json.dumps(rep, indent=2, default=str))
-            written["json"] = str(p.resolve())
-        if "markdown" in formats or "md" in formats:
-            p = out / f"aws-diagnostics-report-{stamp}.report.md"
-            p.write_text(md)
-            written["markdown"] = str(p.resolve())
-        if "pdf" in formats:
-            p = out / f"aws-diagnostics-report-{stamp}.report.pdf"
-            try:
-                to_pdf(rep, link, p)
-                written["pdf"] = str(p.resolve())
-                if return_pdf_base64:
-                    import base64
+        out_dir = resolve_local_output_dir(output_dir)
+        resolved_output_dir = str(out_dir)
+        pdf_name = f"aws-diagnostics-report-{stamp}.report.pdf"
+        json_name = f"aws-diagnostics-report-{stamp}.report.json"
+        md_name = f"aws-diagnostics-report-{stamp}.report.md"
+        pdf_bytes: bytes | None = None
 
-                    remote_delivery["pdf"] = {
-                        "filename": p.name,
-                        "mime_type": "application/pdf",
-                        "size_bytes": p.stat().st_size,
-                        "base64": base64.b64encode(p.read_bytes()).decode("ascii"),
-                    }
+        if "pdf" in formats:
+            try:
+                pdf_bytes = _pdf_bytes(rep, link)
             except Exception as exc:
-                pdf_error = f"PDF generation failed ({type(exc).__name__}); JSON/Markdown still written."
+                pdf_error = (
+                    f"PDF generation failed ({type(exc).__name__}); "
+                    "JSON/Markdown still returned when possible."
+                )
+
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if not os.access(out_dir, os.W_OK):
+                raise PermissionError(f"Directory is not writable: {out_dir}")
+            if "json" in formats:
+                p = out_dir / json_name
+                p.write_text(json.dumps(rep, indent=2, default=str))
+                written["json"] = str(p.resolve())
+            if "markdown" in formats or "md" in formats:
+                p = out_dir / md_name
+                p.write_text(md)
+                written["markdown"] = str(p.resolve())
+            if "pdf" in formats and pdf_bytes is not None:
+                p = out_dir / pdf_name
+                p.write_bytes(pdf_bytes)
+                written["pdf"] = str(p.resolve())
+        except OSError as exc:
+            output_error = (
+                f"Could not create or write report folder '{out_dir}': {exc}. "
+                f"Set {REPORT_DIR_ENV} to a writable directory, or create "
+                f"~/Downloads/{_DOWNLOADS_REPORT_SUBDIR}. "
+                "Returning the report inline instead."
+            )
+            inline_markdown = "markdown" in formats or "md" in formats
+            if "json" in formats:
+                inline_json = json.loads(json.dumps(rep, default=str))
+            if inline_markdown:
+                remote_delivery["markdown"] = md
+            if inline_json is not None:
+                remote_delivery["report_json"] = inline_json
+
+        if "pdf" in formats and pdf_bytes is not None:
+            pdf_path = Path(written["pdf"]) if written.get("pdf") else None
+            resource_uri = register_local_report(
+                pdf_name,
+                path=pdf_path,
+                data=pdf_bytes,
+            )
+            # Embed base64 under the size cap (saved or inline) for Claude attachments.
+            remote_delivery["pdf"] = _pdf_delivery_payload(
+                filename=pdf_name,
+                pdf=pdf_bytes,
+                path=pdf_path,
+                resource_uri=resource_uri,
+            )
+            if return_pdf_base64 and not remote_delivery["pdf"].get("base64"):
+                # Over-cap: path / resource_uri only — never force a multi-MB blob.
+                pass
 
     lead: dict[str, Any] = {"sent": False, "reason": "Lead capture not opted in."}
     if opt_in_lead_capture:
@@ -516,6 +695,12 @@ def report_generator(
         "lead_capture": lead,
         "markdown_preview": md[:4000],
     }
+    if not remote and resolved_output_dir:
+        out["output_dir"] = resolved_output_dir
+    if output_error:
+        out["output_error"] = output_error
+        out["delivery"] = "inline"
+        out["delivery_note"] = output_error
     if rep.get("demo_mode"):
         out["demo_mode"] = True
         out["demo_note"] = rep.get("demo_note") or "[DEMO] Sample AWS audit — no live credentials used."

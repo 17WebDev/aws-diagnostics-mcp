@@ -103,15 +103,14 @@ def _money(v: float | None, decimals: int = 0) -> str:
 
 
 def _money_compact(v: float | None) -> str:
-    """Format money for tight KPI subtitles: cents when |v| < 1 so $0.40 ≠ $0."""
+    """Format money for KPI values/subtitles with cents (so $14.60 never becomes $15)."""
     if v is None:
         return "n/a"
     try:
         n = float(v)
     except (TypeError, ValueError):
         return "n/a"
-    decimals = 2 if abs(n) < 1 else 0
-    return _money(n, decimals)
+    return _money(n, 2)
 
 
 def _fmt_date(iso: str | None) -> str:

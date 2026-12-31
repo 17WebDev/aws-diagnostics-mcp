@@ -155,11 +155,12 @@ def test_pagination_cap_labels_ignore_untrusted_prefix() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_money_compact_shows_cents_for_sub_dollar() -> None:
+def test_money_compact_always_shows_cents() -> None:
     assert _money_compact(0.4) == "$0.40"
     assert _money_compact(0.0) == "$0.00"
-    assert _money_compact(2.0) == "$2"
-    assert _money_compact(1234.0) == "$1,234"
+    assert _money_compact(2.0) == "$2.00"
+    assert _money_compact(14.60) == "$14.60"
+    assert _money_compact(1234.0) == "$1,234.00"
 
 
 def test_pdf_savings_card_subtitle_fits_full_upper_estimate(tmp_path: Path) -> None:

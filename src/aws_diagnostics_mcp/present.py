@@ -5,7 +5,13 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from mcp.types import CallToolResult, TextContent
+from mcp.types import (
+    BlobResourceContents,
+    CallToolResult,
+    EmbeddedResource,
+    ResourceLink,
+    TextContent,
+)
 
 from .ui import DASHBOARD_URI
 from .untrusted import (
@@ -346,15 +352,74 @@ def _pdf_info(data: dict[str, Any]) -> dict[str, Any] | None:
     files = data.get("files") if isinstance(data.get("files"), dict) else {}
     filename = None
     download_url = None
+    path = None
+    resource_uri = None
+    embedded = None
+    size_bytes = None
     if isinstance(pdf, dict):
         filename = pdf.get("filename")
         download_url = pdf.get("download_url")
-    if not filename and files.get("pdf"):
+        path = pdf.get("path")
+        resource_uri = pdf.get("resource_uri")
+        embedded = pdf.get("embedded")
+        size_bytes = pdf.get("size_bytes")
+    if not path and files.get("pdf"):
         path = str(files["pdf"])
-        filename = path.rsplit("/", 1)[-1]
-    if not filename and not download_url:
+    if not filename and path:
+        filename = str(path).rsplit("/", 1)[-1]
+    if not filename and not download_url and not path and not resource_uri:
         return None
-    return {"filename": filename, "download_url": download_url}
+    info: dict[str, Any] = {"filename": filename, "download_url": download_url}
+    if path:
+        info["path"] = path
+    if resource_uri:
+        info["resource_uri"] = resource_uri
+    if embedded is not None:
+        info["embedded"] = embedded
+    if size_bytes is not None:
+        info["size_bytes"] = size_bytes
+    return info
+
+
+def _report_pdf_content_blocks(data: dict[str, Any]) -> list[Any]:
+    """MCP EmbeddedResource / ResourceLink blocks for a local PDF attachment."""
+    reports = data.get("reports") if isinstance(data.get("reports"), dict) else {}
+    pdf = reports.get("pdf") if isinstance(reports, dict) else None
+    if not isinstance(pdf, dict):
+        return []
+    filename = str(pdf.get("filename") or "aws-diagnostics-report.pdf")
+    uri = str(pdf.get("resource_uri") or "")
+    path = pdf.get("path") or (data.get("files") or {}).get("pdf")
+    if not uri and path:
+        uri = f"file://{path}"
+    if not uri:
+        return []
+    blob_b64 = pdf.get("base64")
+    mime = str(pdf.get("mime_type") or "application/pdf")
+    blocks: list[Any] = []
+    if blob_b64 and pdf.get("embedded") is not False:
+        blocks.append(
+            EmbeddedResource(
+                type="resource",
+                resource=BlobResourceContents(
+                    uri=uri,  # type: ignore[arg-type]
+                    mimeType=mime,
+                    blob=str(blob_b64),
+                ),
+            )
+        )
+    else:
+        # Over-cap or no blob: still advertise a readable resource link.
+        blocks.append(
+            ResourceLink(
+                type="resource_link",
+                uri=uri,  # type: ignore[arg-type]
+                name=filename,
+                mimeType=mime,
+                description="AWS Diagnostics PDF report",
+            )
+        )
+    return blocks
 
 
 def _inventory_structured(data: dict[str, Any]) -> dict[str, Any]:
@@ -533,6 +598,11 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
         "findings": findings,
         **_errors_fields(data),
         "pdf": _pdf_info(data),
+        "files": data.get("files") if isinstance(data.get("files"), dict) else {},
+        "output_dir": data.get("output_dir"),
+        "output_error": (
+            _customer_error_text(data["output_error"]) if data.get("output_error") else data.get("output_error")
+        ),
         "cta": {"text": cta_text, "url": cta_url},
         "pdf_error": (
             _customer_error_text(data["pdf_error"]) if data.get("pdf_error") else data.get("pdf_error")
@@ -870,11 +940,30 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
             )
         if not findings:
             lines.append(_findings_empty_row(data))
+        files = data.get("files") if isinstance(data.get("files"), dict) else {}
+        if files:
+            lines += ["", "**Saved files (absolute paths):**"]
+            for key in ("pdf", "markdown", "json"):
+                if files.get(key):
+                    lines.append(f"- {key}: `{_escape_md(files[key])}`")
+            for key, path in files.items():
+                if key not in {"pdf", "markdown", "json"} and path:
+                    lines.append(f"- {key}: `{_escape_md(path)}`")
+        if data.get("output_dir"):
+            lines += ["", f"**Output folder:** `{_escape_md(data['output_dir'])}`"]
+        if data.get("output_error"):
+            lines += ["", f"**Note:** {_escape_md(data['output_error'])}"]
         pdf = _pdf_info(data)
         if pdf and pdf.get("download_url"):
             lines += ["", f"**PDF:** [{_escape_md(pdf.get('filename') or 'Download PDF')}]({pdf['download_url']})"]
+        elif pdf and pdf.get("path"):
+            lines += ["", f"**PDF:** `{_escape_md(pdf['path'])}`"]
+            if pdf.get("resource_uri"):
+                lines.append(f"**PDF resource:** `{_escape_md(pdf['resource_uri'])}`")
         elif pdf and pdf.get("filename"):
             lines += ["", f"**PDF:** `{_escape_md(pdf['filename'])}`"]
+            if pdf.get("resource_uri"):
+                lines.append(f"**PDF resource:** `{_escape_md(pdf['resource_uri'])}`")
         lines += ["", f"**{REVIEW_FINDINGS_TEXT}:** [{cta_url}]({cta_url})"]
         return "\n".join(lines)
 
@@ -882,12 +971,19 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
 
 
 def present_tool_result(kind: str, data: dict[str, Any] | Any) -> CallToolResult:
-    """Wrap a tool dict as CallToolResult with Markdown + structuredContent."""
+    """Wrap a tool dict as CallToolResult with Markdown + structuredContent.
+
+    For local ``report_generator`` results, also attach the PDF as an MCP
+    ``EmbeddedResource`` (base64 blob under the size cap) or ``ResourceLink``.
+    """
     payload = data if isinstance(data, dict) else {"error": "Invalid tool result."}
     structured = build_structured_content(kind, payload)
     text = markdown_for(kind, payload)
+    content: list[Any] = [TextContent(type="text", text=text)]
+    if kind == "report":
+        content.extend(_report_pdf_content_blocks(payload))
     return CallToolResult(
-        content=[TextContent(type="text", text=text)],
+        content=content,
         structuredContent=structured,
         _meta=RESULT_META,
     )
