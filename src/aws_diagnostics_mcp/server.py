@@ -1280,6 +1280,9 @@ async def oauth_authorize(request: Request) -> Response:
             prefer_form=True,
         )
 
+    # Set only after redirect_uri matches the DCR client — drives CSP form-action.
+    validated_redirect_uri: str | None = None
+
     def page(errors: list[str] | None = None, *, status_code: int = 200) -> HTMLResponse:
         resp = HTMLResponse(
             oauth.render_authorize_page(
@@ -1298,7 +1301,9 @@ async def oauth_authorize(request: Request) -> Response:
                 attribution=attribution,
             ),
             status_code=status_code,
-            headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
+            headers=oauth.authorize_security_headers(
+                validated_redirect_uri=validated_redirect_uri
+            ),
         )
         resp.set_cookie(
             CSRF_COOKIE_NAME,
@@ -1313,10 +1318,11 @@ async def oauth_authorize(request: Request) -> Response:
 
     def safe_error(message: str, *, status_code: int = 400) -> HTMLResponse:
         """Error HTML that does not reflect attacker-controlled OAuth parameters."""
+        # Never include an unvalidated redirect_uri origin in CSP form-action.
         return HTMLResponse(
             oauth.render_authorize_error_page(message),
             status_code=status_code,
-            headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
+            headers=oauth.authorize_security_headers(),
         )
 
     if not client_id or not redirect_uri or not code_challenge:
@@ -1332,6 +1338,8 @@ async def oauth_authorize(request: Request) -> Response:
     if not oauth.client_allows_redirect(client, redirect_uri):
         # Do not echo redirect_uri / other query params.
         return safe_error("redirect_uri is not registered for this client.")
+
+    validated_redirect_uri = redirect_uri
 
     if request.method == "GET":
         return page()

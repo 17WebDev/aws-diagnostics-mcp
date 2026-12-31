@@ -47,7 +47,10 @@ CONTEXT_TTL_SECONDS = 900  # 15 minutes
 MAX_FULFILLMENT_BODY_BYTES = 8_192
 DEFAULT_MAX_MARKETPLACE_CONTEXTS = 4_096
 
-FULFILLMENT_SECURITY_HEADERS: dict[str, str] = dict(oauth.AUTHORIZE_SECURITY_HEADERS)
+# Fulfillment forms POST to this same origin (no off-site redirect), so default
+# form-action 'self' is correct — same base headers as authorize without a
+# client redirect_uri origin.
+FULFILLMENT_SECURITY_HEADERS: dict[str, str] = oauth.authorize_security_headers()
 
 _lock = threading.RLock()
 _contexts: BoundedLRU[str, dict[str, Any]] = BoundedLRU(
