@@ -16,7 +16,8 @@ def test_pdf_source_uses_next_steps_constant() -> None:
     source = inspect.getsource(report_pdf)
     assert "BOOK A FIX" not in source
     assert "ONESEVEN TECH   ·   NEXT STEPS" in source
-    assert "Review Your Findings   →" in source
+    assert "Book a call to fix the findings   →" in source
+    assert "Review Your Findings   →" not in source
 
 
 def test_pdf_cta_uses_next_steps_not_book_a_fix(tmp_path: Path) -> None:
@@ -43,7 +44,8 @@ def test_pdf_cta_uses_next_steps_not_book_a_fix(tmp_path: Path) -> None:
     text = "\n".join((page.extract_text() or "") for page in PdfReader(str(out)).pages)
     assert "BOOK A FIX" not in text
     assert "NEXT STEPS" in text
-    assert "Review Your Findings" in text
+    assert "Book a call to fix the findings" in text
+    assert "Review Your Findings" not in text
     assert "oneseventech.com/book-a-call" in text
     # Executive brief omits the visible untrusted-data notice (handling stays in code).
     assert "untrusted data" not in text.lower()

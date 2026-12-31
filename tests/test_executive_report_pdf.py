@@ -70,7 +70,8 @@ def test_executive_pdf_is_one_or_two_pages_with_leadership_content(
     assert "Priority actions" in text
     assert "$298" in text or "waste" in text.lower() or "Estimated" in text or "EST. MONTHLY" in text
     assert "oneseventech.com/book-a-call" in text
-    assert "Review Your Findings" in text
+    assert "Book a call to fix the findings" in text
+    assert "Review Your Findings" not in text
     assert "NEXT STEPS" in text
     # Leadership copy: no raw SG IDs / open-world CIDRs in titles
     assert "sg-" not in text.lower()

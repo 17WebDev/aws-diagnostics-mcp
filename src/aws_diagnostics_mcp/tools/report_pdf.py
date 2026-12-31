@@ -6,9 +6,9 @@ CTA). ``build_detailed_pdf`` keeps the multi-page engineer diagnostic.
 
 Light-mode pages (white #FFFFFF, subtle #F7F8FA card tint, #E5E7EB borders,
 charcoal headings, slate body text) with the OneSeven Tech Capabilities Deck
-2026 accents: the cover header and "Review Your Findings" card keep the deck's
-near-black #010101 / #141414 surfaces with the white "ost" wordmark,
-periwinkle #6C80FC and mint #60F4D0. Logo assets live in ../assets.
+2026 accents: the cover header and "Book a call to fix the findings" CTA card
+keep the deck's near-black #010101 / #141414 surfaces with the white "ost"
+wordmark, periwinkle #6C80FC and mint #60F4D0. Logo assets live in ../assets.
 """
 
 from __future__ import annotations
@@ -740,21 +740,26 @@ def _make_flowables():
             c.setFillColor(_hex(WHITE))
             c.setFont(F["b"], 16)
             c.drawString(22, h - 52, self.headline)
+            label = "Book a call to fix the findings   →"
+            # Slightly smaller type so the longer approved CTA still fits the card.
+            btn_size = 8.8
+            c.setFont(F["sb"], btn_size)
+            bw = min(c.stringWidth(label, F["sb"], btn_size) + 28, w * 0.55)
+            bh = 30
+            bx, by = w - 22 - bw, 30
             c.setFillColor(_hex("#B3B3B3"))
             c.setFont(F["r"], 8.8)
             text = ("Our senior AWS engineers remediate these findings with you: lock down public exposure, "
                     "tighten IAM, and right-size spend. Read-only review first, fixed-scope plan after.")
-            for j, ln in enumerate(_wrap(text, F["r"], 8.8, w - 220)[:3]):
+            # Leave a gap so body copy never runs under the wider button.
+            body_w = max(w - bw - 48, 160)
+            for j, ln in enumerate(_wrap(text, F["r"], 8.8, body_w)[:3]):
                 c.drawString(22, h - 70 - j * 11.5, ln)
-            label = "Review Your Findings   →"
-            c.setFont(F["sb"], 9.5)
-            bw = c.stringWidth(label, F["sb"], 9.5) + 32
-            bh = 30
-            bx, by = w - 22 - bw, 30
             c.setFillColor(_hex(ACCENT))
             c.roundRect(bx, by, bw, bh, 15, stroke=0, fill=1)
             c.setFillColor(_hex(WHITE))
-            c.drawString(bx + 16, by + 10.5, label)
+            c.setFont(F["sb"], btn_size)
+            c.drawString(bx + 14, by + 10.5, label)
             c.linkURL(self.link, (bx, by, bx + bw, by + bh), relative=1, thickness=0)
             short = "oneseventech.com/book-a-call"
             c.setFillColor(_hex(ACCENT_SOFT))
