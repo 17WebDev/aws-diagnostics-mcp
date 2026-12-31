@@ -38,6 +38,11 @@ from urllib.parse import urlparse
 import httpx
 
 from . import oauth
+from .cli_events_store import (
+    funnel_counts_by_install,
+    record_cli_event,
+    reset_cli_event_store_for_tests,
+)
 from .token_store import CONFIG_DIR_ENV, DIR_MODE, FILE_MODE, default_config_dir, ensure_secure_dir
 
 logger = logging.getLogger(__name__)
@@ -66,8 +71,10 @@ CLI_CLIENT_ID = "pypi-cli"
 SUBMIT_TIMEOUT_SECONDS = 5.0
 FUNNEL_EVENT_TIMEOUT_SECONDS = 1.5
 BRIDGE_CONNECT_TIMEOUT_SECONDS = 3.0
-BRIDGE_READ_TIMEOUT_SECONDS = 3.0
-BRIDGE_OVERALL_TIMEOUT_SECONDS = 8.0
+# Short read while probing initialize; silent hosts fail over quickly.
+BRIDGE_INIT_READ_TIMEOUT_SECONDS = 3.0
+# Scans (inventory / FinOps) can run for minutes on the hosted server.
+BRIDGE_READ_TIMEOUT_SECONDS = 300.0
 ELICIT_TIMEOUT_SECONDS = 90.0
 # Cap for exponential backoff (attempts continue across process restarts).
 MAX_RETRY_ATTEMPTS_FOR_BACKOFF = 8
@@ -238,20 +245,30 @@ def runtime_mode_label() -> str:
     return "unknown"
 
 
-def _post_funnel_event_async(payload: dict[str, Any]) -> None:
-    """Fire-and-forget POST; never raises into the caller."""
+def _post_funnel_event_async(
+    payload: dict[str, Any],
+    *,
+    on_success: Any = None,
+    on_failure: Any = None,
+) -> None:
+    """Fire-and-forget POST; never raises into the caller.
+
+    ``on_success`` runs only after HTTP 2xx so de-dupe markers are not written
+    for failed or opted-out sends.
+    """
     if funnel_opted_out():
         return
     url = cli_events_url()
 
     def _send() -> None:
+        ok = False
         try:
             parsed = urlparse(url)
             if parsed.scheme != "https" and parsed.hostname not in {"127.0.0.1", "localhost"}:
                 if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
                     return
             with httpx.Client(timeout=FUNNEL_EVENT_TIMEOUT_SECONDS) as client:
-                client.post(
+                resp = client.post(
                     url,
                     json=payload,
                     headers={
@@ -260,8 +277,13 @@ def _post_funnel_event_async(payload: dict[str, Any]) -> None:
                         "User-Agent": USER_AGENT,
                     },
                 )
+            ok = 200 <= int(resp.status_code) < 300
+            if ok and callable(on_success):
+                on_success()
         except Exception as exc:  # noqa: BLE001 — telemetry must never break tools
             logger.debug("Funnel event POST failed: %s", type(exc).__name__)
+        if not ok and callable(on_failure):
+            on_failure()
 
     threading.Thread(target=_send, name="aws-diagnostics-funnel", daemon=True).start()
 
@@ -325,8 +347,8 @@ def _remote_event_name(event: str) -> str | None:
     if event in {"gated_tool_call", "registration_prompt_shown", "gated"}:
         if _gated_logged or _marker_exists(GATED_SENT_FILENAME):
             return None
+        # In-process de-dupe only; disk marker is written after a successful POST.
         _gated_logged = True
-        _write_marker(GATED_SENT_FILENAME)
         return "gated"
     if event in CLIENT_FUNNEL_EVENTS:
         return event
@@ -365,17 +387,32 @@ def log_funnel_event(event: str, **fields: Any) -> None:
     tool = safe_fields.get("tool")
     if tool:
         payload["tool"] = str(tool)[:64]
-    _post_funnel_event_async(payload)
+
+    def _mark_sent() -> None:
+        if public_event == "gated":
+            _write_marker(GATED_SENT_FILENAME)
+        elif public_event == "first_start":
+            _write_marker(FIRST_START_SENT_FILENAME)
+
+    def _mark_failed() -> None:
+        global _gated_logged, _first_start_logged
+        if public_event == "gated":
+            _gated_logged = False
+        elif public_event == "first_start":
+            _first_start_logged = False
+
+    _post_funnel_event_async(payload, on_success=_mark_sent, on_failure=_mark_failed)
 
 
 def log_first_start_once(*, mode: str | None = None) -> None:
-    """Emit ``first_start`` at most once per install (persisted marker)."""
+    """Emit ``first_start`` at most once per install (marker after successful send)."""
     global _first_start_logged
     if _first_start_logged or _marker_exists(FIRST_START_SENT_FILENAME):
         _first_start_logged = True
         return
+    # In-process de-dupe; disk marker is written only after HTTP 2xx.
+    # Opt-out still logs locally and never writes the marker.
     _first_start_logged = True
-    _write_marker(FIRST_START_SENT_FILENAME)
     log_funnel_event("first_start", mode=mode or runtime_mode_label())
 
 
@@ -1479,17 +1516,6 @@ ALLOWED_CLI_EVENT_FIELDS = frozenset(
 MAX_CLI_EVENTS_BODY_BYTES = 2_048
 # Accept funnel-stage aliases plus the detailed client event vocabulary.
 CLI_EVENT_NAMES = frozenset(CLIENT_FUNNEL_EVENTS)
-# Stages used by the admin funnel report (unique install_id counts).
-FUNNEL_STAGES = ("first_start", "gated", "registered", "tool_used")
-_FUNNEL_STAGE_FOR_EVENT = {
-    "first_start": "first_start",
-    "gated": "gated",
-    "gated_tool_call": "gated",
-    "registration_prompt_shown": "gated",
-    "registered": "registered",
-    "register_success": "registered",
-    "tool_used": "tool_used",
-}
 
 _cli_idempotency: dict[str, dict[str, Any]] = {}
 _cli_idempotency_lock = threading.RLock()
@@ -1608,93 +1634,48 @@ def parse_cli_event_body(body: bytes) -> tuple[dict[str, str] | None, str | None
     return payload, None, 200
 
 
-# In-memory funnel datastore (same BoundedLRU pattern as sessions/keys).
-# Keyed by install_id → frozenset of funnel stages observed.
-_CLI_EVENT_STAGES_MAX = 100_000
-_cli_event_stages: Any = None
-_cli_event_stages_lock = threading.RLock()
-
-
-def _cli_event_stages_store() -> Any:
-    global _cli_event_stages
-    if _cli_event_stages is None:
-        from .security import BoundedLRU
-
-        _cli_event_stages = BoundedLRU(_CLI_EVENT_STAGES_MAX)
-    return _cli_event_stages
-
-
-def reset_cli_event_store_for_tests() -> None:
-    """Clear in-memory funnel stage store (tests only)."""
-    global _cli_event_stages
-    with _cli_event_stages_lock:
-        _cli_event_stages = None
-
-
-def _cli_events_durable_path() -> Path | None:
-    """Optional durable JSONL path when a data directory is configured."""
-    explicit = (os.environ.get("MCP_CLI_EVENTS_PATH") or "").strip()
-    if explicit:
-        return Path(explicit)
-    data_dir = (os.environ.get("MCP_DATA_DIR") or "").strip()
-    if data_dir:
-        return Path(data_dir) / "cli-events.jsonl"
-    return None
-
-
-def record_cli_event(payload: dict[str, str], *, timestamp: float | None = None) -> dict[str, Any]:
-    """Store a validated CLI event for funnel analysis and return the JSON log record."""
-    ts = float(timestamp if timestamp is not None else time.time())
-    record = {
-        "install_id": payload["install_id"],
-        "event": payload["event"],
-        "tool": payload.get("tool") or "",
-        "version": payload["version"],
-        "mode": payload["mode"],
-        "timestamp": ts,
-    }
-    stage = _FUNNEL_STAGE_FOR_EVENT.get(payload["event"])
-    if stage:
-        install_id = payload["install_id"]
-        with _cli_event_stages_lock:
-            store = _cli_event_stages_store()
-            existing = set(store.get(install_id) or ())
-            existing.add(stage)
-            store[install_id] = frozenset(existing)
-    durable = _cli_events_durable_path()
-    if durable is not None:
-        try:
-            ensure_secure_dir(durable.parent)
-            with durable.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
-        except OSError as exc:
-            logger.debug("Could not append cli-events JSONL: %s", type(exc).__name__)
-    return record
-
-
-def funnel_counts_by_install() -> dict[str, Any]:
-    """Unique install_id counts per funnel stage (first_start > gated > registered > tool_used)."""
-    counts = {stage: 0 for stage in FUNNEL_STAGES}
-    with _cli_event_stages_lock:
-        store = _cli_event_stages_store()
-        for stages in store.values():
-            for stage in stages:
-                if stage in counts:
-                    counts[stage] += 1
-        installs = len(store)
-    return {
-        "ok": True,
-        "installs": installs,
-        "funnel": counts,
-        "stages": list(FUNNEL_STAGES),
-    }
-
-
-def print_funnel_report() -> int:
-    """CLI helper: print funnel counts to stdout. Returns process exit code."""
-    report = funnel_counts_by_install()
-    print(json.dumps(report, indent=2, sort_keys=True))
-    return 0
+def print_funnel_report(*, since: str | None = None, remote_url: str | None = None) -> int:
+    """Fetch funnel counts from the authenticated hosted endpoint."""
+    token = (
+        (os.environ.get("MCP_ADMIN_TOKEN") or "").strip()
+        or (os.environ.get("AWS_DIAGNOSTICS_ADMIN_TOKEN") or "").strip()
+        or (os.environ.get("MCP_KEY_SECRET") or "").strip()
+    )
+    if not token:
+        print(
+            "funnel-report requires MCP_ADMIN_TOKEN (or MCP_KEY_SECRET) "
+            "to call GET /api/cli-events/funnel.",
+            file=sys.stderr,
+        )
+        return 1
+    base = (remote_url or os.environ.get("AWS_DIAGNOSTICS_REMOTE_URL") or "").strip()
+    if not base:
+        base = "https://mcp.oneseventech.com/mcp"
+    parsed = urlparse(base)
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else base.rstrip("/")
+    url = origin.rstrip("/") + "/api/cli-events/funnel"
+    params = {}
+    if since:
+        params["since"] = since
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get(
+                url,
+                params=params or None,
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {token}",
+                    "User-Agent": USER_AGENT,
+                },
+            )
+        if resp.status_code != 200:
+            print(resp.text or f"HTTP {resp.status_code}", file=sys.stderr)
+            return 1
+        print(json.dumps(resp.json(), indent=2, sort_keys=True))
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(f"funnel-report failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
 
 
 def crm_payload_for_cli_lead(payload: dict[str, str]) -> dict[str, Any]:

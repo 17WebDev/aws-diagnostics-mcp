@@ -894,8 +894,8 @@ async def api_cli_events(request: Request) -> Response:
     Accepts ``event``, ``version``, ``mode``, ``install_id``, and optional
     ``tool``. Rate-limited per IP (~300/min). Fire-and-forget from the CLI —
     always respond quickly. Each accepted event is logged as one structured
-    JSON line and recorded in the in-memory funnel store (and optional JSONL
-    when ``MCP_DATA_DIR`` / ``MCP_CLI_EVENTS_PATH`` is set).
+    JSON line and recorded durably in Postgres when ``DATABASE_URL`` is set
+    (otherwise the in-memory funnel store).
     """
     body, limit_status = await read_request_body_limited(
         request, max_bytes=registration.MAX_CLI_EVENTS_BODY_BYTES
@@ -966,10 +966,18 @@ async def api_cli_events_funnel(request: Request) -> Response:
     """Authenticated funnel counts by unique install_id.
 
     Requires ``Authorization: Bearer <MCP_ADMIN_TOKEN|MCP_KEY_SECRET>``.
+    Optional ``since`` query param: unix timestamp or ISO-8601 datetime.
     """
     if not _admin_bearer_authorized(request):
         return JSONResponse({"ok": False, "error": "Unauthorized."}, status_code=401)
-    return JSONResponse(funnel_counts_by_install(), status_code=200)
+    from .cli_events_store import parse_since
+
+    raw_since = request.query_params.get("since")
+    try:
+        since = parse_since(raw_since)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    return JSONResponse(funnel_counts_by_install(since=since), status_code=200)
 
 
 @mcp.custom_route("/api/keys", methods=["POST"])
@@ -2132,33 +2140,43 @@ def _run_local_stdio() -> None:
 
 
 def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
-    """Attempt Bearer bridge with short connect/read timeouts; never hang startup.
+    """Attempt Bearer bridge; never hang startup or a dead mid-session host.
 
-    Returns True when the bridge ran (and exited). Returns False when the
-    attempt failed for any reason so the caller can fall back to local mode.
+    Connect timeout stays ~3s. A short initialize probe fails silent hosts
+    quickly. After the session is up, reads use a scan-length timeout.
+    Returns True when the bridge ran until the client disconnected. Returns
+    False on any failure so the caller can fall back to local mode.
     """
-    from .hosted_bridge import run_hosted_bridge_with_bearer
+    from .hosted_bridge import probe_hosted_bridge, run_hosted_bridge_with_bearer
     from .registration import (
         BRIDGE_CONNECT_TIMEOUT_SECONDS,
-        BRIDGE_OVERALL_TIMEOUT_SECONDS,
+        BRIDGE_INIT_READ_TIMEOUT_SECONDS,
         BRIDGE_READ_TIMEOUT_SECONDS,
     )
 
+    async def _probe() -> None:
+        await probe_hosted_bridge(
+            remote_url,
+            token,
+            connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
+            read_timeout=BRIDGE_INIT_READ_TIMEOUT_SECONDS,
+        )
+
     async def _run() -> None:
-        with anyio.fail_after(BRIDGE_OVERALL_TIMEOUT_SECONDS):
-            await run_hosted_bridge_with_bearer(
-                remote_url,
-                token,
-                connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
-                read_timeout=BRIDGE_READ_TIMEOUT_SECONDS,
-            )
+        await run_hosted_bridge_with_bearer(
+            remote_url,
+            token,
+            connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
+            read_timeout=BRIDGE_READ_TIMEOUT_SECONDS,
+        )
 
     try:
+        anyio.run(_probe)
         anyio.run(_run)
         return True
     except BaseException as exc:
         # Catch-all (incl. BridgeError, httpx, TimeoutError, OSError,
-        # ExceptionGroup): MCP init must always continue in local mode.
+        # ExceptionGroup): MCP init / mid-session death continues in local mode.
         if isinstance(exc, (SystemExit, KeyboardInterrupt)):
             raise
         print(
@@ -2221,10 +2239,10 @@ def _run_register(*, email: str | None, company: str | None) -> None:
     raise SystemExit(code)
 
 
-def _run_funnel_report() -> None:
+def _run_funnel_report(*, since: str | None = None, remote_url: str | None = None) -> None:
     from .registration import print_funnel_report
 
-    raise SystemExit(print_funnel_report())
+    raise SystemExit(print_funnel_report(since=since, remote_url=remote_url))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -2240,7 +2258,7 @@ def main(argv: list[str] | None = None) -> None:
         os.environ[COMPANY_ENV] = config.company
 
     if config.mode == RunMode.FUNNEL_REPORT:
-        _run_funnel_report()
+        _run_funnel_report(since=config.since, remote_url=config.remote_url)
         return
 
     if config.mode == RunMode.REGISTER:

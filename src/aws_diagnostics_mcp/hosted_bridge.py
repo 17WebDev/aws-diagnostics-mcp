@@ -299,17 +299,61 @@ async def _relay_stdio_to_http(remote_url: str, http_client: httpx.AsyncClient) 
                 tg.start_soon(remote_to_client)
 
 
-async def run_hosted_bridge_with_bearer(
+async def probe_hosted_bridge(
     remote_url: str,
     access_token: str,
     *,
     connect_timeout: float = 3.0,
     read_timeout: float = 3.0,
 ) -> None:
+    """Fail fast when the hosted MCP host is unreachable or silent.
+
+    Any HTTP response (including 401) counts as reachable. Connect and read
+    timeouts bound the probe so MCP client startup cannot hang.
+    """
+    remote_url = _validate_remote_url(remote_url)
+    timeout = httpx.Timeout(
+        connect=float(connect_timeout),
+        read=float(read_timeout),
+        write=float(read_timeout),
+        pool=float(connect_timeout),
+    )
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "aws-diagnostics-mcp-probe", "version": "0"},
+        },
+    }
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            await client.post(remote_url, json=payload, headers=headers)
+    except httpx.HTTPError as exc:
+        raise BridgeError(
+            f"Hosted MCP probe failed ({remote_url}): {type(exc).__name__}: {exc}"
+        ) from exc
+
+
+async def run_hosted_bridge_with_bearer(
+    remote_url: str,
+    access_token: str,
+    *,
+    connect_timeout: float = 3.0,
+    read_timeout: float = 300.0,
+) -> None:
     """Stdio ↔ hosted MCP using a registration-issued Bearer token (no browser).
 
-    ``connect_timeout`` and ``read_timeout`` bound the TCP/TLS handshake and
-    response reads so a dead or silent host cannot hang MCP client startup.
+    ``connect_timeout`` bounds the TCP/TLS handshake. ``read_timeout`` is long
+    enough for hosted scans; a dead host still raises so the caller can fall
+    back to local tools.
     """
     remote_url = _validate_remote_url(remote_url)
     auth = BearerTokenAuth(access_token)
@@ -317,7 +361,7 @@ async def run_hosted_bridge_with_bearer(
     timeout = httpx.Timeout(
         connect=float(connect_timeout),
         read=float(read_timeout),
-        write=float(read_timeout),
+        write=float(min(read_timeout, 60.0)),
         pool=float(connect_timeout),
     )
     try:

@@ -696,8 +696,11 @@ def test_client_retries_without_name_on_unexpected_fields(
 def test_first_start_once_per_install(monkeypatch: pytest.MonkeyPatch) -> None:
     posts: list[dict[str, Any]] = []
 
-    def capture(payload: dict[str, Any]) -> None:
+    def capture(payload: dict[str, Any], **kwargs: Any) -> None:
         posts.append(dict(payload))
+        on_success = kwargs.get("on_success")
+        if callable(on_success):
+            on_success()
 
     monkeypatch.setattr(registration, "_post_funnel_event_async", capture)
     monkeypatch.delenv(FUNNEL_OPT_OUT_ENV, raising=False)

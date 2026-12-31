@@ -2,7 +2,30 @@
 
 ## Unreleased
 
+## 0.2.4
+
+Durable funnel storage and hosted-bridge scan timeouts.
+
+### Added
+
+- When `DATABASE_URL` is set, accepted `/api/cli-events` rows are stored in
+  Postgres (`cli_funnel_events`) so funnel counts survive Render restarts and
+  deploys. Unset `DATABASE_URL` keeps the in-memory store.
+- `GET /api/cli-events/funnel?since=` (unix timestamp or ISO-8601).
+  `funnel-report` now calls that authenticated endpoint instead of reading
+  process memory.
+
+### Changed
+
+- Opt-in `AWS_DIAGNOSTICS_HOSTED_BRIDGE=1` no longer applies an 8-second
+  whole-session limit. Connect/probe stay ~3s; session reads use a longer
+  timeout suited to scans. A dead host mid-session falls back to local tools.
+- `first_start` / `gated` disk markers are written only after a successful
+  telemetry POST, and never while `AWS_DIAGNOSTICS_NO_TELEMETRY=1`.
+
 ### Fixed
+
+- README no longer describes the default PyPI CLI as a hosted OAuth bridge.
 
 - `/oauth/authorize` CSP no longer sets `form-action`. Chrome enforces that
   directive across the full post-POST redirect chain (ChatGPT → OpenAI platform

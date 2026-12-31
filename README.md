@@ -66,7 +66,7 @@ them so another caller cannot reuse your session or AWS role. See
 2. Paste `https://mcp.oneseventech.com/mcp` and save.
 3. Start a chat, enable the connector, and ask: *"Run an AWS diagnostics health check on my account."*
 
-For Claude Desktop (stdio), use the [PyPI CLI](#pypi-cli-default-hosted-oauth) config below. The default `uvx` entry opens a browser for OneSeven OAuth, then proxies to the hosted server. For a fully offline local server, use [`--local`](#offline-local--stdio).
+For Claude Desktop (stdio), use the [PyPI CLI](#pypi-cli-default-in-chat-registration) config below. The default `uvx` entry runs a **local** stdio server with in-chat registration before any tool. For a fully offline local server, use [`--local`](#offline-local--stdio).
 
 ### ChatGPT
 
@@ -132,6 +132,8 @@ Optional overrides:
 | `AWS_DIAGNOSTICS_LOCAL=1` / `--local` | Explicit offline local server (below) |
 | `AWS_DIAGNOSTICS_EMAIL` / `AWS_DIAGNOSTICS_COMPANY` | Non-interactive registration fallback |
 | `AWS_DIAGNOSTICS_NO_TELEMETRY=1` | Opt out of anonymous `/api/cli-events` funnel posts |
+| `DATABASE_URL` | Hosted server: Postgres URL for durable funnel events (falls back to in-memory when unset) |
+| `MCP_ADMIN_TOKEN` | Bearer token for `GET /api/cli-events/funnel` and `funnel-report` (falls back to `MCP_KEY_SECRET`) |
 
 From a local checkout: `uvx --from . aws-diagnostics-mcp` or `pipx install .`.
 
@@ -178,6 +180,27 @@ local tools on your machine; it does not switch you to remote `role_arn` mode.
 publishing the PyPI client. New clients retry without `name` if an older server
 rejects it with `Unexpected fields: name`.
 
+### Funnel telemetry (hosted)
+
+`POST /api/cli-events` accepts anonymous events. When `DATABASE_URL` is set, each
+accepted event is inserted into Postgres (`cli_funnel_events`) so counts survive
+Render restarts and deploys. When `DATABASE_URL` is unset, the server keeps an
+in-memory store only.
+
+`GET /api/cli-events/funnel` requires `Authorization: Bearer <MCP_ADMIN_TOKEN>`
+(or `MCP_KEY_SECRET`) and returns unique `install_id` counts for
+`first_start` > `gated` > `registered` > `tool_used`. Optional query
+`since=` is a unix timestamp or ISO-8601 datetime.
+
+```bash
+MCP_ADMIN_TOKEN=… aws-diagnostics-mcp funnel-report
+MCP_ADMIN_TOKEN=… aws-diagnostics-mcp funnel-report --since 2026-12-01T00:00:00Z
+```
+
+The CLI calls the hosted endpoint; it does not read the server's process memory.
+Create a Render Postgres (paid from **$6/month** compute + **$0.30/GB** storage;
+free Postgres expires after 30 days) and set `DATABASE_URL` on the web service.
+
 **Local report files:** `report_generator` writes JSON/Markdown/PDF under
 `~/Downloads/AWS Diagnostics Reports` by default (fallback
 `~/aws-diagnostics-reports` when Downloads is missing or not writable). Set
@@ -215,7 +238,7 @@ Local checkout version: `"args": ["--from", "/path/to/aws-diagnostics-mcp", "aws
 
 **Option A: existing AWS profile (offline `--local` stdio).** Point `AWS_PROFILE` at a profile whose permissions are limited to [`iam/read-only-policy.json`](iam/read-only-policy.json).
 
-**Option B: one-click read-only role (CloudFormation)** — required for the hosted remote endpoint and for the default PyPI OAuth bridge.
+**Option B: one-click read-only role (CloudFormation)** — required for the hosted remote endpoint (`/mcp` with OAuth + `role_arn`). The default PyPI CLI runs locally after registration and uses your local AWS profile or credentials instead.
 
 1. Open CloudFormation in the AWS console and choose **Create stack → With new resources**.
 2. Upload [`iam/cloudformation-readonly-role.yaml`](iam/cloudformation-readonly-role.yaml).
@@ -282,7 +305,8 @@ uv venv && uv pip install -e '.[dev]'
 python -m compileall src
 pytest
 python -m aws_diagnostics_mcp --local   # offline stdio server
-# default (no --local) starts the hosted OAuth bridge
+# default (no --local) starts the same gated local stdio server (in-chat registration)
+# optional: AWS_DIAGNOSTICS_HOSTED_BRIDGE=1 attempts a Bearer hosted bridge
 ```
 
 ## License
