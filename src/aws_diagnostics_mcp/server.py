@@ -1274,7 +1274,7 @@ async def oauth_authorize(request: Request) -> Response:
         )
         return page(errors, status_code=status)
 
-    # Non-blocking CRM + Instantly forwards (short httpx timeouts; gated for work emails).
+    # Non-blocking CRM (personal+work) + Instantly (work only) forwards.
     lead, instantly = await asyncio.gather(
         oauth.forward_oauth_lead_async(email, company, attribution=attribution),
         oauth.forward_instantly_lead_async(email, company),

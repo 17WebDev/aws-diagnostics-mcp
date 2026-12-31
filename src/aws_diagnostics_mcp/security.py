@@ -284,21 +284,50 @@ def is_disposable_email(email: str) -> bool:
     return bool(domain) and is_disposable_email_domain(domain)
 
 
-def should_forward_lead_webhook(email: str, *, is_work_email_fn: Any) -> bool:
-    """Gate CRM/Instantly: only forward syntactically valid work (non-disposable) emails.
+def _looks_like_email(email: str) -> bool:
+    """Cheap syntax gate shared by CRM + Instantly forward checks."""
+    if not email or email.count("@") != 1:
+        return False
+    local, domain = email.split("@", 1)
+    return bool(local) and "." in domain and " " not in email
 
-    Personal / disposable / malformed addresses may still complete OAuth or key
-    flows when otherwise allowed, but must not spam downstream lead webhooks.
+
+def should_forward_lead_webhook(
+    email: str,
+    *,
+    is_work_email_fn: Any = None,
+    require_work_email: bool = False,
+) -> bool:
+    """Gate CRM lead webhooks: syntactically valid, non-disposable emails.
+
+    Personal addresses are forwarded to the CRM (owner policy: every signup
+    reaches the CRM). Disposable / malformed addresses are never forwarded.
+
+    When ``require_work_email=True`` (Instantly / marketing only), also require
+    ``is_work_email_fn(email)``. Instantly callers must use
+    :func:`should_enroll_instantly` — personal emails must never enter
+    marketing sequences.
     """
     email = (email or "").strip().lower()
-    if not email or "@" not in email:
+    if not _looks_like_email(email):
         return False
     if is_disposable_email(email):
         return False
-    try:
-        return bool(is_work_email_fn(email))
-    except Exception:
-        return False
+    if require_work_email:
+        if is_work_email_fn is None:
+            return False
+        try:
+            return bool(is_work_email_fn(email))
+        except Exception:
+            return False
+    return True
+
+
+def should_enroll_instantly(email: str, *, is_work_email_fn: Any) -> bool:
+    """Gate Instantly / marketing enrollment: work emails only (never personal)."""
+    return should_forward_lead_webhook(
+        email, is_work_email_fn=is_work_email_fn, require_work_email=True
+    )
 
 
 # --- Async / sync HTTP POST (webhooks) --------------------------------------

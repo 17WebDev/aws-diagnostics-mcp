@@ -41,7 +41,7 @@ def _hardening_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/dummy-crm")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     oauth.reset_oauth_state_for_tests()
@@ -349,21 +349,27 @@ def test_authorize_disposable_email_rejected(monkeypatch: pytest.MonkeyPatch) ->
     assert b"Disposable" in resp.body
 
 
-def test_authorize_personal_email_skips_crm_and_instantly(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_authorize_personal_email_forwards_crm_skips_instantly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     results: list[dict] = []
+
+    def fake_crm_http(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+        return 200, b'{"ok":true}'
 
     async def crm(
         email: str, company: str, webhook_url: str | None = None, *, attribution=None
     ):  # noqa: ARG001
         out = oauth.forward_oauth_lead(email, company, attribution=attribution)
-        results.append(out)
+        results.append(("crm", out))
         return out
 
     async def instantly(email: str, company: str):
         out = oauth.forward_instantly_lead(email, company)
-        results.append(out)
+        results.append(("instantly", out))
         return out
 
+    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", fake_crm_http)
     monkeypatch.setenv("INSTANTLY_API_KEY", "k")
     monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "c")
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", crm)
@@ -393,8 +399,11 @@ def test_authorize_personal_email_skips_crm_and_instantly(monkeypatch: pytest.Mo
     )
     assert resp.status_code == 302, resp.body
     assert len(results) == 2
-    assert all(r.get("skipped") is True for r in results)
-    assert all(r.get("reason") == "unverified_or_non_work_email" for r in results)
+    crm_result = next(r for kind, r in results if kind == "crm")
+    instantly_result = next(r for kind, r in results if kind == "instantly")
+    assert crm_result.get("sent") is True
+    assert instantly_result.get("skipped") is True
+    assert instantly_result.get("reason") == "unverified_or_non_work_email"
 
 
 def test_authorize_rate_limit_429(monkeypatch: pytest.MonkeyPatch) -> None:

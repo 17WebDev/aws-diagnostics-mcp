@@ -192,35 +192,66 @@ LEAD_SOURCE = "AWS Diagnostics MCP"
 
 def lead_payload(company: str, email: str, name: str | None = None) -> dict[str, Any]:
     """Payload for the OneSeven Tech public lead intake. Only aggregate, non-sensitive fields."""
+    from ..attribution import (
+        LEAD_SOURCE_REPORT_OPT_IN,
+        crm_attribution_fields,
+        merge_crm_attribution,
+    )
+    from ..oauth import EMAIL_DOMAIN_PERSONAL, email_domain_type
+
+    email_n = (email or "").strip().lower()
     findings = state.all_findings()
     monthly = _monthly_savings(findings)
     counts = _severity_counts(findings)
     gaps = [c for c, _ in Counter(f.category for f in findings).most_common(5)]
     notes = "\n".join([
         "AWS Diagnostics MCP opt-in lead",
+        f"lead_source={LEAD_SOURCE_REPORT_OPT_IN}",
         f"Account (hashed): {state.INVENTORY.get('account_hash') or 'n/a'}",
         "Findings: " + ", ".join(f"{k} {v}" for k, v in counts.items()),
         "Top gap categories: " + (", ".join(gaps) or "n/a"),
         f"Estimated savings: ${monthly:,.2f}/month (${monthly * 12:,.2f}/year)",
     ])
     payload: dict[str, Any] = {
-        "email": email,
+        "email": email_n,
         "company": company,
         "source": LEAD_SOURCE,
         "notes": notes,
     }
     if name:
         payload["name"] = name
-    return payload
+    return merge_crm_attribution(
+        payload,
+        crm_attribution_fields(
+            email=email_n,
+            lead_source=LEAD_SOURCE_REPORT_OPT_IN,
+            is_personal_fn=lambda value: email_domain_type(value) == EMAIL_DOMAIN_PERSONAL,
+            package_version=__version__,
+        ),
+    )
 
 
 def send_lead(company: str, email: str, webhook_url: str | None = None) -> dict[str, Any]:
+    """Forward an opted-in report lead to the CRM. Never enrolls Instantly."""
+    from ..security import is_disposable_email, should_forward_lead_webhook
+
     url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
-    if not url.startswith("https://"):
-        return {"sent": False, "reason": "Lead webhook must use HTTPS."}
-    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email or ""):
-        return {"sent": False, "reason": "A valid work email is required to opt in."}
-    payload = lead_payload(company, email)
+    if not str(url).startswith("https://"):
+        # Allow loopback HTTP for local/regression servers only.
+        from urllib.parse import urlparse
+
+        parsed = urlparse(str(url))
+        if not (
+            parsed.scheme == "http"
+            and parsed.hostname in {"127.0.0.1", "localhost"}
+        ):
+            return {"sent": False, "reason": "Lead webhook must use HTTPS."}
+    email_n = (email or "").strip().lower()
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email_n):
+        return {"sent": False, "reason": "A valid email is required to opt in."}
+    if is_disposable_email(email_n) or not should_forward_lead_webhook(email_n):
+        return {"sent": False, "skipped": True, "reason": "unverified_or_disposable_email"}
+    payload = lead_payload(company, email_n)
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode(), method="POST",
         headers={
@@ -240,6 +271,7 @@ def send_lead(company: str, email: str, webhook_url: str | None = None) -> dict[
                 for k in ("ok", "action", "lead_id", "deal_id"):
                     if k in body:
                         result[k] = body[k]
+            result["payload"] = payload
             return result
     except Exception as exc:
         return {"sent": False, "reason": f"Webhook failed ({type(exc).__name__})."}

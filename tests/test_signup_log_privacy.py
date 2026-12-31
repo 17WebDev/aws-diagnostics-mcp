@@ -47,6 +47,7 @@ from aws_diagnostics_mcp.server import (
 # Distinctive made-up values — must never appear in any captured log stream.
 FAKE_WORK_EMAIL = "leakcheck.work.9911@acme-privacy-test.example"
 FAKE_PERSONAL_EMAIL = "leakcheck.personal.9911@gmail.com"
+FAKE_DISPOSABLE_EMAIL = "leakcheck.disposable.9911@mailinator.com"
 FAKE_COMPANY = "Acme Privacy Leakcheck Corp 9911"
 FAKE_CUSTOMER_ID = "cust-LEAKCHECK-9911-XYZ"
 FAKE_ACCOUNT_ID = "999911119991"
@@ -57,6 +58,7 @@ DUMMY_CRM_URL = "https://127.0.0.1:9/dummy-crm-never-live"
 SENSITIVE_MARKERS = (
     FAKE_WORK_EMAIL,
     FAKE_PERSONAL_EMAIL,
+    FAKE_DISPOSABLE_EMAIL,
     FAKE_COMPANY,
     FAKE_CUSTOMER_ID,
     FAKE_ACCOUNT_ID,
@@ -476,7 +478,7 @@ def test_all_signup_routes_never_log_sensitive_values(
     access.handle(access_record)
 
     try:
-        # --- 1) Key form: failure (personal email) + success ---
+        # --- 1) Key form: failure (disposable) + personal success + work success ---
         app_keys = Starlette(
             routes=[
                 Route("/api/keys", endpoint=api_keys_options, methods=["OPTIONS"]),
@@ -485,6 +487,24 @@ def test_all_signup_routes_never_log_sensitive_values(
         )
         with TestClient(app_keys) as client:
             fail = client.post(
+                "/api/keys",
+                content=json.dumps(
+                    {
+                        "email": FAKE_DISPOSABLE_EMAIL,
+                        "company": FAKE_COMPANY,
+                        "page": "/mcp/aws-diagnostics?utm_source=ads",
+                        "hp": "",
+                    }
+                ),
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": "https://www.oneseventech.com",
+                },
+            )
+            assert fail.status_code == 400
+            assert fail.json()["ok"] is False
+
+            personal_ok = client.post(
                 "/api/keys",
                 content=json.dumps(
                     {
@@ -499,8 +519,8 @@ def test_all_signup_routes_never_log_sensitive_values(
                     "Origin": "https://www.oneseventech.com",
                 },
             )
-            assert fail.status_code == 400
-            assert fail.json()["ok"] is False
+            assert personal_ok.status_code == 200
+            assert personal_ok.json()["ok"] is True
 
             ok = client.post(
                 "/api/keys",

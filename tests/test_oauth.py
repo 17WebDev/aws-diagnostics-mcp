@@ -30,7 +30,7 @@ def _oauth_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/dummy-crm")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     oauth.reset_oauth_state_for_tests()
@@ -509,7 +509,7 @@ def test_forward_oauth_lead_payload_company_domain(
     assert result["lead_id"] == "L1"
     assert result["email_domain_type"] == "Company Domain"
     assert result["tags"] == ["AWS Diagnostics MCP", "Company Domain"]
-    assert captured["url"] == oauth.DEFAULT_LEAD_WEBHOOK_URL
+    assert captured["url"] == "https://127.0.0.1:9/dummy-crm"
     assert captured["timeout"] <= 5.0
     assert captured["body"]["source"] == "AWS Diagnostics MCP"
     assert captured["body"]["email"] == "ops@oneseventech.com"
@@ -517,6 +517,9 @@ def test_forward_oauth_lead_payload_company_domain(
     assert captured["body"]["email_domain_type"] == "Company Domain"
     assert captured["body"]["tags"] == ["AWS Diagnostics MCP", "Company Domain"]
     assert captured["body"]["notes"].startswith("[Company Domain]")
+    assert captured["body"]["lead_source"] == "hosted-oauth"
+    assert captured["body"]["email_type"] == "work"
+    assert captured["body"]["is_internal_test"] is True
 
     logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert any(
@@ -525,26 +528,44 @@ def test_forward_oauth_lead_payload_company_domain(
     )
 
 
-def test_forward_oauth_lead_skips_personal_email(
+def test_forward_oauth_lead_sends_personal_email(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def boom(*a, **k):  # noqa: ARG001
-        raise AssertionError("CRM must not be called for personal email")
+    captured: dict = {}
 
-    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", boom)
+    def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+        captured["url"] = url
+        captured["body"] = payload
+        return 200, b'{"ok":true}'
+
+    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", fake_post)
     result = oauth.forward_oauth_lead("person@gmail.com", "Acme")
+    assert result["sent"] is True
+    assert result["email_domain_type"] == "Personal Email"
+    assert captured["body"]["email"] == "person@gmail.com"
+    assert captured["body"]["email_type"] == "personal"
+    assert captured["body"]["lead_source"] in {
+        "hosted-oauth",
+        "pypi-hosted-bridge",
+    }
+
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert any(row.get("event") == "oauth_lead_forward" for row in logged)
+
+
+def test_forward_instantly_lead_still_skips_personal_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(*a, **k):  # noqa: ARG001
+        raise AssertionError("Instantly must not be called for personal email")
+
+    monkeypatch.setenv("INSTANTLY_API_KEY", "k")
+    monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "c")
+    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", boom)
+    result = oauth.forward_instantly_lead("person@gmail.com", "Acme")
     assert result["sent"] is False
     assert result.get("skipped") is True
     assert result["reason"] == "unverified_or_non_work_email"
-    assert result["email_domain_type"] == "Personal Email"
-
-    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-    assert any(
-        row.get("event") == "oauth_lead_skipped"
-        and row.get("failure_type") == "unverified_or_non_work_email"
-        and "email" not in row
-        for row in logged
-    )
 
 
 def test_pkce_s256_matches_rfc7636() -> None:
