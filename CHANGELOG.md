@@ -10,12 +10,17 @@ Durable funnel storage and hosted-bridge scan timeouts.
 
 - When `DATABASE_URL` is set, accepted `/api/cli-events` rows are stored in
   Postgres (`cli_funnel_events`) so funnel counts survive Render restarts and
-  deploys. Writes are off the request path (background worker,
-  `connect_timeout` ~3s, `statement_timeout` via libpq options +
-  `set_config`) with a capped outage buffer that flushes on recovery and on
-  graceful shutdown. Schema creation takes a signed-int64 `pg_advisory_lock`.
-  Unset `DATABASE_URL` keeps a capped in-memory ring buffer. Funnel counts use
-  SQL `COUNT(DISTINCT install_id)` aggregates and include the pending buffer.
+  deploys. Each event has a unique `event_id` (client UUID or server-generated)
+  with a `UNIQUE` index and `INSERT … ON CONFLICT DO NOTHING` so shutdown flush
+  and the background writer cannot double-write. Existing tables are migrated
+  safely when `event_id` is missing. Writes are off the request path
+  (background worker, `connect_timeout` ~3s, `statement_timeout` via libpq
+  options + `set_config`) with a capped outage buffer that flushes on recovery
+  and on graceful shutdown (ASGI lifespan + `SIGTERM`). Schema creation takes
+  a signed-int64 `pg_advisory_lock`. Unset `DATABASE_URL` keeps a capped
+  in-memory ring buffer. Funnel counts use SQL `COUNT(DISTINCT install_id)`
+  aggregates and include the pending buffer; the funnel HTTP handler runs
+  queries in a worker thread so a hung DB cannot block the event loop.
   `/health` exposes `funnel_storage` errors (permissions / schema).
 - `GET /api/cli-events/funnel?since=` (finite unix timestamp or ISO-8601;
   `nan`/`inf`/out-of-range / >1 day future → 400). `funnel-report` calls that
@@ -25,9 +30,11 @@ Durable funnel storage and hosted-bridge scan timeouts.
 
 - Opt-in `AWS_DIAGNOSTICS_HOSTED_BRIDGE=1` no longer applies an 8-second
   whole-session limit. Connect/probe stay ~3s; session reads use a longer
-  timeout suited to scans; a ~5s no-activity watchdog detects mid-session host
-  death, switches to local, and retries the interrupted call. Probe 401/403 is
-  unavailable. Client stdin close exits the bridge promptly.
+  timeout suited to scans. Mid-session local handoff happens only on hard
+  connection errors (refused/reset/closed), without in-flight replay; there is
+  no no-activity watchdog (quiet host death may wait for the read timeout).
+  Probe 401/403 is unavailable. Client stdin close cancels tasks and closes
+  the HTTP client within ~2s.
 - `first_start` / `gated` disk markers are written only after a successful
   telemetry POST, and never while `AWS_DIAGNOSTICS_NO_TELEMETRY=1`.
 - CLI event fields reject NUL; permanent bad rows are dropped so they cannot

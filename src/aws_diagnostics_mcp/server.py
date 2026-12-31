@@ -937,7 +937,7 @@ async def api_cli_events(request: Request) -> Response:
         json.dumps(
             {
                 "type": "cli_event",
-                "event_id": new_event_id(),
+                "event_id": record.get("event_id") or new_event_id(),
                 "route": "/api/cli-events",
                 "outcome": "accepted",
                 "install_id": record["install_id"],
@@ -975,6 +975,8 @@ async def api_cli_events_funnel(request: Request) -> Response:
 
     Requires ``Authorization: Bearer <MCP_ADMIN_TOKEN|MCP_KEY_SECRET>``.
     Optional ``since`` query param: unix timestamp or ISO-8601 datetime.
+    Runs the (possibly blocking) Postgres query in a worker thread so a hung
+    DB cannot stall the ASGI event loop; statement_timeout still bounds the SQL.
     """
     if not _admin_bearer_authorized(request):
         return JSONResponse({"ok": False, "error": "Unauthorized."}, status_code=401)
@@ -985,7 +987,10 @@ async def api_cli_events_funnel(request: Request) -> Response:
         since = parse_since(raw_since)
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-    return JSONResponse(funnel_counts_by_install(since=since), status_code=200)
+    report = await anyio.to_thread.run_sync(
+        lambda: funnel_counts_by_install(since=since)
+    )
+    return JSONResponse(report, status_code=200)
 
 
 @mcp.custom_route("/api/keys", methods=["POST"])
@@ -2037,8 +2042,37 @@ class _GateKeyRequest:
 
 
 def streamable_http_app():
-    """Starlette app for Streamable HTTP, with optional OAuth gate on ``/mcp``."""
-    return PrivacyExceptionMiddleware(McpOAuthGate(mcp.streamable_http_app()))
+    """Starlette app for Streamable HTTP, with optional OAuth gate on ``/mcp``.
+
+    Wraps FastMCP's lifespan so SIGTERM/shutdown flushes the CLI-event writer
+    during ASGI lifespan shutdown (Uvicorn may re-raise the signal before a
+    ``finally`` after ``server.serve()`` runs).
+    """
+    from contextlib import asynccontextmanager
+
+    from .cli_events_store import SHUTDOWN_FLUSH_SECONDS, shutdown_cli_event_writer
+
+    base = mcp.streamable_http_app()
+    original_lifespan = base.router.lifespan_context
+
+    @asynccontextmanager
+    async def _lifespan_with_cli_event_flush(app: Any):
+        async with original_lifespan(app):
+            try:
+                yield
+            finally:
+                def _flush() -> None:
+                    remaining = shutdown_cli_event_writer(timeout=SHUTDOWN_FLUSH_SECONDS)
+                    if remaining:
+                        logger.warning(
+                            "cli_event lifespan shutdown flush left %s queued row(s)",
+                            remaining,
+                        )
+
+                await anyio.to_thread.run_sync(_flush)
+
+    base.router.lifespan_context = _lifespan_with_cli_event_flush
+    return PrivacyExceptionMiddleware(McpOAuthGate(base))
 
 
 _REGISTER_TOOL_SNAPSHOT: Any | None = None
@@ -2159,20 +2193,19 @@ def _run_local_stdio() -> None:
 async def _local_stdio_handoff(
     read_stream: Any,
     write_stream: Any,
-    replay: Any,
+    replay: Any = None,
 ) -> None:
-    """Serve local FastMCP on existing stdio streams after a bridge failure.
+    """Serve local FastMCP on existing stdio streams after a hard bridge failure.
 
     Uses ``stateless=True`` so mid-session handoff works without a fresh
-    initialize handshake. When ``replay`` is set, that interrupted client
-    message is processed first (local retry), then subsequent messages.
+    initialize handshake. In-flight replay is intentionally not attempted —
+    ``replay`` is accepted for call-signature compatibility and ignored.
     """
+    del replay  # no in-flight replay (mid-session limitation; see README)
     send_stream, recv_stream = anyio.create_memory_object_stream[Any](64)
 
     async def _feed() -> None:
         try:
-            if replay is not None:
-                await send_stream.send(replay)
             async for item in read_stream:
                 await send_stream.send(item)
         finally:
@@ -2189,15 +2222,16 @@ async def _local_stdio_handoff(
 
 
 def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
-    """Attempt Bearer bridge; never hang startup or a dead mid-session host.
+    """Attempt Bearer bridge; never hang startup on an unreachable host.
 
     Connect timeout stays ~3s. A short initialize probe fails silent hosts and
     rejected tokens (401/403) quickly. After the first failure the process
-    sticks to local for later calls. Mid-session host death hands the same
-    stdio session to the local server and retries the interrupted call locally.
-    Returns True when the (remote or handed-off local) session ran to
-    completion. Returns False when the caller should start a fresh local
-    ``mcp.run()``.
+    sticks to local for later calls. Mid-session handoff to the same stdio
+    session happens only on hard connection errors (refused/reset/closed) —
+    quiet host death may hang until the scan-length read timeout (documented
+    limitation). Returns True when the (remote or handed-off local) session
+    ran to completion. Returns False when the caller should start a fresh
+    local ``mcp.run()``.
     """
     from .hosted_bridge import (
         hosted_bridge_unavailable,
@@ -2209,7 +2243,6 @@ def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
         BRIDGE_CONNECT_TIMEOUT_SECONDS,
         BRIDGE_INIT_READ_TIMEOUT_SECONDS,
         BRIDGE_READ_TIMEOUT_SECONDS,
-        BRIDGE_RESPONSE_WAIT_SECONDS,
     )
 
     if hosted_bridge_unavailable():
@@ -2227,7 +2260,6 @@ def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
             token,
             connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
             read_timeout=BRIDGE_READ_TIMEOUT_SECONDS,
-            response_wait_seconds=BRIDGE_RESPONSE_WAIT_SECONDS,
             local_runner=_local_stdio_handoff,
         )
 

@@ -184,14 +184,20 @@ rejects it with `Unexpected fields: name`.
 ### Funnel telemetry (hosted)
 
 `POST /api/cli-events` accepts anonymous events and returns 200 immediately.
+Each event carries a unique `event_id` (client UUID, or server-generated) with
+a Postgres `UNIQUE` constraint and `INSERT … ON CONFLICT DO NOTHING`, so a
+shutdown flush and the background writer cannot double-write the same row.
 When `DATABASE_URL` is set, writes go to a background worker (Postgres
 `connect_timeout` ~3s, `statement_timeout` ~2s) into `cli_funnel_events` so
-counts survive Render restarts. A wedged DB cannot freeze `/health`. During a
-DB outage, accepted events stay in a capped in-memory ring buffer (~10k) and
-flush when Postgres recovers. Funnel counts use SQL `COUNT(DISTINCT install_id)`
-aggregates — not a full table load into Python. When `DATABASE_URL` is unset,
-only the capped in-memory store is used. `/health` includes a `funnel_storage`
-object with `ok` / `error` when permissions or schema are wrong.
+counts survive Render restarts. Graceful shutdown (including Render `SIGTERM`)
+flushes the queue via the ASGI lifespan. A wedged DB cannot freeze `/health` or
+the event loop: funnel report queries run in a worker thread with the same
+statement timeout. During a DB outage, accepted events stay in a capped
+in-memory ring buffer (~10k) and flush when Postgres recovers. Funnel counts
+use SQL `COUNT(DISTINCT install_id)` aggregates — not a full table load into
+Python. When `DATABASE_URL` is unset, only the capped in-memory store is used.
+`/health` includes a `funnel_storage` object with `ok` / `error` when
+permissions or schema are wrong.
 
 `GET /api/cli-events/funnel` requires a Bearer token: prefer `MCP_ADMIN_TOKEN`,
 otherwise `MCP_KEY_SECRET`. It returns unique `install_id` counts for
@@ -289,7 +295,7 @@ When any of these optional actions are denied, `finops_cost_auditor` lists them 
 ## Privacy and trust
 
 - **Read-only.** Every AWS call is a describe/list/get action. The source is small and can be audited.
-- **Default PyPI CLI.** `uvx aws-diagnostics-mcp` runs a **local** stdio MCP server with in-chat registration (email + company) before any tool. There is no browser OAuth on startup. After registration, tools use your local AWS credential chain (profile / env). Optional `AWS_DIAGNOSTICS_HOSTED_BRIDGE=1` may attempt a short-timeout Bearer bridge to the hosted endpoint and always falls back to local on failure.
+- **Default PyPI CLI.** `uvx aws-diagnostics-mcp` runs a **local** stdio MCP server with in-chat registration (email + company) before any tool. There is no browser OAuth on startup. After registration, tools use your local AWS credential chain (profile / env). Optional `AWS_DIAGNOSTICS_HOSTED_BRIDGE=1` may attempt a Bearer bridge to the hosted endpoint: a short connect/initialize probe (~3s) fails over to local on unreachable hosts or HTTP 401/403; mid-session handoff to the same stdio session happens only on hard connection errors (refused/reset/closed), without replaying the in-flight call. Quiet host death (no TCP close) may hang until the scan-length read timeout — there is no no-activity watchdog. Client stdin close cancels the bridge and closes the HTTP client within ~2s.
 - **Offline local mode.** `--local` / `AWS_DIAGNOSTICS_LOCAL=1` is the same gated local stdio server. **Registration is required** before any tool, including the sample demo (in-chat `register`, terminal `register`, or `AWS_DIAGNOSTICS_EMAIL` + `AWS_DIAGNOSTICS_COMPANY`). Personal email addresses are accepted (work email preferred); disposable addresses are rejected. Registration POSTs email, company, optional name, package version, and source `pypi-cli` to the hosted `/api/cli-leads` endpoint (CRM tag `pypi-cli`, with a Personal Email / Company Domain qualifier; no Instantly enrollment by default). Pending submits are stored locally and retried. Anonymous funnel events may be sent to `/api/cli-events` unless `AWS_DIAGNOSTICS_NO_TELEMETRY=1`.
 - **Hosted HTTP mode.** Streamable HTTP clients hit `/mcp` directly; you assume a read-only role you control (`role_arn` + required `external_id`). Inventory and findings stay in that session, which is bound to your OAuth identity so another caller cannot hijack it; PDF report downloads use short-lived tokens. Hosted HTTP connectors are unaffected by the local-default CLI change.
 - **Lead capture.** Hosted OAuth sign-in (hosted HTTP connectors) collects work email + company and posts to `ONESEVEN_LEAD_WEBHOOK_URL` with source `AWS Diagnostics MCP` (and may enroll Instantly when configured). Local CLI registration is separate (`source: pypi-cli`; personal addresses allowed and forwarded to CRM tagged accordingly; Instantly off) and does **not** ask hosted HTTP users twice. Separately, `report_generator` lead capture stays opt-in and off by default (`opt_in_lead_capture=true` with company + email). Report leads include only: company name, email, a **hashed** AWS account ID, finding counts by severity, top gap categories, and estimated savings — never resource names, ARNs, IPs, bucket names, configs, or the raw account ID. The webhook URL must use HTTPS. Access tokens and Dynamic Client Registration `client_id` values are HMAC-signed with `MCP_KEY_SECRET` so they survive Render restarts. Optional `OAUTH_STATIC_CLIENTS` (JSON list of `{client_id, redirect_uris, client_name}`) restores known pre-signed client IDs with exact redirect_uri matching.

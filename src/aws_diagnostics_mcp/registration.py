@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,8 +76,6 @@ BRIDGE_CONNECT_TIMEOUT_SECONDS = 3.0
 BRIDGE_INIT_READ_TIMEOUT_SECONDS = 3.0
 # Scans (inventory / FinOps) can run for minutes on the hosted server.
 BRIDGE_READ_TIMEOUT_SECONDS = 300.0
-# Max wait for any remote activity after forwarding a client message (dead host).
-BRIDGE_RESPONSE_WAIT_SECONDS = 5.0
 ELICIT_TIMEOUT_SECONDS = 90.0
 # Cap for exponential backoff (attempts continue across process restarts).
 MAX_RETRY_ATTEMPTS_FOR_BACKOFF = 8
@@ -385,6 +384,7 @@ def log_funnel_event(event: str, **fields: Any) -> None:
         "version": package_version(),
         "mode": str(safe_fields.get("mode") or runtime_mode_label()),
         "install_id": get_or_create_install_id(),
+        "event_id": str(uuid.uuid4()),
     }
     tool = safe_fields.get("tool")
     if tool:
@@ -1513,7 +1513,7 @@ ALLOWED_CLI_LEAD_FIELDS = frozenset(
     {"email", "company", "name", "package_version", "source", "idempotency_key"}
 )
 ALLOWED_CLI_EVENT_FIELDS = frozenset(
-    {"event", "tool", "version", "mode", "install_id"}
+    {"event", "tool", "version", "mode", "install_id", "event_id"}
 )
 MAX_CLI_EVENTS_BODY_BYTES = 2_048
 # Accept funnel-stage aliases plus the detailed client event vocabulary.
@@ -1626,13 +1626,18 @@ def parse_cli_event_body(body: bytes) -> tuple[dict[str, str] | None, str | None
     mode_raw = raw.get("mode") if isinstance(raw.get("mode"), str) else ""
     install_raw = raw.get("install_id") if isinstance(raw.get("install_id"), str) else ""
     tool_raw = raw.get("tool") if isinstance(raw.get("tool"), str) else ""
+    event_id_raw = raw.get("event_id") if isinstance(raw.get("event_id"), str) else ""
     event = _cli_event_field_clean(event_raw)
     version = _cli_event_field_clean(version_raw)
     mode = _cli_event_field_clean(mode_raw)
     install_id = _cli_event_field_clean(install_raw)
     tool = _cli_event_field_clean(tool_raw) or ""
+    event_id_cleaned = _cli_event_field_clean(event_id_raw) if event_id_raw else ""
     if event is None or version is None or mode is None or install_id is None:
         return None, "Event fields contain invalid characters.", 400
+    if event_id_raw and event_id_cleaned is None:
+        return None, "Event fields contain invalid characters.", 400
+    event_id = event_id_cleaned or ""
     if event not in CLI_EVENT_NAMES:
         return None, f"event must be one of: {', '.join(sorted(CLI_EVENT_NAMES))}.", 400
     if not version or len(version) > 32:
@@ -1645,6 +1650,11 @@ def parse_cli_event_body(body: bytes) -> tuple[dict[str, str] | None, str | None
         return None, "tool must be at most 64 characters.", 400
     if event == "tool_used" and not tool:
         return None, "tool is required for tool_used events.", 400
+    if event_id:
+        try:
+            event_id = str(uuid.UUID(event_id))
+        except ValueError:
+            return None, "event_id must be a UUID.", 400
     # Reject anything that looks like an email or ARN.
     for value in (install_id, tool, mode, version, event):
         if "@" in value or "arn:" in value.lower():
@@ -1657,6 +1667,8 @@ def parse_cli_event_body(body: bytes) -> tuple[dict[str, str] | None, str | None
     }
     if tool:
         payload["tool"] = tool
+    if event_id:
+        payload["event_id"] = event_id
     return payload, None, 200
 
 

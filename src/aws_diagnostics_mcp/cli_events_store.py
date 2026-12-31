@@ -20,6 +20,7 @@ import math
 import os
 import threading
 import time
+import uuid
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any
@@ -313,18 +314,35 @@ def _connect():
     return conn
 
 
-_CREATE_SQL = """
+# New installs get event_id from day one. Existing tables are migrated below
+# before indexes that reference event_id are created.
+_CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS cli_funnel_events (
     id BIGSERIAL PRIMARY KEY,
+    event_id UUID,
     install_id TEXT NOT NULL,
     event TEXT NOT NULL,
     tool TEXT,
     version TEXT NOT NULL,
     mode TEXT NOT NULL,
     ts TIMESTAMPTZ NOT NULL
-);
+)
+"""
+
+# Safe when the column is missing (IF NOT EXISTS) and when it already exists.
+_MIGRATE_EVENT_ID_SQL = """
+ALTER TABLE cli_funnel_events ADD COLUMN IF NOT EXISTS event_id UUID;
+UPDATE cli_funnel_events
+    SET event_id = gen_random_uuid()
+    WHERE event_id IS NULL;
+ALTER TABLE cli_funnel_events ALTER COLUMN event_id SET NOT NULL
+"""
+
+_CREATE_INDEXES_SQL = """
 CREATE INDEX IF NOT EXISTS cli_funnel_events_ts_idx ON cli_funnel_events (ts);
 CREATE INDEX IF NOT EXISTS cli_funnel_events_install_idx ON cli_funnel_events (install_id);
+CREATE UNIQUE INDEX IF NOT EXISTS cli_funnel_events_event_id_uidx
+    ON cli_funnel_events (event_id)
 """
 
 
@@ -339,7 +357,10 @@ def ensure_schema() -> None:
             with conn.cursor() as cur:
                 cur.execute("SELECT pg_advisory_lock(%s)", (_SCHEMA_ADVISORY_LOCK_KEY,))
                 try:
-                    cur.execute(_CREATE_SQL)
+                    cur.execute(_CREATE_TABLE_SQL)
+                    # Existing deployments may predate event_id.
+                    cur.execute(_MIGRATE_EVENT_ID_SQL)
+                    cur.execute(_CREATE_INDEXES_SQL)
                     conn.commit()
                 finally:
                     try:
@@ -352,16 +373,30 @@ def ensure_schema() -> None:
         _schema_ready = True
 
 
+def _normalize_event_id(value: Any) -> str:
+    """Return a canonical UUID string; generate one when missing/invalid."""
+    text = str(value or "").strip()
+    if text:
+        try:
+            return str(uuid.UUID(text))
+        except ValueError:
+            pass
+    return str(uuid.uuid4())
+
+
 def _postgres_insert_one(conn: Any, record: dict[str, Any]) -> None:
     ts = datetime.fromtimestamp(float(record["timestamp"]), tz=timezone.utc)
+    event_id = _normalize_event_id(record.get("event_id"))
     with conn.cursor() as cur:
         cur.execute(
             """
             INSERT INTO cli_funnel_events
-                (install_id, event, tool, version, mode, ts)
-            VALUES (%s, %s, %s, %s, %s, %s)
+                (event_id, install_id, event, tool, version, mode, ts)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (event_id) DO NOTHING
             """,
             (
+                event_id,
                 record["install_id"],
                 record["event"],
                 record.get("tool") or None,
@@ -566,9 +601,14 @@ def record_cli_event(payload: dict[str, str], *, timestamp: float | None = None)
     When Postgres is enabled the row is queued for a background worker and a
     capped ring buffer is kept only as an outage fallback. When Postgres is
     disabled the in-process BoundedLRU + ring buffer is the sole store.
+
+    Each event carries a unique ``event_id`` (client UUID, or server-generated)
+    so shutdown flush and the background writer cannot double-insert the same
+    row (``ON CONFLICT DO NOTHING``).
     """
     ts = float(timestamp if timestamp is not None else time.time())
     record = {
+        "event_id": _normalize_event_id(payload.get("event_id")),
         "install_id": payload["install_id"],
         "event": payload["event"],
         "tool": payload.get("tool") or "",

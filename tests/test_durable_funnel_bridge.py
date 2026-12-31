@@ -82,43 +82,48 @@ class _FakeCursor:
             return
         if text.startswith("set ") or "set_config" in text:
             return
-        if text.startswith("create "):
+        if text.startswith("create ") or text.startswith("alter ") or text.startswith("update "):
             return
         if text.startswith("insert "):
-            self.store.append(tuple(params or ()))
+            row = tuple(params or ())
+            # ON CONFLICT (event_id) DO NOTHING — event_id is params[0].
+            if row and any(existing and existing[0] == row[0] for existing in self.store):
+                return
+            self.store.append(row)
             return
         if "count(distinct install_id)" in text:
+            # params: (event_id, install_id, event, tool, version, mode, ts)
             rows = list(self.store)
             if params:
                 since = params[0]
-                rows = [row for row in rows if row[5] >= since]
-            installs = len({row[0] for row in rows})
-            first = len({row[0] for row in rows if row[1] == "first_start"})
+                rows = [row for row in rows if row[6] >= since]
+            installs = len({row[1] for row in rows})
+            first = len({row[1] for row in rows if row[2] == "first_start"})
             gated = len(
                 {
-                    row[0]
+                    row[1]
                     for row in rows
-                    if row[1] in {"gated", "gated_tool_call", "registration_prompt_shown"}
+                    if row[2] in {"gated", "gated_tool_call", "registration_prompt_shown"}
                 }
             )
             registered = len(
                 {
-                    row[0]
+                    row[1]
                     for row in rows
-                    if row[1] in {"registered", "register_success"}
+                    if row[2] in {"registered", "register_success"}
                 }
             )
-            tool_used = len({row[0] for row in rows if row[1] == "tool_used"})
+            tool_used = len({row[1] for row in rows if row[2] == "tool_used"})
             self._one = (installs, first, gated, registered, tool_used)
             return
         if "from cli_funnel_events" in text:
-            rows = [(row[0], row[1]) for row in self.store]
+            rows = [(row[1], row[2]) for row in self.store]
             if params:
                 since = params[0]
                 rows = [
-                    (row[0], row[1])
+                    (row[1], row[2])
                     for row in self.store
-                    if row[5] >= since
+                    if row[6] >= since
                 ]
             self._rows = rows
 
@@ -426,6 +431,7 @@ def test_permanent_row_error_does_not_block_queue(
     from aws_diagnostics_mcp import cli_events_store as store
 
     bad = {
+        "event_id": "11111111-1111-1111-1111-111111111111",
         "install_id": "bad\x00id",
         "event": "first_start",
         "tool": "",
@@ -434,6 +440,7 @@ def test_permanent_row_error_does_not_block_queue(
         "timestamp": 1_700_000_000.0,
     }
     good = {
+        "event_id": "22222222-2222-2222-2222-222222222222",
         "install_id": "good-id",
         "event": "gated",
         "tool": "",
@@ -447,7 +454,7 @@ def test_permanent_row_error_does_not_block_queue(
     store._ensure_worker()
     store._worker_wake.set()
     flush_pending_writes_for_tests(timeout=2.0)
-    assert any(row[0] == "good-id" for row in rows)
+    assert any(row[1] == "good-id" for row in rows)
     with store._cli_event_stages_lock:
         assert not any(
             "\x00" in str(item.get("install_id")) for item in store._pending_writes
@@ -468,6 +475,65 @@ def test_shutdown_flush_drains_queue(monkeypatch: pytest.MonkeyPatch) -> None:
     remaining = shutdown_cli_event_writer(timeout=5.0)
     assert remaining == 0
     assert len(rows) == 100
+
+
+def test_event_id_dedupes_double_insert(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Same event_id must not create two Postgres rows (flush + worker race)."""
+    rows: list[tuple[Any, ...]] = []
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+    set_connect_override_for_tests(lambda: _FakeConn(rows))
+    eid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    payload = {**_payload("first_start", "dedupe-1"), "event_id": eid}
+    record_cli_event(payload, timestamp=1_700_000_000)
+    # Simulate a second enqueue of the same logical event (shutdown + worker).
+    from aws_diagnostics_mcp import cli_events_store as store
+
+    with store._cli_event_stages_lock:
+        store._pending_writes.append(
+            {
+                "event_id": eid,
+                "install_id": "dedupe-1",
+                "event": "first_start",
+                "tool": "",
+                "version": "0.2.4",
+                "mode": "local",
+                "timestamp": 1_700_000_000.0,
+            }
+        )
+    flush_pending_writes_for_tests(timeout=2.0)
+    assert len(rows) == 1
+    assert rows[0][0] == eid
+
+
+def test_server_generates_event_id_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+    set_connect_override_for_tests(lambda: _FakeConn([]))
+    record = record_cli_event(_payload(), timestamp=1_700_000_000)
+    assert record["event_id"]
+    import uuid as _uuid
+
+    _uuid.UUID(record["event_id"])  # raises if not a UUID
+    reset_cli_event_store_for_tests()
+
+
+def test_parse_cli_event_accepts_client_event_id() -> None:
+    eid = "123e4567-e89b-12d3-a456-426614174000"
+    body = json.dumps(
+        {
+            "event": "first_start",
+            "version": "0.2.4",
+            "mode": "local",
+            "install_id": "inst-1",
+            "event_id": eid,
+        }
+    ).encode()
+    payload, err, status = registration.parse_cli_event_body(body)
+    assert status == 200
+    assert err is None
+    assert payload is not None
+    assert payload["event_id"] == eid
 
 
 def test_funnel_endpoint_since_filter(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -784,22 +850,22 @@ def test_probe_403_counts_as_unavailable(monkeypatch: pytest.MonkeyPatch) -> Non
     assert hosted_bridge_unavailable()
 
 
-def test_local_handoff_replays_interrupted_message() -> None:
-    """Mid-session failure must retry the interrupted call on the local runner."""
+def test_local_handoff_on_hard_connection_error_without_replay() -> None:
+    """Hard connection errors hand off to local; in-flight replay is not attempted."""
     import anyio
-    from mcp.shared.message import SessionMessage
-    from mcp.types import JSONRPCMessage, JSONRPCRequest
 
-    replayed: dict[str, Any] = {}
+    handed: dict[str, Any] = {}
 
     async def local_runner(read_stream: Any, write_stream: Any, replay: Any) -> None:
-        replayed["msg"] = replay
-
-    req = JSONRPCRequest(jsonrpc="2.0", id=7, method="tools/call", params={})
-    failed = SessionMessage(message=JSONRPCMessage(req))
+        handed["replay"] = replay
+        handed["ran"] = True
 
     async def fake_relay(*a: Any, **k: Any) -> None:
-        raise BridgeError("host died", failed_message=failed)
+        raise BridgeError(
+            "connection reset by peer",
+            hard_connection_error=True,
+            failed_message={"should_not_replay": True},
+        )
 
     class _CM:
         async def __aenter__(self) -> tuple[Any, Any]:
@@ -808,11 +874,11 @@ def test_local_handoff_replays_interrupted_message() -> None:
         async def __aexit__(self, *a: Any) -> None:
             return None
 
-    class _HttpCM:
-        async def __aenter__(self) -> MagicMock:
-            return MagicMock()
+    class _HttpClient(MagicMock):
+        async def __aenter__(self) -> "_HttpClient":
+            return self
 
-        async def __aexit__(self, *a: Any) -> None:
+        async def aclose(self) -> None:
             return None
 
     async def go() -> None:
@@ -823,7 +889,7 @@ def test_local_handoff_replays_interrupted_message() -> None:
             ),
             patch(
                 "aws_diagnostics_mcp.hosted_bridge.create_mcp_http_client",
-                return_value=_HttpCM(),
+                return_value=_HttpClient(),
             ),
             patch(
                 "aws_diagnostics_mcp.hosted_bridge._relay_stdio_until_remote_fails",
@@ -841,7 +907,65 @@ def test_local_handoff_replays_interrupted_message() -> None:
             )
 
     anyio.run(go)
-    assert replayed["msg"] is failed
+    assert handed.get("ran") is True
+    assert handed.get("replay") is None
+    assert hosted_bridge_unavailable()
+
+
+def test_soft_failure_does_not_mid_session_handoff() -> None:
+    """Quiet-host / non-connection failures must not switch the same stdio session."""
+    import anyio
+
+    handed = {"n": 0}
+
+    async def local_runner(*a: Any, **k: Any) -> None:
+        handed["n"] += 1
+
+    async def fake_relay(*a: Any, **k: Any) -> None:
+        raise BridgeError("read timeout waiting for host")
+
+    class _CM:
+        async def __aenter__(self) -> tuple[Any, Any]:
+            return MagicMock(), MagicMock()
+
+        async def __aexit__(self, *a: Any) -> None:
+            return None
+
+    class _HttpClient(MagicMock):
+        async def __aenter__(self) -> "_HttpClient":
+            return self
+
+        async def aclose(self) -> None:
+            return None
+
+    async def go() -> None:
+        with (
+            patch(
+                "aws_diagnostics_mcp.hosted_bridge.stdio_server",
+                return_value=_CM(),
+            ),
+            patch(
+                "aws_diagnostics_mcp.hosted_bridge.create_mcp_http_client",
+                return_value=_HttpClient(),
+            ),
+            patch(
+                "aws_diagnostics_mcp.hosted_bridge._relay_stdio_until_remote_fails",
+                fake_relay,
+            ),
+        ):
+            from aws_diagnostics_mcp.hosted_bridge import (
+                run_hosted_bridge_with_local_handoff,
+            )
+
+            with pytest.raises(BridgeError, match="read timeout"):
+                await run_hosted_bridge_with_local_handoff(
+                    "https://mcp.oneseventech.com/mcp",
+                    "tok",
+                    local_runner=local_runner,
+                )
+
+    anyio.run(go)
+    assert handed["n"] == 0
     assert hosted_bridge_unavailable()
 
 
@@ -849,21 +973,16 @@ def test_bridge_read_timeout_is_scan_length() -> None:
     assert registration.BRIDGE_CONNECT_TIMEOUT_SECONDS == 3.0
     assert registration.BRIDGE_INIT_READ_TIMEOUT_SECONDS == 3.0
     assert registration.BRIDGE_READ_TIMEOUT_SECONDS >= 120.0
-    assert registration.BRIDGE_RESPONSE_WAIT_SECONDS == 5.0
+    assert not hasattr(registration, "BRIDGE_RESPONSE_WAIT_SECONDS")
     assert not hasattr(registration, "BRIDGE_OVERALL_TIMEOUT_SECONDS")
 
 
-def test_response_watchdog_fails_fast_and_keeps_replay() -> None:
-    """Dead host with an in-flight request must fail in ~response_wait, not scan-length."""
+def test_bridge_stdin_close_exits_within_two_seconds() -> None:
+    """Client stdin EOF must cancel the relay and close HTTP within ~2s."""
     import anyio
-    from mcp.shared.message import SessionMessage
-    from mcp.types import JSONRPCMessage, JSONRPCRequest
 
-    req = JSONRPCRequest(jsonrpc="2.0", id=9, method="tools/call", params={})
-    pending = SessionMessage(message=JSONRPCMessage(req))
-
-    class _SilentRead:
-        def __aiter__(self) -> "_SilentRead":
+    class _HangRead:
+        def __aiter__(self) -> "_HangRead":
             return self
 
         async def __anext__(self) -> Any:
@@ -874,12 +993,18 @@ def test_response_watchdog_fails_fast_and_keeps_replay() -> None:
         async def send(self, item: Any) -> None:
             return None
 
+    closed = {"n": 0}
+
+    class _HttpClient:
+        async def aclose(self) -> None:
+            closed["n"] += 1
+
     async def go() -> None:
         from aws_diagnostics_mcp.hosted_bridge import _relay_stdio_until_remote_fails
 
         class _HttpCM:
             async def __aenter__(self) -> tuple[Any, Any, Any]:
-                return _SilentRead(), _Write(), None
+                return _HangRead(), _Write(), None
 
             async def __aexit__(self, *a: Any) -> None:
                 return None
@@ -888,21 +1013,17 @@ def test_response_watchdog_fails_fast_and_keeps_replay() -> None:
             "aws_diagnostics_mcp.hosted_bridge.streamable_http_client",
             return_value=_HttpCM(),
         ):
-            # One request, then keep stdin open so we don't cancel on EOF first.
             send, recv = anyio.create_memory_object_stream(8)
-            await send.send(pending)
+            await send.aclose()  # stdin EOF immediately
             started = time.perf_counter()
-            with pytest.raises(BridgeError, match="did not respond") as caught:
-                await _relay_stdio_until_remote_fails(
-                    "https://mcp.oneseventech.com/mcp",
-                    MagicMock(),
-                    recv,
-                    _Write(),
-                    response_wait_seconds=0.5,
-                )
+            await _relay_stdio_until_remote_fails(
+                "https://mcp.oneseventech.com/mcp",
+                _HttpClient(),
+                recv,
+                _Write(),
+            )
             elapsed = time.perf_counter() - started
-            await send.aclose()
-            assert elapsed < 2.0
-            assert caught.value.failed_message is pending
+            assert elapsed < 2.0, f"stdin close took {elapsed:.2f}s"
+            assert closed["n"] >= 1
 
     anyio.run(go)
