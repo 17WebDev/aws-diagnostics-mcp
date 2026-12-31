@@ -253,7 +253,7 @@ When any of these optional actions are denied, `finops_cost_auditor` lists them 
 
 Questions, access issues, or remediation help: **[mcp@oneseventech.com](mailto:mcp@oneseventech.com)** · [Support page](https://www.oneseventech.com/support)
 
-**[Review Your Findings with OneSeven Tech →](https://oneseventech.com/call)**
+**[Review Your Findings with OneSeven Tech →](https://oneseventech.com/book-a-call)**
 
 Every report includes this link, pre-filled with aggregate context (top gap categories and estimated savings) so the OneSeven team knows where to start.
 

@@ -476,7 +476,7 @@ def _make_flowables():
             c.setFillColor(_hex(WHITE))
             c.drawString(bx + 16, by + 10.5, label)
             c.linkURL(self.link, (bx, by, bx + bw, by + bh), relative=1, thickness=0)
-            short = "oneseventech.com/call"
+            short = "oneseventech.com/book-a-call"
             c.setFillColor(_hex(ACCENT_SOFT))
             c.setFont(F["m"], 8.2)
             ly = 20
