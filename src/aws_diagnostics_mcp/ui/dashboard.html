@@ -288,14 +288,18 @@
       .replace(/'/g, "&#39;");
   }
 
-  // Undo Markdown escapes applied to AWS-derived text, then HTML-escape for display.
-  // Keeps the untrusted: marker; never leaves \\( or \\[ visible for ordinary names.
+  // Peel untrusted: labels, undo Markdown escapes, then HTML-escape for display.
+  // Never leaves \\( or \\[ or an untrusted: prefix visible for ordinary names.
+  function stripUntrustedMarker(value) {
+    return String(value == null ? "" : value).replace(/\buntrusted:\s*/gi, "");
+  }
+
   function unescapeMd(value) {
     return String(value == null ? "" : value).replace(/\\([\\|`[\]()<>{}])/g, "$1");
   }
 
   function escText(value) {
-    return esc(unescapeMd(value));
+    return esc(unescapeMd(stripUntrustedMarker(value)));
   }
 
   function errorCount(data) {
@@ -370,16 +374,41 @@
   }
 
   function money(n) {
+    // Failed/denied checks pass null — show unavailable, never coerce to $0.00.
+    if (n === null || n === undefined) return "unavailable";
     var x = Number(n);
-    if (!isFinite(x)) x = 0;
+    if (!isFinite(x)) return "unavailable";
     var sign = x < 0 ? "-" : "";
     return sign + "$" + Math.abs(x).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
   function num(n) {
+    // Failed/denied checks pass null — show unavailable, never coerce to 0.
+    if (n === null || n === undefined) return "unavailable";
     var x = Number(n);
-    if (!isFinite(x)) x = 0;
+    if (!isFinite(x)) return "unavailable";
     return Math.round(x).toLocaleString();
+  }
+
+  function savingsLabel(n, status) {
+    if (n === null || n === undefined) return "unavailable";
+    if (String(status || "").toLowerCase() === "partial") {
+      return "at least " + money(n);
+    }
+    return money(n);
+  }
+
+  function upperEstimateNote(data, kpis) {
+    var k = kpis || {};
+    var upper = (k.upper_estimate_monthly_savings_usd != null)
+      ? k.upper_estimate_monthly_savings_usd
+      : data.upper_estimate_monthly_savings_usd;
+    var n = Number(upper);
+    if (!isFinite(n) || n <= 0) return "";
+    var note = k.upper_estimate_note || data.upper_estimate_note ||
+      "upper estimate from old snapshots (not in confirmed total)";
+    return '<div class="muted" style="margin-top:8px">Upper estimate (separate): <strong>' +
+      esc(money(n)) + "/mo</strong> — " + esc(note) + "</div>";
   }
 
   function pct(n) {
@@ -478,14 +507,15 @@
     function spendMoney(n) {
       return spendAvailable ? money(n) : "unavailable";
     }
+    var monthLabel = k.latest_month ? String(k.latest_month) : "latest full month";
     var latestPeak = esc(spendMoney(k.latest_gross_usd)) +
       '<span class="muted" style="display:block;font-size:11px;font-weight:600;margin-top:4px">Peak ' +
       esc(spendMoney(k.peak_gross_usd)) + "</span>";
     var boxes =
       '<div class="kpi-grid">' +
-        kpiBox("Latest / peak gross", latestPeak) +
-        kpiBox("Refunds & credits", esc(spendMoney(k.refunds_and_credits_usd)), { green: true }) +
-        kpiBox("Net spend", esc(spendMoney(k.net_spend_usd)), { accent: true }) +
+        kpiBox("Latest / peak gross (" + escText(monthLabel) + ")", latestPeak) +
+        kpiBox("Refunds & credits (" + escText(monthLabel) + " only)", esc(spendMoney(k.refunds_and_credits_usd)), { green: true }) +
+        kpiBox("Net spend (" + escText(monthLabel) + " only)", esc(spendMoney(k.net_spend_usd)), { accent: true }) +
         kpiBox("MoM net spend", esc(spendAvailable ? pct(k.mom_net_change_pct) : "unavailable"), { accent: true }) +
       "</div>";
 
@@ -540,6 +570,53 @@
       '<div class="section-label">Findings</div>' + findingsTable(data.findings, { incomplete: incomplete });
   }
 
+  function renderMigration(data) {
+    if (data.error) return '<div class="error">' + escText(data.error) + "</div>";
+    var k = data.kpis || {};
+    var incomplete = errorCount(data) > 0;
+    var boxes =
+      '<div class="kpi-grid">' +
+        kpiBox("Readiness score", esc(num(k.readiness_score)) + "/100", { accent: true }) +
+        kpiBox("Band", esc(k.readiness_band || "n/a")) +
+        kpiBox("Legacy EC2", esc(num(k.legacy_ec2_instances))) +
+        kpiBox("Outdated RDS", esc(num(k.outdated_rds_instances))) +
+      "</div>";
+    return header("Cloud Migration Readiness", "Legacy blockers and modernization") + incompleteNotice(data) + boxes +
+      '<div class="section-label">Findings</div>' + findingsTable(data.findings, { incomplete: incomplete });
+  }
+
+  function renderFinops(data) {
+    if (data.error) return '<div class="error">' + escText(data.error) + "</div>";
+    var k = data.kpis || {};
+    var incomplete = errorCount(data) > 0;
+    // Missing CE coverage → unavailable (never imply 0% / fully covered).
+    var riCov = (k.reservation_coverage_pct == null) ? "unavailable" : pct(k.reservation_coverage_pct);
+    var spCov = (k.savings_plans_coverage_pct == null) ? "unavailable" : pct(k.savings_plans_coverage_pct);
+    var savStatus = k.savings_status || data.savings_status || "";
+    var wst = k.waste_status || data.waste_status || {};
+    function wasteLabel(val, key) {
+      var st = String((wst && wst[key]) || "");
+      if (val === null || val === undefined || st === "unavailable") return "unavailable";
+      if (st === "partial") {
+        // Never show "at least 0" — unknown overall when nothing was counted.
+        var n = Number(val);
+        if (!isFinite(n) || n <= 0) return "unavailable";
+        return "at least " + num(val);
+      }
+      return num(val);
+    }
+    var boxes =
+      '<div class="kpi-grid">' +
+        kpiBox("Est. monthly savings", esc(savingsLabel(k.estimated_monthly_savings_usd, savStatus)), { green: true }) +
+        kpiBox("Idle EIPs / old snaps", esc(wasteLabel(k.idle_elastic_ips, "idle_elastic_ips")) + " / " + esc(wasteLabel(k.old_snapshots, "old_snapshots"))) +
+        kpiBox("Idle load balancers", esc(wasteLabel(k.idle_load_balancers, "idle_load_balancers"))) +
+        kpiBox("RI / SP coverage", esc(riCov) + " / " + esc(spCov), { accent: true }) +
+      "</div>";
+    return header("Cloud Cost / FinOps Audit", "Waste, rightsizing, and commitments") + incompleteNotice(data) + boxes +
+      upperEstimateNote(data, k) +
+      '<div class="section-label">Findings</div>' + findingsTable(data.findings, { incomplete: incomplete });
+  }
+
   function renderReport(data) {
     if (data.error) return '<div class="error">' + escText(data.error) + "</div>";
     var sev = data.severity_counts || {};
@@ -555,7 +632,13 @@
         kpiBox("Critical", esc(num(crit))) +
         kpiBox("High", esc(num(high))) +
         kpiBox("Medium / Low", esc(num(med + low))) +
-      "</div>";
+        kpiBox(
+          "Est. monthly savings",
+          esc(savingsLabel(data.estimated_monthly_savings_usd, data.savings_status)),
+          { green: true }
+        ) +
+      "</div>" +
+      upperEstimateNote(data, data);
 
     var parts = [];
     if (total > 0) {
@@ -634,6 +717,8 @@
       case "cost": html = renderCost(payload); break;
       case "security": html = renderSecurity(payload); break;
       case "drift": html = renderDrift(payload); break;
+      case "migration": html = renderMigration(payload); break;
+      case "finops": html = renderFinops(payload); break;
       case "report": html = renderReport(payload); break;
       default:
         html = '<div class="error">Unsupported dashboard kind: ' + esc(payload.kind || "unknown") + "</div>";
@@ -713,7 +798,7 @@
     method: "ui/initialize",
     params: {
       protocolVersion: PROTOCOL,
-      appInfo: { name: "aws-diagnostics", version: "0.2.0" },
+      appInfo: { name: "aws-diagnostics", version: "0.2.1" },
       appCapabilities: {}
     }
   });
@@ -740,6 +825,8 @@
       renderCost: renderCost,
       renderSecurity: renderSecurity,
       renderDrift: renderDrift,
+      renderMigration: renderMigration,
+      renderFinops: renderFinops,
       renderReport: renderReport
     };
   } catch (_) {}

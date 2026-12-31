@@ -36,11 +36,12 @@ def test_dashboard_unescapes_markdown_then_html_escapes() -> None:
     html = load_dashboard_html()
     assert "function unescapeMd" in html
     assert "function escText" in html
+    assert "function stripUntrustedMarker" in html
     assert 'replace(/"/g, "&quot;")' in html
     assert re.search(r"escText\s*\(\s*f\.title", html)
     assert re.search(r"escText\s*\(\s*f\.region", html)
     assert re.search(r"escText\s*\(\s*data\.error", html)
-    # Ordinary SG title uses (name) and ports [22] — MD-escaped in structuredContent.
+    # Ordinary SG title may still carry legacy markers/escapes from older payloads.
     marked = sanitize_untrusted("web-frontend-sg")
     assert marked.startswith(UNTRUSTED_MARKER)
     title = sanitize_finding_text(
@@ -60,13 +61,14 @@ def test_dashboard_unescapes_markdown_then_html_escapes() -> None:
 
     out = esc_text(title)
     assert "\\(" not in out and "\\[" not in out
-    assert "(untrusted:web-frontend-sg)" in out
+    assert "(web-frontend-sg)" in out
     assert "[22]" in out
-    assert UNTRUSTED_MARKER in out
+    assert UNTRUSTED_MARKER not in out
     hostile = 'click <script>x</script> say "hi"'
     escaped = esc_text(hostile)
     assert "<script>" not in escaped
-    assert "&lt;script&gt;" in escaped
+    # format_untrusted_plain strips angle brackets before HTML escaping
+    assert "script" in escaped and "x" in escaped
     assert "&quot;hi&quot;" in escaped
 
 

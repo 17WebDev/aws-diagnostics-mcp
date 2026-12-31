@@ -53,8 +53,13 @@ ASSUME_ROLE_DURATION_SECONDS = 900
 
 ROLE_ARN_RE = re.compile(r"^arn:aws[a-z-]*:iam::(\d{12}):role/[\w+=,.@/-]+$")
 
-# Read-only diagnostic actions used by the five tools. Session Policy further
+# Read-only diagnostic actions used by the seven tools. Session Policy further
 # restricts whatever the customer role grants (intersection).
+# Keep the serialized policy under the STS AssumeRole Policy size limit (2048).
+# ``ce:Get*`` and ``compute-optimizer:Get*`` stay as wildcards: expanding them to
+# the specific actions used (mirrored in both Allow and Deny NotAction) exceeds
+# 2048 bytes (~2199). The customer-managed policy JSON lists those actions
+# explicitly — see README "Extra FinOps IAM actions".
 _DIAGNOSTIC_READ_ACTIONS: tuple[str, ...] = (
     "sts:GetCallerIdentity",
     "ec2:DescribeRegions",
@@ -62,6 +67,8 @@ _DIAGNOSTIC_READ_ACTIONS: tuple[str, ...] = (
     "ec2:DescribeVolumes",
     "ec2:DescribeSecurityGroups",
     "ec2:DescribeVpcs",
+    "ec2:DescribeAddresses",
+    "ec2:DescribeSnapshots",
     "rds:DescribeDBInstances",
     "lambda:ListFunctions",
     "ecs:ListClusters",
@@ -82,7 +89,10 @@ _DIAGNOSTIC_READ_ACTIONS: tuple[str, ...] = (
     "iam:GetUserPolicy",
     "iam:ListAttachedRolePolicies",
     "cloudwatch:GetMetricStatistics",
-    "ce:GetCostAndUsage",
+    "ce:Get*",
+    "elasticloadbalancing:DescribeLoadBalancers",
+    "budgets:ViewBudget",
+    "compute-optimizer:Get*",
     "cloudformation:ListStacks",
     "cloudformation:ListStackResources",
 )
@@ -411,7 +421,20 @@ def paginate(client, operation: str, result_key: str, **kwargs) -> list[Any]:
     Huge accounts cannot exhaust process memory/time via unbounded pagination.
     Caps are configurable via ``MCP_AWS_MAX_PAGINATION_ITEMS`` /
     ``MCP_AWS_MAX_PAGINATION_PAGES``.
+
+    When a later page fails after earlier pages succeeded, keep the collected
+    items and record an incomplete notice (when ``record_incomplete_to`` is set)
+    instead of discarding the first-page results.
+
+    Optional kwargs (not forwarded to AWS):
+      ``record_incomplete_to`` — error list to append a truncation notice to
+      ``incomplete_check_label`` — service/action label for that notice
+        (e.g. ``us-east-1 ec2:DescribeSnapshots``)
     """
+    from .untrusted import sanitize_error_text
+
+    errors = kwargs.pop("record_incomplete_to", None)
+    incomplete_label = kwargs.pop("incomplete_check_label", None)
     paginator = client.get_paginator(operation)
     out: list[Any] = []
     max_items = max_pagination_items()
@@ -420,18 +443,48 @@ def paginate(client, operation: str, result_key: str, **kwargs) -> list[Any]:
     pagination_config = dict(kwargs.pop("PaginationConfig", None) or {})
     pagination_config.setdefault("MaxItems", max_items)
     pages = 0
-    for page in paginator.paginate(PaginationConfig=pagination_config, **kwargs):
-        pages += 1
-        batch = page.get(result_key, []) or []
-        remaining = max_items - len(out)
-        if remaining <= 0:
-            break
-        if len(batch) > remaining:
-            out.extend(batch[:remaining])
-            break
-        out.extend(batch)
-        if pages >= max_pages or len(out) >= max_items:
-            break
+    truncated = False
+    page_iter = paginator.paginate(PaginationConfig=pagination_config, **kwargs)
+    try:
+        for page in page_iter:
+            pages += 1
+            batch = page.get(result_key, []) or []
+            remaining = max_items - len(out)
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(batch) > remaining:
+                out.extend(batch[:remaining])
+                truncated = True
+                break
+            out.extend(batch)
+            if pages >= max_pages:
+                truncated = True
+                break
+            if len(out) >= max_items:
+                truncated = True
+                break
+    except (ClientError, BotoCoreError) as exc:
+        # Keep earlier pages (snapshots / load balancers / inventory lists).
+        if out:
+            if isinstance(errors, list):
+                label = incomplete_label or f"{operation}/{result_key}"
+                if isinstance(exc, ClientError):
+                    code = exc.response.get("Error", {}).get("Code", "ClientError")
+                else:
+                    code = type(exc).__name__
+                errors.append(sanitize_error_text(
+                    f"{label}: pagination stopped after collecting {len(out)} items "
+                    f"({code}); scan incomplete"
+                ))
+            return out
+        raise
+    if truncated and isinstance(errors, list):
+        label = incomplete_label or f"{operation}/{result_key}"
+        errors.append(sanitize_error_text(
+            f"{label}: results truncated at pagination cap "
+            f"({pages} pages / {len(out)} items); scan incomplete"
+        ))
     return out
 
 

@@ -1,4 +1,4 @@
-"""Per-session scan state shared by the five tools.
+"""Per-session scan state shared by the diagnostic tools.
 
 Each MCP session (one stdio process, or one Streamable HTTP ``mcp-session-id``)
 gets its own SessionState, so concurrent remote users never see or overwrite

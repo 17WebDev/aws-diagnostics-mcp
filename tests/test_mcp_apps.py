@@ -20,6 +20,8 @@ EXPECTED_KINDS = {
     "cost_analyzer": "cost",
     "security_scanner": "security",
     "config_drift_checker": "drift",
+    "migration_readiness_assessor": "migration",
+    "finops_cost_auditor": "finops",
     "report_generator": "report",
 }
 
@@ -140,6 +142,7 @@ def test_present_security_and_drift_findings_tables() -> None:
             "title": "Public bucket",
             "region": "us-east-1",
             "category": "public_storage",
+            "resource": "demo-public-bucket",
         },
         {
             "severity": "high",
@@ -167,11 +170,46 @@ def test_present_security_and_drift_findings_tables() -> None:
             "untagged_resources": 3,
             "findings": findings[:1],
             "errors": [],
-            "next_step": "Run report_generator.",
+            "next_step": "Run migration_readiness_assessor.",
         },
     )
     _assert_call_tool_result(drift, "drift")
     assert drift.structuredContent["kpis"]["cloudformation_stacks"] == 4
+
+    migration = present.present_tool_result(
+        "migration",
+        {
+            "findings_count": 2,
+            "readiness_score": 62,
+            "readiness_band": "needs_work",
+            "legacy_ec2_instances": 1,
+            "outdated_rds_instances": 1,
+            "custom_vpcs": 0,
+            "findings": findings[:1],
+            "errors": [],
+            "next_step": "Run finops_cost_auditor.",
+        },
+    )
+    _assert_call_tool_result(migration, "migration")
+    assert migration.structuredContent["kpis"]["readiness_score"] == 62
+    assert "Migration Readiness" in migration.content[0].text
+
+    finops = present.present_tool_result(
+        "finops",
+        {
+            "findings_count": 2,
+            "estimated_monthly_savings_usd": 40.0,
+            "estimated_annual_savings_usd": 480.0,
+            "waste": {"idle_elastic_ips": 1, "old_snapshots": 2, "idle_load_balancers": 1},
+            "commitment_discounts": {"reservation_coverage_pct": 20.0, "savings_plans_coverage_pct": 15.0},
+            "findings": findings[:1],
+            "errors": [],
+            "next_step": "Run report_generator.",
+        },
+    )
+    _assert_call_tool_result(finops, "finops")
+    assert finops.structuredContent["kpis"]["idle_elastic_ips"] == 1
+    assert "FinOps" in finops.content[0].text
 
 
 def test_present_report_caps_findings_and_omits_pdf_bytes() -> None:

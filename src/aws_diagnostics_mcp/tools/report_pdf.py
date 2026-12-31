@@ -9,11 +9,15 @@ periwinkle #6C80FC and mint #60F4D0. Logo assets live in ../assets.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..untrusted import format_untrusted_for_html, format_untrusted_plain
+from ..untrusted import (
+    UNTRUSTED_DATA_NOTICE,
+    format_untrusted_for_html,
+    format_untrusted_plain,
+)
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 
@@ -98,12 +102,27 @@ def _money(v: float | None, decimals: int = 0) -> str:
     return f"{sign}${abs(v):,.{decimals}f}"
 
 
+def _money_compact(v: float | None) -> str:
+    """Format money for KPI values/subtitles with cents (so $14.60 never becomes $15)."""
+    if v is None:
+        return "n/a"
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return "n/a"
+    return _money(n, 2)
+
+
 def _fmt_date(iso: str | None) -> str:
     if not iso:
         return "n/a"
     try:
         dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
-        return dt.strftime("%B %-d, %Y")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt.strftime("%B %-d, %Y (UTC)")
     except Exception:
         return str(iso)[:10]
 
@@ -172,7 +191,7 @@ def _make_flowables():
     F = _fonts()
 
     class KPICards(Flowable):
-        def __init__(self, cards: list[dict[str, str]], height: float = 88):
+        def __init__(self, cards: list[dict[str, str]], height: float = 102):
             super().__init__()
             self.cards = cards
             self.height = height
@@ -205,9 +224,18 @@ def _make_flowables():
                 c.setFont(F["b"], size)
                 c.drawString(x + 12, h - 57, card["value"])
                 c.setFillColor(_hex(MUTED))
-                c.setFont(F["r"], 7.0)
-                for j, ln in enumerate(_wrap(card.get("sub", ""), F["r"], 7.0, w - 22)[:2]):
-                    c.drawString(x + 12, 18 - j * 9, ln)
+                # Shrink subtitle font until the full text fits in up to 3 lines.
+                sub = card.get("sub", "") or ""
+                sub_size = 7.0
+                lines: list[str] = []
+                while sub_size >= 5.5:
+                    lines = _wrap(sub, F["r"], sub_size, w - 22)
+                    if len(lines) <= 3:
+                        break
+                    sub_size -= 0.4
+                c.setFont(F["r"], sub_size)
+                for j, ln in enumerate(lines[:3]):
+                    c.drawString(x + 12, 28 - j * (sub_size + 2.2), ln)
 
     class SeverityBreakdown(Flowable):
         def __init__(self, counts: dict[str, int], height: float = 50):
@@ -477,6 +505,15 @@ def _incomplete_scan_plain(rep: dict[str, Any]) -> str | None:
         return None
     unit = "error" if n == 1 else "errors"
     msg = f"Some checks could not be completed ({n} {unit})."
+    # Surface pagination-cap service:Action names (same rule as Markdown).
+    try:
+        from ..present import _pagination_cap_labels
+
+        caps = _pagination_cap_labels(rep.get("errors") or [])
+        if caps:
+            msg += " Pagination cap hit for " + ", ".join(caps) + "."
+    except Exception:
+        pass
     truncated = bool(rep.get("errors_truncated")) or (
         isinstance(rep.get("errors"), list) and n > len(rep.get("errors") or [])
     )
@@ -773,9 +810,29 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
             spend_sub = f"{ml} net AWS spend"
     else:
         spend_val, spend_sub = "unavailable", "Cost Explorer spend data unavailable"
-    monthly_sav = rep.get("estimated_monthly_savings_usd") or 0.0
-    sav_sub = (f"{_money(rep.get('estimated_annual_savings_usd') or 0, 0)} per year"
-               if monthly_sav else "No priced savings identified")
+    monthly_sav = rep.get("estimated_monthly_savings_usd")
+    annual_sav = rep.get("estimated_annual_savings_usd")
+    savings_status = str(rep.get("savings_status") or "")
+    upper_sav = float(rep.get("upper_estimate_monthly_savings_usd") or 0.0)
+    if monthly_sav is None and annual_sav is None:
+        sav_val = "unavailable"
+        sav_sub = "One or more savings checks could not run"
+    elif savings_status == "partial" and monthly_sav is not None:
+        sav_val = f"at least {_money_compact(float(monthly_sav))}/mo"
+        ann = annual_sav if annual_sav is not None else round(float(monthly_sav) * 12, 2)
+        sav_sub = f"at least {_money_compact(float(ann))}/yr (partial)"
+    else:
+        m = float(monthly_sav or 0.0)
+        sav_val = f"{_money_compact(m)}/mo"
+        sav_sub = (
+            f"{_money_compact(float(annual_sav if annual_sav is not None else m * 12))}/yr"
+            if m
+            else "No priced savings identified"
+        )
+    if upper_sav > 0:
+        sav_sub = (sav_sub + "; " if sav_sub else "") + (
+            f"up to {_money_compact(upper_sav)}/mo upper estimate (old snapshots, separate)"
+        )
     cards = [
         {"label": "Total findings", "value": str(total),
          "sub": f"Across {len(rep.get('tools_run') or [])} diagnostic tools", "accent": ACCENT},
@@ -783,7 +840,7 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
          "sub": f"{counts.get('critical', 0)} critical · {counts.get('high', 0)} high",
          "accent": "#E5484D", "value_color": "#B42318" if crit_high else INK},
         {"label": "Monthly AWS spend", "value": spend_val, "sub": spend_sub, "accent": ACCENT},
-        {"label": "Estimated savings", "value": f"{_money(monthly_sav, 0)}/mo", "sub": sav_sub, "accent": "#1FB89A"},
+        {"label": "Estimated savings", "value": sav_val, "sub": sav_sub, "accent": "#1FB89A"},
     ]
 
     story: list[Any] = [NextPageTemplate("inner")]
@@ -793,6 +850,9 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     story.append(Spacer(1, 8))
     story.append(fl["SeverityBreakdown"](counts))
     story.append(Spacer(1, 12))
+    # Single plain notice — no per-resource untrusted: labels in the PDF.
+    story.append(Paragraph(format_untrusted_for_html(UNTRUSTED_DATA_NOTICE), body))
+    story.append(Spacer(1, 10))
 
     cats = rep.get("top_gap_categories") or []
     crit = [f for f in findings if f.get("severity") == "critical"]

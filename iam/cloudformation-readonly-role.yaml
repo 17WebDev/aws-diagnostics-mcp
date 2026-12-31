@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   OneSeven Tech AWS Diagnostics MCP - read-only IAM role for diagnostics scans.
-  Grants only the describe/list/get actions used by the five diagnostic tools.
+  Grants only the describe/list/get actions used by the seven diagnostic tools.
   ExternalId is required (MinLength 16) on the trust policy to prevent confused-deputy
   AssumeRole without a shared secret.
 
@@ -60,10 +60,13 @@ Resources:
                   - ec2:DescribeVolumes
                   - ec2:DescribeSecurityGroups
                   - ec2:DescribeVpcs
+                  - ec2:DescribeAddresses
+                  - ec2:DescribeSnapshots
                   - rds:DescribeDBInstances
                   - lambda:ListFunctions
                   - ecs:ListClusters
                   - ecs:DescribeClusters
+                  - elasticloadbalancing:DescribeLoadBalancers
                   - s3:ListAllMyBuckets
                   - s3:GetBucketPolicyStatus
                   - s3:GetBucketAcl
@@ -84,11 +87,18 @@ Resources:
                   - iam:GetUserPolicy
                   - iam:ListAttachedRolePolicies
                 Resource: "*"
-              - Sid: CostAndMetricsReads
+              - Sid: CostFinOpsAndMetricsReads
                 Effect: Allow
                 Action:
                   - cloudwatch:GetMetricStatistics
                   - ce:GetCostAndUsage
+                  - ce:GetReservationCoverage
+                  - ce:GetReservationUtilization
+                  - ce:GetSavingsPlansCoverage
+                  - ce:GetSavingsPlansUtilization
+                  - budgets:ViewBudget
+                  - compute-optimizer:GetEC2InstanceRecommendations
+                  - compute-optimizer:GetEnrollmentStatus
                 Resource: "*"
               - Sid: CloudFormationDriftReads
                 Effect: Allow

@@ -22,7 +22,7 @@ A read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) serv
 
 ## Tools
 
-Run the five read-only tools in order:
+Run the seven read-only tools in order:
 
 | # | Tool | Title | What it does |
 |---|------|-------|--------------|
@@ -30,7 +30,9 @@ Run the five read-only tools in order:
 | 2 | `cost_analyzer` | Analyze AWS Costs & Waste | Flags idle/stopped EC2, unattached EBS volumes, oversized RDS, and Cost Explorer spend trends. Estimates monthly and annual savings. |
 | 3 | `security_scanner` | Scan AWS Security Posture | Flags public S3 buckets, account-level S3 public access settings, overly permissive IAM policies, missing MFA on root/console users, `0.0.0.0/0` security groups, public RDS, and unencrypted EBS/RDS/S3. |
 | 4 | `config_drift_checker` | Check AWS Config Drift | Flags CloudFormation stacks that have drifted or failed, EC2/RDS resources not managed by CloudFormation, resources missing Owner/Environment tags, and outdated Lambda runtimes and RDS engine versions. |
-| 5 | `report_generator` | Generate AWS Diagnostics Report | Compiles findings by severity, estimated savings, and a prioritized remediation roadmap into JSON, Markdown, and PDF. Adds the OneSeven Tech **Review Your Findings** link. |
+| 5 | `migration_readiness_assessor` | Assess Cloud Migration Readiness | Read-only migration readiness score covering legacy EC2 families, outdated RDS/Lambda runtimes, uncontainerized workloads, IAM/VPC readiness, and modernization opportunities. Accepts optional `workload_context` (on-prem blockers, legacy apps, compliance constraints). |
+| 6 | `finops_cost_auditor` | Audit Cloud Cost & FinOps | Deeper FinOps audit complementary to `cost_analyzer`: idle Elastic IPs, old snapshots, idle load balancers, Compute Optimizer rightsizing, Savings Plans/RI coverage, budgets, and cost-allocation tagging gaps. Inventory waste KPIs (unattached EBS / stopped EC2) are counted but priced only by `cost_analyzer` to avoid double-counting. When CE/Compute Optimizer/Budgets permissions are missing, names the unavailable checks and does not present `$0` savings as if those checks ran. |
+| 7 | `report_generator` | Generate AWS Diagnostics Report | Compiles findings by severity, estimated savings, and a prioritized remediation roadmap into JSON, Markdown, and PDF. In **local mode**, files default to `~/Downloads/AWS Diagnostics Reports` (or `~/aws-diagnostics-reports` if Downloads is missing/unwritable); override with `AWS_DIAGNOSTICS_REPORT_DIR`. Relative `output_dir` values resolve against that folder, not the process cwd. Absolute paths are returned in the result, and the PDF is embedded as an MCP resource for chat clients when under ~4 MB. Hosted mode still returns a short-lived download link. Adds the OneSeven Tech **Review Your Findings** link. |
 
 Each tool returns a styled dashboard card in clients that support MCP Apps, with a Markdown fallback for text-only clients.
 
@@ -158,6 +160,16 @@ and retried if the network fails. Nothing is sent without that explicit
 registration step. We do not send AWS credentials, account IDs, ARNs, findings,
 or hostnames. [Privacy Policy](https://www.oneseventech.com/privacy-policy).
 
+**Local report files:** `report_generator` writes JSON/Markdown/PDF under
+`~/Downloads/AWS Diagnostics Reports` by default (fallback
+`~/aws-diagnostics-reports` when Downloads is missing or not writable). Set
+`AWS_DIAGNOSTICS_REPORT_DIR` to override. Relative `output_dir` values resolve
+against that default folder — not the process working directory — so Claude
+Desktop starting the server with cwd `/` cannot try to create `/reports`. The
+tool result includes absolute paths and embeds the PDF as an MCP resource for
+chat clients when the file is under ~4 MB; if the folder cannot be written, the
+report is still returned inline with a clear error.
+
 ```json
 {
   "mcpServers": {
@@ -206,6 +218,25 @@ aws cloudformation deploy \
 ```
 
 The role only allows describe, list, and get calls. It cannot create, change, or delete anything in the account. The trust policy always includes a `sts:ExternalId` condition so the role cannot be assumed without the shared secret (confused-deputy mitigation). Delete the stack at any time to revoke access.
+
+### Extra FinOps IAM actions
+
+These nine read-only actions were added for `finops_cost_auditor` and appear in both [`iam/read-only-policy.json`](iam/read-only-policy.json) and [`iam/cloudformation-readonly-role.yaml`](iam/cloudformation-readonly-role.yaml):
+
+- `ec2:DescribeAddresses`
+- `ec2:DescribeSnapshots`
+- `elasticloadbalancing:DescribeLoadBalancers`
+- `ce:GetReservationCoverage`
+- `ce:GetReservationUtilization`
+- `ce:GetSavingsPlansCoverage`
+- `ce:GetSavingsPlansUtilization`
+- `budgets:ViewBudget` (boto3 method remains `describe_budgets`)
+- `compute-optimizer:GetEC2InstanceRecommendations`
+- `compute-optimizer:GetEnrollmentStatus` (optional; clarifies whether empty rightsizing lists mean “enabled with nothing to fix” vs “not enrolled”)
+
+The AssumeRole session policy keeps `ce:Get*` and `compute-optimizer:Get*` wildcards. Expanding them to the specific Cost Explorer / Compute Optimizer actions used (duplicated in the Deny `NotAction` list) exceeds the STS 2048-byte session-policy limit (~2199 bytes with ~1887 bytes today). The managed policy JSON above still lists each action explicitly.
+
+When any of these optional actions are denied, `finops_cost_auditor` lists them under `unavailable_checks` and will not report `$0` estimated savings as if rightsizing/waste scans completed. `GetEnrollmentStatus` is optional: without it the tool still runs recommendations when possible and reports enrollment as unknown instead of a complete zero.
 
 ## Privacy and trust
 

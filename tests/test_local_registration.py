@@ -454,7 +454,13 @@ def test_demo_mode_open_without_registration(monkeypatch: pytest.MonkeyPatch) ->
     result = _call_tool("connect_and_inventory", {"demo_mode": True})
     assert "registration required" not in _text(result).lower()
     assert aws_calls == []
-    for name in ("cost_analyzer", "security_scanner", "config_drift_checker"):
+    for name in (
+        "cost_analyzer",
+        "security_scanner",
+        "config_drift_checker",
+        "migration_readiness_assessor",
+        "finops_cost_auditor",
+    ):
         r = _call_tool(name, {})
         assert "registration required" not in _text(r).lower()
 
@@ -728,8 +734,8 @@ def test_default_mode_still_hosted_bridge() -> None:
     assert cfg.mode == RunMode.HOSTED_BRIDGE
 
 
-def test_version_is_020() -> None:
-    assert __version__ == "0.2.0"
+def test_version_is_022() -> None:
+    assert __version__ == "0.2.2"
 
 
 # --- wheel secrets -----------------------------------------------------------
@@ -745,7 +751,10 @@ def test_no_secrets_in_source_or_wheel(tmp_path: Path) -> None:
     assert registration.DEFAULT_CLI_LEADS_URL.startswith("https://")
     assert "api/cli-leads" in text
 
-    # Build a wheel and scan it when build backend is available.
+    # Build a wheel and scan it when a build backend is available offline.
+    # Prefer ``python -m build``, then ``pip wheel --no-build-isolation`` so
+    # PIP_NO_INDEX environments can still use an already-installed hatchling.
+    build_err: Exception | None = None
     try:
         subprocess.run(
             [sys.executable, "-m", "build", "--wheel", "--outdir", str(tmp_path)],
@@ -754,24 +763,39 @@ def test_no_secrets_in_source_or_wheel(tmp_path: Path) -> None:
             capture_output=True,
             text=True,
         )
-    except Exception:
-        # Fallback: hatchling via pip wheel
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "wheel",
-                ".",
-                "-w",
-                str(tmp_path),
-                "--no-deps",
-            ],
-            cwd=str(root),
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+    except Exception as exc:
+        build_err = exc
+        pip_cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "wheel",
+            ".",
+            "-w",
+            str(tmp_path),
+            "--no-deps",
+            "--no-build-isolation",
+        ]
+        try:
+            subprocess.run(
+                pip_cmd,
+                cwd=str(root),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            build_err = None
+        except Exception as pip_exc:
+            build_err = pip_exc
+
+    if build_err is not None:
+        if os.environ.get("PIP_NO_INDEX"):
+            pytest.skip(
+                "Skipping wheel build under PIP_NO_INDEX (offline build backend "
+                "unavailable); source-tree secret assertions already passed."
+            )
+        raise build_err
+
     wheels = list(tmp_path.glob("*.whl"))
     assert wheels
     with zipfile.ZipFile(wheels[0]) as zf:

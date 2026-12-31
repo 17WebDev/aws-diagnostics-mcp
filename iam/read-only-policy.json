@@ -18,10 +18,13 @@
         "ec2:DescribeVolumes",
         "ec2:DescribeSecurityGroups",
         "ec2:DescribeVpcs",
+        "ec2:DescribeAddresses",
+        "ec2:DescribeSnapshots",
         "rds:DescribeDBInstances",
         "lambda:ListFunctions",
         "ecs:ListClusters",
         "ecs:DescribeClusters",
+        "elasticloadbalancing:DescribeLoadBalancers",
         "s3:ListAllMyBuckets",
         "s3:GetBucketPolicyStatus",
         "s3:GetBucketAcl",
@@ -48,11 +51,18 @@
       "Resource": "*"
     },
     {
-      "Sid": "CostAndMetricsReads",
+      "Sid": "CostFinOpsAndMetricsReads",
       "Effect": "Allow",
       "Action": [
         "cloudwatch:GetMetricStatistics",
-        "ce:GetCostAndUsage"
+        "ce:GetCostAndUsage",
+        "ce:GetReservationCoverage",
+        "ce:GetReservationUtilization",
+        "ce:GetSavingsPlansCoverage",
+        "ce:GetSavingsPlansUtilization",
+        "budgets:ViewBudget",
+        "compute-optimizer:GetEC2InstanceRecommendations",
+        "compute-optimizer:GetEnrollmentStatus"
       ],
       "Resource": "*"
     },
