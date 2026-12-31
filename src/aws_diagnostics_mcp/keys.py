@@ -28,8 +28,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .attribution import (
+    LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY,
     LeadAttribution,
     attribution_source_page,
+    crm_attribution_fields,
+    merge_crm_attribution,
     merge_notes,
 )
 from .privacy_log import allowlisted_attr_route, privacy_event
@@ -192,15 +195,17 @@ def is_work_email(email: str) -> bool:
 
 
 def validate_signup(email: str | None, company: str | None) -> str | None:
-    """Return an error message, or None if valid."""
+    """Return an error message, or None if valid.
+
+    Personal emails are accepted (forwarded to CRM, never Instantly). Disposable
+    addresses are rejected.
+    """
     email = (email or "").strip()
     company = (company or "").strip()
     if not company:
         return "Company is required."
     if not email or not EMAIL_RE.match(email):
-        return "A valid work email is required."
-    if is_personal_email(email):
-        return "Please use your work email."
+        return "A valid email is required."
     if is_disposable_email(email):
         return "Disposable email addresses are not allowed."
     return None
@@ -255,6 +260,7 @@ def issue_key(
     lead_forwarded = False
     forward_error: str | None = None
     if forward and not qa and should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
+        # CRM accepts personal + work; Instantly is not used on this path.
         fwd = forward_lead(email=email, company=company, page=page)
         lead_forwarded = bool(fwd.get("sent"))
         if not lead_forwarded:
@@ -311,8 +317,11 @@ def email_key_lead_payload(
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
     """JSON body POSTed to ONESEVEN_LEAD_WEBHOOK_URL for email-for-key leads."""
+    from . import __version__
+
+    email_n = (email or "").strip().lower()
     payload: dict[str, Any] = {
-        "email": email,
+        "email": email_n,
         "company": company,
         "source": LEAD_SOURCE,
     }
@@ -322,7 +331,17 @@ def email_key_lead_payload(
     notes = merge_notes("", attribution) if attribution else ""
     if notes:
         payload["notes"] = notes
-    return payload
+    client_name = attribution.client_name if attribution else ""
+    return merge_crm_attribution(
+        payload,
+        crm_attribution_fields(
+            email=email_n,
+            lead_source=LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY,
+            is_personal_fn=is_personal_email,
+            package_version=__version__,
+            client_name=client_name or None,
+        ),
+    )
 
 
 def forward_lead(
@@ -333,7 +352,7 @@ def forward_lead(
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
     if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
-        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
+        return {"sent": False, "skipped": True, "reason": "unverified_or_disposable_email"}
     url = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
     if not str(url).startswith("https://"):
         return {"sent": False, "reason": "Lead webhook must use HTTPS."}
@@ -364,7 +383,7 @@ async def forward_lead_async(
 ) -> dict[str, Any]:
     """Non-blocking CRM forward for /api/keys (short timeout)."""
     if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
-        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
+        return {"sent": False, "skipped": True, "reason": "unverified_or_disposable_email"}
     url = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
     if not str(url).startswith("https://"):
         return {"sent": False, "reason": "Lead webhook must use HTTPS."}

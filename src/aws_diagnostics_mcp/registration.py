@@ -1044,10 +1044,22 @@ def parse_cli_lead_body(body: bytes) -> tuple[dict[str, str] | None, str | None,
 
 def crm_payload_for_cli_lead(payload: dict[str, str]) -> dict[str, Any]:
     """CRM / Airtable body for a PyPI CLI lead (no Instantly enrollment)."""
+    from .attribution import (
+        LEAD_SOURCE_PYPI_LOCAL_CLI,
+        crm_attribution_fields,
+        crm_idempotency_key,
+        merge_crm_attribution,
+    )
+
     email = payload["email"]
     company = payload["company"]
     domain_type = oauth.email_domain_type(email)
-    return {
+    package_version = payload.get("package_version", "")
+    # Prefer the client-supplied idempotency key (retry-safe). Fall back to a
+    # stable email+source key so CRM can still dedupe if the client key is blank.
+    client_idem = (payload.get("idempotency_key") or "").strip()
+    idem = client_idem or crm_idempotency_key(email, LEAD_SOURCE_PYPI_LOCAL_CLI)
+    base = {
         "email": email,
         "company": company,
         "source": LEAD_SOURCE,
@@ -1055,11 +1067,23 @@ def crm_payload_for_cli_lead(payload: dict[str, str]) -> dict[str, Any]:
         "tags": [LEAD_SOURCE, "AWS Diagnostics MCP", domain_type],
         "notes": (
             f"[{domain_type}] PyPI CLI local registration "
-            f"(package {payload.get('package_version', '')})."
+            f"(package {package_version}; lead_source={LEAD_SOURCE_PYPI_LOCAL_CLI})."
         ),
-        "package_version": payload.get("package_version", ""),
-        "idempotency_key": payload.get("idempotency_key", ""),
+        "package_version": package_version,
+        "idempotency_key": idem,
     }
+    extras = crm_attribution_fields(
+        email=email,
+        lead_source=LEAD_SOURCE_PYPI_LOCAL_CLI,
+        is_personal_fn=lambda value: oauth.email_domain_type(value)
+        == oauth.EMAIL_DOMAIN_PERSONAL,
+        package_version=package_version,
+        client_name="aws-diagnostics-mcp-pypi-cli",
+    )
+    # Keep the client/retry idempotency_key; do not let extras overwrite it.
+    extras.pop("idempotency_key", None)
+    extras.pop("package_version", None)
+    return merge_crm_attribution(base, extras)
 
 
 def idempotency_lookup(key: str) -> dict[str, Any] | None:

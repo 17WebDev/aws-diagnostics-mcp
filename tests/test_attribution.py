@@ -25,7 +25,7 @@ def _reset(monkeypatch: pytest.MonkeyPatch) -> None:
     keys.reset_for_tests()
     oauth.reset_oauth_state_for_tests()
     reset_rate_limiters_for_tests()
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/dummy-crm")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     monkeypatch.delenv("MCP_KEY_SECRET", raising=False)
@@ -305,13 +305,16 @@ def test_email_for_key_forwards_referer_utms_and_user_agent(
     assert "ua=Mozilla/5.0 (Macintosh) ProductPage/1.0" in body["notes"]
 
 
-def test_email_for_key_personal_email_still_skipped(
+def test_email_for_key_personal_email_forwards_with_attribution(
     keys_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def boom(*a, **k):  # noqa: ARG001
-        raise AssertionError("CRM must not be called for personal email")
+    captured: dict[str, Any] = {}
 
-    monkeypatch.setattr("aws_diagnostics_mcp.keys.http_post_json_async", boom)
+    async def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+        captured["body"] = payload
+        return 200, b'{"ok":true}'
+
+    monkeypatch.setattr("aws_diagnostics_mcp.keys.http_post_json_async", fake_post)
     resp = keys_client.post(
         "/api/keys",
         content=json.dumps(
@@ -330,8 +333,13 @@ def test_email_for_key_personal_email_still_skipped(
             "User-Agent": "Test/1",
         },
     )
-    assert resp.status_code == 400
-    assert resp.json()["error"] == "Please use your work email."
+    assert resp.status_code == 200
+    assert resp.json()["lead_forwarded"] is True
+    body = captured["body"]
+    assert body["email"] == "person@gmail.com"
+    assert body["lead_source"] == attr.LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY
+    assert body["email_type"] == "personal"
+    assert "utm_source=ads" in body.get("notes", "")
 
 
 def test_email_key_lead_payload_exact_shape_with_attribution() -> None:
@@ -355,7 +363,13 @@ def test_email_key_lead_payload_exact_shape_with_attribution() -> None:
     assert payload["page"] == "/mcp/aws-diagnostics"
     assert payload["notes"].startswith("Attribution:")
     assert "utm_source=google" in payload["notes"]
-    assert set(payload.keys()) == {"email", "company", "source", "page", "notes"}
+    assert payload["email"] == "eng@acme.io"
+    assert payload["lead_source"] == attr.LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY
+    assert payload["email_type"] == "work"
+    assert "idempotency_key" in payload
+    assert "is_internal_test" in payload
+    for required in ("email", "company", "source", "page", "notes"):
+        assert required in payload
 
 
 def test_email_key_forward_lead_posts_exact_payload(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -381,16 +395,17 @@ def test_email_key_forward_lead_posts_exact_payload(monkeypatch: pytest.MonkeyPa
     )
     assert result["sent"] is True
     assert captured["body"] == result["payload"]
-    assert captured["body"] == {
-        "email": "eng@acme.io",
-        "company": "Acme",
-        "source": "AWS Diagnostics MCP",
-        "page": "/mcp/aws-diagnostics",
-        "notes": (
-            "Attribution: referrer=https://ref.example/path; "
-            "utm_source=partner; ua=UA-Test; page=/mcp/aws-diagnostics"
-        ),
-    }
+    body = captured["body"]
+    assert body["email"] == "eng@acme.io"
+    assert body["company"] == "Acme"
+    assert body["source"] == "AWS Diagnostics MCP"
+    assert body["page"] == "/mcp/aws-diagnostics"
+    assert body["notes"] == (
+        "Attribution: referrer=https://ref.example/path; "
+        "utm_source=partner; ua=UA-Test; page=/mcp/aws-diagnostics"
+    )
+    assert body["lead_source"] == attr.LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY
+    assert body["email_type"] == "work"
 
 
 # --- OAuth 2.1 flow ---------------------------------------------------------
@@ -520,14 +535,17 @@ def test_oauth_post_preserves_attribution_in_crm_payload(
     assert "ops@oneseventech.com" not in captured_out
 
 
-def test_oauth_personal_email_still_skips_crm_with_attribution(
+def test_oauth_personal_email_forwards_crm_with_attribution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def boom(*a, **k):  # noqa: ARG001
-        raise AssertionError("CRM must not be called for personal email")
+    captured: dict[str, Any] = {}
 
-    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json_async", boom)
-    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", boom)
+    def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+        captured["body"] = payload
+        return 200, b'{"ok":true}'
+
+    async def fake_post_async(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+        return fake_post(url, payload, headers=headers, timeout=timeout)
 
     calls: list[dict] = []
 
@@ -539,6 +557,8 @@ def test_oauth_personal_email_still_skips_crm_with_attribution(
     async def fake_instantly(*a, **k) -> dict:  # noqa: ARG001
         return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
 
+    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", fake_post)
+    monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json_async", fake_post_async)
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", wrap)
     monkeypatch.setattr(oauth, "forward_instantly_lead_async", fake_instantly)
 
@@ -567,9 +587,11 @@ def test_oauth_personal_email_still_skips_crm_with_attribution(
     )
     assert resp.status_code == 302
     assert len(calls) == 1
-    assert calls[0]["sent"] is False
-    assert calls[0]["skipped"] is True
-    assert calls[0]["reason"] == "unverified_or_non_work_email"
+    assert calls[0]["sent"] is True
+    body = captured["body"]
+    assert body["email"] == "person@gmail.com"
+    assert body["email_type"] == "personal"
+    assert body["lead_source"] == attr.LEAD_SOURCE_HOSTED_OAUTH
 
 
 def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
@@ -594,7 +616,7 @@ def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
     assert payload["notes"].startswith("[Company Domain] MCP OAuth 2.1 sign-in (Email + Company).")
     assert "client=Claude Code (client-xyz)" in payload["notes"]
     assert "ua=claude-code/1.2" in payload["notes"]
-    assert set(payload.keys()) == {
+    for required in (
         "email",
         "company",
         "source",
@@ -602,7 +624,22 @@ def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
         "tags",
         "notes",
         "page",
-    }
+        "lead_source",
+        "email_type",
+        "idempotency_key",
+        "is_internal_test",
+        "package_version",
+        "client_name",
+        "product",
+        "lead_category",
+    ):
+        assert required in payload
+    assert payload["lead_source"] == attr.LEAD_SOURCE_HOSTED_OAUTH
+    assert payload["email_type"] == "work"
+    assert payload["is_internal_test"] is True
+    assert payload["client_name"] == "Claude Code"
+    assert payload["product"] == attr.CRM_PRODUCT
+    assert payload["lead_category"] == attr.CRM_LEAD_CATEGORY
 
 
 def test_oauth_overlong_attribution_fields_are_capped_in_form() -> None:

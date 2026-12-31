@@ -233,11 +233,11 @@ def test_uvicorn_signup_routes_and_access_logs_are_private(uvicorn_proc) -> None
     import secrets
 
     with httpx.Client(timeout=10.0, follow_redirects=False) as client:
-        # --- Key form: failure + success ---
+        # --- Key form: disposable failure + personal success + work success ---
         fail_keys = client.post(
             f"{base}/api/keys",
             json={
-                "email": UV_PERSONAL,
+                "email": "uv.privacy.disposable.7722@mailinator.com",
                 "company": UV_COMPANY,
                 "page": f"/mcp/{UV_KEY}",
                 "hp": "",
@@ -245,6 +245,19 @@ def test_uvicorn_signup_routes_and_access_logs_are_private(uvicorn_proc) -> None
             headers={"Origin": "https://www.oneseventech.com"},
         )
         assert fail_keys.status_code == 400
+
+        personal_keys = client.post(
+            f"{base}/api/keys",
+            json={
+                "email": UV_PERSONAL,
+                "company": UV_COMPANY,
+                "page": "/mcp/aws-diagnostics",
+                "hp": "",
+            },
+            headers={"Origin": "https://www.oneseventech.com"},
+        )
+        assert personal_keys.status_code == 200, personal_keys.text
+        assert personal_keys.json()["ok"] is True
 
         ok_keys = client.post(
             f"{base}/api/keys",

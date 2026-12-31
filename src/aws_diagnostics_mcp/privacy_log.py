@@ -463,6 +463,8 @@ def safe_failure_type(reason: Any) -> str:
     lower = text.lower()
     if "unverified" in lower or "non_work" in lower or "non-work" in lower:
         return "unverified_or_non_work_email"
+    if "disposable" in lower:
+        return "unverified_or_disposable_email"
     if "https" in lower:
         return "webhook_https_required"
     if "http" in lower and any(ch.isdigit() for ch in text):

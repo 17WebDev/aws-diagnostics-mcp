@@ -38,6 +38,9 @@ from .attribution import (
     LeadAttribution,
     attribution_form_fields,
     attribution_source_page,
+    crm_attribution_fields,
+    detect_oauth_lead_source,
+    merge_crm_attribution,
     merge_notes,
 )
 from .privacy_log import (
@@ -55,6 +58,7 @@ from .security import (
     http_post_json,
     http_post_json_async,
     is_disposable_email,
+    should_enroll_instantly,
     should_forward_lead_webhook,
     _env_int,
 )
@@ -480,8 +484,13 @@ def validate_lead_fields(email: str, company: str) -> list[str]:
 
 
 def lead_webhook_allowed(email: str) -> bool:
-    """True when CRM/Instantly may be notified for this email (work + non-disposable)."""
+    """True when the CRM may be notified (valid non-disposable; personal allowed)."""
     return should_forward_lead_webhook(email, is_work_email_fn=is_work_email)
+
+
+def lead_instantly_allowed(email: str) -> bool:
+    """True when Instantly/marketing may be notified (work emails only)."""
+    return should_enroll_instantly(email, is_work_email_fn=is_work_email)
 
 
 def has_invalid_email_syntax(email: str) -> bool:
@@ -812,11 +821,22 @@ def oauth_lead_payload(
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
     """JSON body POSTed to ONESEVEN_LEAD_WEBHOOK_URL for OAuth sign-in leads."""
+    from . import __version__
+
     email = normalize_email(email)
     company = company.strip()
     domain_type = email_domain_type(email)
     tags = lead_tags_for_email(email)
-    base_notes = f"[{domain_type}] MCP OAuth 2.1 sign-in (Email + Company)."
+    client_name = attribution.client_name if attribution else ""
+    user_agent = attribution.user_agent if attribution else ""
+    lead_source = detect_oauth_lead_source(
+        client_name=client_name or None,
+        user_agent=user_agent or None,
+    )
+    base_notes = (
+        f"[{domain_type}] MCP OAuth 2.1 sign-in (Email + Company). "
+        f"lead_source={lead_source}."
+    )
     payload: dict[str, Any] = {
         "email": email,
         "company": company,
@@ -828,7 +848,16 @@ def oauth_lead_payload(
     source_page = attribution_source_page(attribution) if attribution else ""
     if source_page:
         payload["page"] = source_page
-    return payload
+    return merge_crm_attribution(
+        payload,
+        crm_attribution_fields(
+            email=email,
+            lead_source=lead_source,
+            is_personal_fn=lambda value: email_domain_type(value) == EMAIL_DOMAIN_PERSONAL,
+            package_version=__version__,
+            client_name=client_name or None,
+        ),
+    )
 
 
 def log_oauth_event(payload: dict[str, Any]) -> None:
@@ -893,12 +922,12 @@ def forward_oauth_lead(
                 "oauth_lead_skipped",
                 route="/oauth/authorize",
                 outcome="skipped",
-                failure_type="unverified_or_non_work_email",
+                failure_type="unverified_or_disposable_email",
                 email=email,
             )
         )
         return _oauth_lead_skip_result(
-            email, company, "unverified_or_non_work_email", attribution=attribution
+            email, company, "unverified_or_disposable_email", attribution=attribution
         )
     url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
     if not url.startswith("https://"):
@@ -946,12 +975,12 @@ async def forward_oauth_lead_async(
                 "oauth_lead_skipped",
                 route="/oauth/authorize",
                 outcome="skipped",
-                failure_type="unverified_or_non_work_email",
+                failure_type="unverified_or_disposable_email",
                 email=email,
             )
         )
         return _oauth_lead_skip_result(
-            email, company, "unverified_or_non_work_email", attribution=attribution
+            email, company, "unverified_or_disposable_email", attribution=attribution
         )
     url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
     if not url.startswith("https://"):
@@ -1050,8 +1079,9 @@ def forward_instantly_lead(email: str, company: str) -> dict[str, Any]:
     """Best-effort Instantly campaign lead push; skipped when credentials are unset.
 
     Never raises — OAuth authorize must still redirect on Instantly failures.
+    Personal emails are never enrolled (work-email gate only).
     """
-    if not lead_webhook_allowed(email):
+    if not lead_instantly_allowed(email):
         log_oauth_event(
             privacy_event(
                 "oauth_instantly_skipped",
@@ -1131,7 +1161,7 @@ def forward_instantly_lead(email: str, company: str) -> dict[str, Any]:
 
 async def forward_instantly_lead_async(email: str, company: str) -> dict[str, Any]:
     """Non-blocking Instantly lead push (httpx.AsyncClient, short timeout)."""
-    if not lead_webhook_allowed(email):
+    if not lead_instantly_allowed(email):
         log_oauth_event(
             privacy_event(
                 "oauth_instantly_skipped",

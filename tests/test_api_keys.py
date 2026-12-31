@@ -34,7 +34,7 @@ def _reset_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MCP_KEY_SECRET", raising=False)
     monkeypatch.delenv("MCP_KEY_CORS_ORIGINS", raising=False)
     monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/dummy-crm")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
 
@@ -65,12 +65,20 @@ async def _async_sent(**kwargs):  # noqa: ARG001
     return {"sent": True, "status": 200}
 
 
-def test_work_email_rejected_for_personal_domains(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_personal_email_domains_accepted_and_forwarded(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Personal emails are accepted on /api/keys and forwarded to CRM (not Instantly)."""
     monkeypatch.setattr(keys, "forward_lead_async", _async_sent)
     for domain in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "icloud.com"):
-        resp = _post_keys(client, {"email": f"user@{domain}", "company": "Acme", "page": "/mcp/aws-diagnostics", "hp": ""})
-        assert resp.status_code == 400, domain
-        assert resp.json() == {"ok": False, "error": "Please use your work email."}
+        resp = _post_keys(
+            client,
+            {"email": f"user@{domain}", "company": "Acme", "page": "/mcp/aws-diagnostics", "hp": ""},
+        )
+        assert resp.status_code == 200, domain
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["lead_forwarded"] is True
 
 
 def test_company_required(client: TestClient) -> None:
@@ -370,11 +378,14 @@ def test_forward_lead_posts_expected_payload(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr("aws_diagnostics_mcp.keys.http_post_json", fake_post)
     result = keys.forward_lead(email="eng@acme.io", company="Acme", page="/mcp/aws-diagnostics")
     assert result["sent"] is True
-    assert captured["url"] == keys.DEFAULT_LEAD_WEBHOOK_URL
+    assert captured["url"] == "https://127.0.0.1:9/dummy-crm"
     assert captured["timeout"] <= 5.0
-    assert captured["body"] == {
-        "email": "eng@acme.io",
-        "company": "Acme",
-        "source": "AWS Diagnostics MCP",
-        "page": "/mcp/aws-diagnostics",
-    }
+    body = captured["body"]
+    assert body["email"] == "eng@acme.io"
+    assert body["company"] == "Acme"
+    assert body["source"] == "AWS Diagnostics MCP"
+    assert body["page"] == "/mcp/aws-diagnostics"
+    assert body["lead_source"] == "website-email-for-key"
+    assert body["email_type"] == "work"
+    assert "idempotency_key" in body
+    assert "is_internal_test" in body

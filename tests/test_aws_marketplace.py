@@ -27,7 +27,7 @@ def _marketplace_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_PUBLIC_BASE_URL", "https://mcp.oneseventech.com")
     monkeypatch.setenv("MCP_KEY_SECRET", "test-marketplace-signing-secret-for-pytest")
     monkeypatch.setenv("AWS_MARKETPLACE_REGION", "us-east-1")
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/dummy-crm")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     keys.reset_for_tests()
@@ -465,7 +465,8 @@ def test_outreach_opt_in_false_skips_instantly(monkeypatch: pytest.MonkeyPatch) 
 def test_html_escaping_of_user_fields(monkeypatch: pytest.MonkeyPatch) -> None:
     context = _complete_resolve(monkeypatch)
     csrf_token, csrf_headers, _ = _csrf()
-    evil_email = "xss@gmail.com"  # personal domain → validation error + re-render
+    # Disposable domain → validation error + re-render (personal emails are allowed).
+    evil_email = 'xss+<script>@mailinator.com'
     evil_company = '<script>alert(1)</script>"onclick="'
 
     body = urlencode(
@@ -606,7 +607,7 @@ def test_forward_marketplace_lead_payload_uses_async_webhook(
         return 200, b'{"ok":true}'
 
     monkeypatch.setattr(aws_marketplace, "http_post_json_async", fake_post)
-    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://ost-crm.onrender.com/api/public/leads")
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/dummy-crm")
     customer = aws_marketplace.MarketplaceCustomer(
         customer_identifier="cust-1",
         customer_aws_account_id="111122223333",
