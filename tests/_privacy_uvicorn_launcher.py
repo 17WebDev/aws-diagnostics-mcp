@@ -15,6 +15,11 @@ def main() -> None:
     os.environ.setdefault("MCP_REQUIRE_OAUTH", "false")
     os.environ.setdefault("MCP_SIGNUP_IP_LIMIT", "100000")
     os.environ.setdefault("MCP_SIGNUP_EMAIL_LIMIT", "100000")
+    # Enable DNS-rebinding checks so rejected Host/Origin values hit MCP logs.
+    os.environ.setdefault(
+        "MCP_ALLOWED_HOSTS",
+        "127.0.0.1:PORT_PLACEHOLDER,localhost,mcp.oneseventech.com",
+    )
     # Intentionally DEBUG so library loggers would leak if not pinned.
     os.environ.setdefault("FASTMCP_LOG_LEVEL", "DEBUG")
 
@@ -29,6 +34,16 @@ def main() -> None:
 
     host = os.environ.get("PRIVACY_TEST_HOST", "127.0.0.1")
     port = int(os.environ.get("PRIVACY_TEST_PORT", "0"))
+    # Finalize allowlist with the real listen port (Host header includes port).
+    allowed = os.environ.get("MCP_ALLOWED_HOSTS") or ""
+    if "PORT_PLACEHOLDER" in allowed:
+        os.environ["MCP_ALLOWED_HOSTS"] = allowed.replace("PORT_PLACEHOLDER", str(port))
+    # Also allow bare 127.0.0.1 without port for clients that omit it.
+    hosts = [h.strip() for h in os.environ["MCP_ALLOWED_HOSTS"].split(",") if h.strip()]
+    for extra in ("127.0.0.1", f"127.0.0.1:{port}", "localhost", f"localhost:{port}"):
+        if extra not in hosts:
+            hosts.append(extra)
+    os.environ["MCP_ALLOWED_HOSTS"] = ",".join(hosts)
 
     import asyncio
     import logging
@@ -120,6 +135,36 @@ def main() -> None:
             )
         return PlainTextResponse("ok")
 
+    canary_url = os.environ.get(
+        "PRIVACY_TEST_HTTPX_CANARY_URL",
+        f"https://example.test/mcp/{boom_key}?email={boom_email}&key={boom_key}",
+    )
+
+    @mcp.custom_route("/__privacy_test_httpx", methods=["GET"])
+    async def _privacy_test_httpx(request: Request) -> PlainTextResponse:
+        """Trigger a real httpx INFO log line with a canary URL (query + path secret)."""
+        import httpx as _hx
+
+        # Force INFO so the request line is emitted even if root level differs.
+        logging.getLogger("httpx").setLevel(logging.INFO)
+        transport = _hx.MockTransport(lambda _req: _hx.Response(200, content=b"ok"))
+        async with _hx.AsyncClient(transport=transport) as client:
+            await client.get(canary_url)
+        return PlainTextResponse("httpx-ok")
+
+    @mcp.custom_route("/__privacy_test_mcp_exc", methods=["GET"])
+    async def _privacy_test_mcp_exc(request: Request) -> PlainTextResponse:
+        """Make an MCP child logger call logger.exception with PII in the message."""
+        mcp_log = logging.getLogger("mcp.server.streamable_http")
+        try:
+            raise RuntimeError(
+                f"mcp-lib failure email={boom_email} key={boom_key} "
+                f"Authorization=Bearer {boom_key}"
+            )
+        except RuntimeError:
+            mcp_log.exception("Error handling POST request")
+        return PlainTextResponse("mcp-exc-logged")
+
     mcp._session_manager = None
     mcp.settings.transport_security = transport_security_settings()
     mcp.settings.streamable_http_path = "/mcp"
@@ -129,10 +174,76 @@ def main() -> None:
     install_hosted_logging_privacy()
 
     # Confirm noisy loggers are INFO+ even when root is DEBUG.
-    for name in ("botocore", "httpx", "httpcore", "mcp", "urllib3", "boto3"):
+    for name in ("botocore", "httpx", "httpcore", "mcp", "urllib3", "boto3", "sse_starlette"):
         logging.getLogger(name).debug("should_not_emit_if_pinned %s", name)
 
-    app = streamable_http_app()
+    lifespan_boom = (os.environ.get("PRIVACY_TEST_LIFESPAN_BOOM") or "").strip().lower()
+    boom_name = os.environ.get("PRIVACY_TEST_BOOM_NAME", "Jane Leakcheck")
+    boom_kind = (os.environ.get("PRIVACY_TEST_LIFESPAN_BOOM_KIND") or "simple").strip().lower()
+    if lifespan_boom in {"startup", "shutdown"}:
+        # Minimal Starlette app whose lifespan raises with PII — exercises
+        # PrivacyExceptionMiddleware's lifespan.*.failed message rewrite under
+        # a real uvicorn process (startup and shutdown separately).
+        from contextlib import asynccontextmanager
+
+        from starlette.applications import Starlette
+        from starlette.responses import PlainTextResponse
+        from starlette.routing import Route
+
+        from aws_diagnostics_mcp.server import PrivacyExceptionMiddleware
+
+        pii = (
+            f"name={boom_name} company={boom_company} email={boom_email} "
+            f"token={boom_key}"
+        )
+
+        def _boom_error() -> BaseException:
+            if boom_kind == "multiline":
+                # Multi-line message whose last line is only a secret token.
+                return RuntimeError(
+                    f"lifespan boom line1 {pii}\n"
+                    f"details for {boom_company}\n"
+                    f"{boom_key}"
+                )
+            if boom_kind == "token_last":
+                return RuntimeError(
+                    f"lifespan boom preface email={boom_email}\n{boom_key}"
+                )
+            if boom_kind == "fake_frame":
+                # Imitation traceback frame inside the exception message.
+                return RuntimeError(
+                    f'File "/tmp/leak/{boom_company}.py", line 9, in {boom_name}\n'
+                    f"    raise boom email={boom_email} token={boom_key}"
+                )
+            if boom_kind == "exception_group":
+                return ExceptionGroup(
+                    "lifespan-group",
+                    [
+                        RuntimeError(f"g0 {pii}"),
+                        ValueError(f"g1 email={boom_email} key={boom_key}"),
+                    ],
+                )
+            return RuntimeError(f"lifespan {lifespan_boom} boom {pii}")
+
+        @asynccontextmanager
+        async def _boom_lifespan(_app):
+            if lifespan_boom == "startup":
+                raise _boom_error()
+            yield
+            if lifespan_boom == "shutdown":
+                raise _boom_error()
+
+        async def _health(_request):
+            return PlainTextResponse("ok")
+
+        app = PrivacyExceptionMiddleware(
+            Starlette(
+                routes=[Route("/health", _health, methods=["GET"])],
+                lifespan=_boom_lifespan,
+            )
+        )
+    else:
+        app = streamable_http_app()
     config = uvicorn.Config(
         app,
         host=host,

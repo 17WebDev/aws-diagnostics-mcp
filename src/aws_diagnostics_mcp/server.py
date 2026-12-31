@@ -57,11 +57,15 @@ from .attribution import (
 )
 from .present import present_tool_result
 from .privacy_log import (
+    LIFESPAN_FAILED_FIXED,
+    LIFESPAN_FAILED_TYPES,
     access_log_route,
     email_domain_type_for_log,
     install_hosted_logging_privacy,
     log_exception_privacy,
     new_event_id,
+    safe_failure_type,
+    safe_lifespan_failure_message,
 )
 from .registration import (
     REGISTER_FIRST_MESSAGE,
@@ -741,6 +745,15 @@ async def api_keys_create(request: Request) -> Response:
         key = result.get("key")
         if isinstance(key, str):
             keys.mark_lead_forwarded(key, lead_forwarded)
+        if not lead_forwarded:
+            # Never log email/company/page/reason text — only a safe failure_type.
+            logger.info(
+                "keys_lead_crm_failed event_id=%s route=/api/keys outcome=failed "
+                "failure_type=%s email_domain_type=%s",
+                new_event_id(),
+                safe_failure_type(fwd.get("reason") or fwd.get("skipped") or "forward_failed"),
+                email_domain_type_for_log(email),
+            )
 
     status = int(result.pop("status", 200))
     # Do not expose internal qa flag in the public response shape.
@@ -1469,7 +1482,51 @@ class PrivacyExceptionMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope.get("type") != "http":
+        scope_type = scope.get("type")
+        # Lifespan: Starlette puts traceback.format_exc() into
+        # lifespan.startup/shutdown.failed ``message``; uvicorn.error logs it
+        # verbatim. Replace that payload with a fixed sentence (+ event_id).
+        # Diagnostics come from the real exception object via log_exception_privacy.
+        if scope_type == "lifespan":
+            event_id = new_event_id()
+
+            async def _lifespan_send(message: Any) -> None:
+                msg_type = message.get("type") if isinstance(message, dict) else None
+                if msg_type in LIFESPAN_FAILED_TYPES:
+                    phase = "startup" if "startup" in str(msg_type) else "shutdown"
+                    try:
+                        safe = safe_lifespan_failure_message(
+                            phase=phase, event_id=event_id
+                        )
+                    except Exception:
+                        # Sanitizer must never block the failed event — startup
+                        # must still fail closed the same way as on main.
+                        safe = (
+                            f"Application lifespan {phase} failed. event_id={event_id}"
+                            if event_id
+                            else LIFESPAN_FAILED_FIXED
+                        )
+                    try:
+                        message = {**message, "message": safe}
+                    except Exception:
+                        message = {"type": msg_type, "message": safe}
+                await send(message)
+
+            try:
+                await self.app(scope, receive, _lifespan_send)
+            except BaseException as exc:
+                # ExceptionGroup is BaseException (not Exception); still log it.
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                try:
+                    log_exception_privacy(
+                        logger, route="lifespan", exc=exc, event_id=event_id
+                    )
+                except Exception:
+                    pass
+                raise
+            return
+        if scope_type != "http":
             await self.app(scope, receive, send)
             return
         path = scope.get("path") or ""

@@ -780,7 +780,8 @@ def attribution_notes_log(attribution: LeadAttribution | None) -> dict[str, Any]
     """Privacy-safe attribution summary for logs (no submitted values).
 
     Logs only whether attribution was present, plus allowlisted route/host
-    labels when the landing/referrer/page match known templates. CRM payloads
+    labels when the landing/referrer/page match known templates. Non-allowlisted
+    hosts are logged as ``other`` (never the submitted value). CRM payloads
     still receive the full sanitized attribution via ``merge_notes``.
     """
     if attribution is None or not attribution.has_any():
@@ -793,12 +794,20 @@ def attribution_notes_log(attribution: LeadAttribution | None) -> dict[str, Any]
     )
     if route:
         out["route"] = route
-    host = (
-        allowlisted_attr_host(attribution.landing_page)
-        or allowlisted_attr_host(attribution.referrer)
-    )
-    if host:
-        out["host"] = host
+    hosts = [
+        h
+        for h in (
+            allowlisted_attr_host(attribution.landing_page),
+            allowlisted_attr_host(attribution.referrer),
+        )
+        if h
+    ]
+    if hosts:
+        # Prefer an exact allowlisted host when any field matches; else ``other``.
+        from .privacy_log import ATTR_HOST_OTHER
+
+        allowlisted = next((h for h in hosts if h != ATTR_HOST_OTHER), None)
+        out["host"] = allowlisted or ATTR_HOST_OTHER
     return out
 
 
