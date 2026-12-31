@@ -169,7 +169,7 @@ def test_present_structured_includes_remediation_fields() -> None:
     assert sample.get("fix_commands_label")
 
 
-def test_report_markdown_and_pdf_include_remediation(tmp_path: Path) -> None:
+def test_report_markdown_json_and_detailed_pdf_include_remediation(tmp_path: Path) -> None:
     connect_and_inventory(demo_mode=True)
     cost_analyzer()
     security_scanner()
@@ -177,7 +177,10 @@ def test_report_markdown_and_pdf_include_remediation(tmp_path: Path) -> None:
     migration_readiness_assessor()
     finops_cost_auditor()
 
-    out = report_generator(output_dir=str(tmp_path / "reports"), formats=["json", "markdown", "pdf"])
+    out = report_generator(
+        output_dir=str(tmp_path / "reports"),
+        formats=["json", "markdown", "pdf", "detailed_pdf"],
+    )
     assert not out.get("pdf_error"), out.get("pdf_error")
     md_path = Path(out["files"]["markdown"])
     md = md_path.read_text()
@@ -185,6 +188,7 @@ def test_report_markdown_and_pdf_include_remediation(tmp_path: Path) -> None:
     assert "Fix steps" in md or "fix steps" in md.lower() or "- **Fix steps:**" in md
     assert FIX_COMMANDS_LABEL in md or "read-only" in md.lower()
     assert REMEDIATION_SECTION_FOOTER in md
+    assert "Book a call to fix the findings" in md
     assert BOOK_A_CALL_URL in md
     assert out["cta"]["url"].startswith(BOOK_A_CALL_URL)
     assert out["cta"].get("review_findings_url") == BOOK_A_CALL_URL
@@ -194,13 +198,38 @@ def test_report_markdown_and_pdf_include_remediation(tmp_path: Path) -> None:
     assert "Elastic IP" in md
     assert "snapshot" in md.lower()
 
-    pdf_path = Path(out["files"]["pdf"])
-    assert pdf_path.stat().st_size > 1000
+    # JSON findings carry structured remediation fields.
+    import json
+
+    payload = json.loads(Path(out["files"]["json"]).read_text())
+    assert payload["findings"]
+    sample = payload["findings"][0]
+    assert sample.get("why_it_matters")
+    assert sample.get("fix_steps")
+    assert sample.get("effort")
+    assert sample.get("get_help")
+    assert "OneSeven Tech" in sample["get_help"]
+
     from pypdf import PdfReader
 
-    text = "\n".join((p.extract_text() or "") for p in PdfReader(str(pdf_path)).pages)
-    assert "Why:" in text or "Effort" in text or "Fix steps" in text or "read-only" in text.lower()
-    assert "book-a-call" in text or "oneseventech.com" in text
+    # Executive brief: CTA only — no fix steps / CLI dump.
+    exec_path = Path(out["files"]["pdf"])
+    assert exec_path.stat().st_size > 1000
+    exec_text = "\n".join((p.extract_text() or "") for p in PdfReader(str(exec_path)).pages)
+    assert "Book a call to fix the findings" in exec_text
+    assert "book-a-call" in exec_text or "oneseventech.com" in exec_text
+    assert "put-public-access-block" not in exec_text
+    assert FIX_COMMANDS_LABEL.split("(")[0].strip() not in exec_text
+    assert "Findings by severity" not in exec_text
+
+    # Detailed engineer PDF: why / steps / commands / get_help.
+    detail_path = Path(out["files"]["detailed_pdf"])
+    assert detail_path.stat().st_size > 1000
+    detail_text = "\n".join((p.extract_text() or "") for p in PdfReader(str(detail_path)).pages)
+    assert "Findings by severity" in detail_text
+    assert "Why:" in detail_text or "Effort" in detail_text or "read-only" in detail_text.lower()
+    assert "Book a call to fix the findings" in detail_text
+    assert "OneSeven Tech" in detail_text
 
 
 def test_report_to_markdown_samples_three_findings() -> None:

@@ -15,7 +15,7 @@ from .untrusted import format_untrusted_plain, strip_untrusted_controls
 BOOK_A_CALL_URL = "https://www.oneseventech.com/book-a-call"
 PARTNER_FINDER_URL = "https://partners.amazonaws.com/"
 REMEDIATION_SECTION_FOOTER = (
-    f"Want us to fix these for you? Book a call: {BOOK_A_CALL_URL}"
+    f"Book a call to fix the findings: {BOOK_A_CALL_URL}"
 )
 FIX_COMMANDS_LABEL = (
     "Commands to run yourself (this MCP is read-only and will not execute them)"

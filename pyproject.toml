@@ -38,14 +38,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pypdf>=4", "pyyaml>=6"]
+dev = ["pytest>=8", "pypdf>=4", "pyyaml>=6", "pymupdf>=1.24"]
 
 [project.scripts]
 aws-diagnostics-mcp = "aws_diagnostics_mcp.server:main"
 
 [project.urls]
 Homepage = "https://oneseventech.com"
-"Review Your Findings" = "https://oneseventech.com/book-a-call"
+"Book a call to fix the findings" = "https://www.oneseventech.com/book-a-call"
 Repository = "https://github.com/17WebDev/aws-diagnostics-mcp"
 Issues = "https://github.com/17WebDev/aws-diagnostics-mcp/issues"
 

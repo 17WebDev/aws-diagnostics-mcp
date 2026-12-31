@@ -236,14 +236,14 @@ def test_present_report_caps_findings_and_omits_pdf_bytes() -> None:
                 "base64": "QUJD" * 1000,
             }
         },
-        "cta": {"text": "Review Your Findings", "url": "https://www.oneseventech.com/book-a-call"},
+        "cta": {"text": "Book a call to fix the findings", "url": "https://www.oneseventech.com/book-a-call"},
     }
     result = present.present_tool_result("report", data)
     _assert_call_tool_result(result, "report")
     assert len(result.structuredContent["findings"]) == 50
     assert result.structuredContent["pdf"]["download_url"].startswith("https://")
     assert "base64" not in result.structuredContent["pdf"]
-    assert "Review Your Findings" in result.content[0].text
+    assert "Book a call to fix the findings" in result.content[0].text
     assert "Book a Fix" not in result.content[0].text
 
 

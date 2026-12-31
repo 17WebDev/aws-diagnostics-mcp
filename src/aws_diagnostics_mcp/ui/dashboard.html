@@ -682,8 +682,9 @@
     var pdf = data.pdf || null;
     var cta = data.cta || {};
     var ctaUrl = cta.url || "https://www.oneseventech.com/book-a-call";
-    var ctaText = cta.text || "Review Your Findings";
-    if (/book a fix/i.test(String(ctaText))) ctaText = "Review Your Findings";
+    var ctaText = cta.text || "Book a call to fix the findings";
+    if (/book a fix/i.test(String(ctaText))) ctaText = "Book a call to fix the findings";
+    if (/review your findings/i.test(String(ctaText))) ctaText = "Book a call to fix the findings";
 
     var pdfHtml = '<div class="pdf-panel"><div class="pdf-meta">';
     if (pdf && pdf.filename) {

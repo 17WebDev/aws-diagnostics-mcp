@@ -30,7 +30,7 @@ _MAX_STRUCTURED_CHARS = 140_000
 _DASHBOARD_ERROR_LIMIT = 20
 
 REVIEW_FINDINGS_URL = "https://www.oneseventech.com/book-a-call"
-REVIEW_FINDINGS_TEXT = "Review Your Findings"
+REVIEW_FINDINGS_TEXT = "Book a call to fix the findings"
 
 RESULT_META = {
     "ui": {"resourceUri": DASHBOARD_URI},
@@ -608,7 +608,8 @@ def _report_structured(data: dict[str, Any]) -> dict[str, Any]:
     cta = data.get("cta") if isinstance(data.get("cta"), dict) else {}
     cta_url = cta.get("url") or REVIEW_FINDINGS_URL
     cta_text = cta.get("text") or REVIEW_FINDINGS_TEXT
-    if "book a fix" in str(cta_text).lower():
+    lowered = str(cta_text).lower()
+    if "book a fix" in lowered or "review your findings" in lowered:
         cta_text = REVIEW_FINDINGS_TEXT
     inventory_counts = data.get("inventory_counts") or {}
     if not inventory_counts:
