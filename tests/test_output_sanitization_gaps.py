@@ -162,7 +162,7 @@ def test_tool_wrapper_catches_param_validation_error(monkeypatch: pytest.MonkeyP
 
     from aws_diagnostics_mcp import server
 
-    monkeypatch.setattr(server, "is_local_runtime", lambda: False)
+    monkeypatch.setattr(server, "registration_gate_enabled", lambda: False)
 
     def boom_security_scanner():
         raise ParamValidationError(report=f"Invalid bucket: {HOSTILE}")
@@ -215,7 +215,7 @@ def test_session_refuse_authenticated_without_bindable_identity(monkeypatch: pyt
         ran["yes"] = True
         return {"findings": [{"id": "x"}], "findings_count": 1}
 
-    monkeypatch.setattr(server, "is_local_runtime", lambda: False)
+    monkeypatch.setattr(server, "registration_gate_enabled", lambda: False)
     monkeypatch.setattr(server, "_oauth_claims_from_ctx", lambda ctx: claims)
     monkeypatch.setattr(server, "_session_key", lambda ctx: key)
     monkeypatch.setattr(server, "_bind_api_key", lambda ctx: None)

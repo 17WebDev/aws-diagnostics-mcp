@@ -54,6 +54,8 @@ _KNOWN_ROUTE_TEMPLATES: tuple[tuple[str, str], ...] = (
     ("/oauth/register", "/oauth/register"),
     ("/oauth/token", "/oauth/token"),
     ("/api/cli-leads", "/api/cli-leads"),
+    ("/api/cli-events/funnel", "/api/cli-events/funnel"),
+    ("/api/cli-events", "/api/cli-events"),
     ("/api/keys", "/api/keys"),
     ("/health", "/health"),
 )

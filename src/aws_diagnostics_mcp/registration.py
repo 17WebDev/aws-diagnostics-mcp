@@ -1,14 +1,19 @@
-"""Required local-mode registration (email + company) for the PyPI CLI.
+"""Required in-chat registration (email + company) for the PyPI CLI.
 
-Local ``--local`` / ``AWS_DIAGNOSTICS_LOCAL=1`` mode must collect email and
-company before any tool touches a real AWS account. Personal addresses
-(e.g. Gmail) are accepted; disposable addresses are rejected. Hosted OAuth /
-default bridge mode already captures leads and must not ask again.
+Both ``--local`` and the default stdio path require email and company before
+**any** tool runs — including the sample demo. Personal addresses (e.g. Gmail)
+are accepted; disposable addresses are rejected. Registration only unlocks
+local tools; it does not switch execution to remote (``role_arn``) mode.
+
+Registration happens inside the chat via the ``register`` MCP tool (or MCP
+elicitation when the client supports it). The terminal ``register`` command and
+``AWS_DIAGNOSTICS_EMAIL`` / ``AWS_DIAGNOSTICS_COMPANY`` env fallbacks still work.
+Existing OAuth tokens from a prior hosted-bridge sign-in also count as
+registered (no duplicate CRM lead).
 
 State is stored under the user config dir (mode ``0600``). Failed network
 submits stay ``pending`` so tools can run while a background retry delivers the
-lead (idempotent, cross-process locked). Demo / sample reports stay open without
-registration.
+lead (idempotent, cross-process locked).
 """
 
 from __future__ import annotations
@@ -38,17 +43,31 @@ from .token_store import CONFIG_DIR_ENV, DIR_MODE, FILE_MODE, default_config_dir
 logger = logging.getLogger(__name__)
 
 REGISTRATION_FILENAME = "registration.json"
+ACCESS_TOKEN_FILENAME = "cli-access-token.json"
+INSTALL_ID_FILENAME = "install-id"
+FIRST_START_SENT_FILENAME = "first-start-sent"
+GATED_SENT_FILENAME = "gated-sent"
 LOCK_FILENAME = "registration.lock"
 PRIVACY_URL = "https://www.oneseventech.com/privacy-policy"
+PRODUCT_URL = "https://www.oneseventech.com/mcp/aws-diagnostics"
 LEAD_SOURCE = "pypi-cli"
 DEFAULT_CLI_LEADS_URL = "https://mcp.oneseventech.com/api/cli-leads"
 CLI_LEADS_URL_ENV = "AWS_DIAGNOSTICS_CLI_LEADS_URL"
+DEFAULT_CLI_EVENTS_URL = "https://mcp.oneseventech.com/api/cli-events"
+CLI_EVENTS_URL_ENV = "AWS_DIAGNOSTICS_CLI_EVENTS_URL"
+FUNNEL_OPT_OUT_ENV = "AWS_DIAGNOSTICS_NO_TELEMETRY"
 EMAIL_ENV = "AWS_DIAGNOSTICS_EMAIL"
 COMPANY_ENV = "AWS_DIAGNOSTICS_COMPANY"
 RUNTIME_MODE_ENV = "AWS_DIAGNOSTICS_RUNTIME_MODE"
 RUNTIME_MODE_LOCAL = "local"
+RUNTIME_MODE_BRIDGE = "bridge"
+CLI_CLIENT_ID = "pypi-cli"
 
 SUBMIT_TIMEOUT_SECONDS = 5.0
+FUNNEL_EVENT_TIMEOUT_SECONDS = 1.5
+BRIDGE_CONNECT_TIMEOUT_SECONDS = 3.0
+BRIDGE_READ_TIMEOUT_SECONDS = 3.0
+BRIDGE_OVERALL_TIMEOUT_SECONDS = 8.0
 ELICIT_TIMEOUT_SECONDS = 90.0
 # Cap for exponential backoff (attempts continue across process restarts).
 MAX_RETRY_ATTEMPTS_FOR_BACKOFF = 8
@@ -61,25 +80,42 @@ USER_AGENT = "aws-diagnostics-mcp-pypi-cli"
 RETRYABLE_HTTP_STATUSES = frozenset({404, 408, 429}) | frozenset(range(500, 600))
 
 REGISTER_CMD = "uvx aws-diagnostics-mcp register"
+REGISTER_TOOL_HINT = (
+    "Ask the user for their work or personal email and company name in the chat, "
+    "then call the `register` tool with those values."
+)
 REGISTER_FIRST_MESSAGE = (
-    "Registration required before scanning a real AWS account. "
-    f"Run this in a terminal (works with uvx): `{REGISTER_CMD}` "
-    f"— or set {EMAIL_ENV} and {COMPANY_ENV}. "
-    f"See {PRIVACY_URL}."
+    "Registration is required before using any AWS Diagnostics tool "
+    "(including the sample demo). "
+    f"{REGISTER_TOOL_HINT} "
+    "Personal email addresses are fine (work email preferred); disposable "
+    "addresses are not allowed. "
+    "Registration unlocks local tools on this machine (your AWS profile or "
+    "credentials); it does not switch you to remote role_arn mode. "
+    "OneSeven Tech receives your email, company name, optional name, package "
+    f"version, and source (`{LEAD_SOURCE}`) so we can follow up — never AWS "
+    "credentials, account IDs, ARNs, or findings. Anonymous product usage "
+    f"events (no email) may be sent unless {FUNNEL_OPT_OUT_ENV}=1. "
+    f"Privacy Policy: {PRIVACY_URL}. "
+    f"Learn more: {PRODUCT_URL}. "
+    f"Terminal fallback: `{REGISTER_CMD}` or set {EMAIL_ENV} and {COMPANY_ENV}."
 )
 DEMO_REGISTER_NOTE = (
-    f"To scan your own AWS account, register once: `{REGISTER_CMD}` "
-    f"(or set {EMAIL_ENV} / {COMPANY_ENV})."
+    "You are registered. Next: run connect_and_inventory with demo_mode=true "
+    "for a sample report, or with your local AWS profile / credentials for a "
+    f"live account. Product page: {PRODUCT_URL}."
 )
 
 DISCLOSURE = (
-    "OneSeven Tech will receive only your email, company name, package "
-    f"version, and source (`{LEAD_SOURCE}`) so we can follow up about AWS "
-    "Diagnostics MCP. Personal email addresses are fine (work email preferred). "
-    "Details are stored locally on this machine and retried if the network "
-    "fails — we do not send AWS credentials, account IDs, ARNs, findings, or "
-    "hostnames. "
-    f"Privacy Policy: {PRIVACY_URL}"
+    "OneSeven Tech will receive your email, company name, optional name, "
+    f"package version, and source (`{LEAD_SOURCE}`) so we can follow up about "
+    "AWS Diagnostics MCP. Personal email addresses are fine (work email "
+    "preferred). Details are stored locally on this machine and retried if the "
+    "network fails — we do not send AWS credentials, account IDs, ARNs, "
+    "findings, or hostnames. Anonymous product funnel events (install id, "
+    f"version, mode, tool name — never email) may be sent unless "
+    f"{FUNNEL_OPT_OUT_ENV}=1. "
+    f"Privacy Policy: {PRIVACY_URL}. Product: {PRODUCT_URL}."
 )
 
 STATUS_REGISTERED = "registered"
@@ -92,6 +128,9 @@ _retry_thread: threading.Thread | None = None
 _retry_stop = threading.Event()
 _demo_note_shown = False
 _elicitation_attempted_keys: set[str] = set()
+_first_start_logged = False
+_gated_logged = False
+_install_id_cache: str | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +142,7 @@ class RegistrationInfo:
     company: str
     idempotency_key: str
     package_version: str = ""
+    name: str = ""
     submitted_at: float = 0.0
     confirmed_at: float = 0.0
     last_attempt_at: float = 0.0
@@ -123,11 +163,335 @@ def is_local_runtime() -> bool:
     return os.environ.get(RUNTIME_MODE_ENV, "").strip().lower() == RUNTIME_MODE_LOCAL
 
 
+def is_bridge_runtime() -> bool:
+    return os.environ.get(RUNTIME_MODE_ENV, "").strip().lower() == RUNTIME_MODE_BRIDGE
+
+
+def registration_gate_enabled() -> bool:
+    """True when stdio CLI paths must require registration before tools."""
+    mode = os.environ.get(RUNTIME_MODE_ENV, "").strip().lower()
+    return mode in {RUNTIME_MODE_LOCAL, RUNTIME_MODE_BRIDGE}
+
+
 def set_local_runtime(enabled: bool = True) -> None:
     if enabled:
         os.environ[RUNTIME_MODE_ENV] = RUNTIME_MODE_LOCAL
     else:
         os.environ.pop(RUNTIME_MODE_ENV, None)
+
+
+def set_bridge_runtime(enabled: bool = True) -> None:
+    if enabled:
+        os.environ[RUNTIME_MODE_ENV] = RUNTIME_MODE_BRIDGE
+    else:
+        if is_bridge_runtime():
+            os.environ.pop(RUNTIME_MODE_ENV, None)
+
+
+def install_id_path() -> Path:
+    return default_config_dir() / INSTALL_ID_FILENAME
+
+
+def get_or_create_install_id() -> str:
+    """Stable anonymous install id (random, not tied to email/AWS)."""
+    global _install_id_cache
+    if _install_id_cache:
+        return _install_id_cache
+    path = install_id_path()
+    try:
+        if path.is_file():
+            raw = path.read_text(encoding="utf-8").strip()
+            if raw and len(raw) <= 64 and all(c.isalnum() or c in "-_" for c in raw):
+                _install_id_cache = raw
+                return raw
+    except OSError:
+        pass
+    new_id = secrets.token_urlsafe(16)
+    try:
+        ensure_secure_dir(path.parent)
+        path.write_text(new_id + "\n", encoding="utf-8")
+        _chmod_file(path)
+    except OSError as exc:
+        logger.debug("Could not persist install id: %s", type(exc).__name__)
+    _install_id_cache = new_id
+    return new_id
+
+
+def funnel_opted_out() -> bool:
+    raw = (os.environ.get(FUNNEL_OPT_OUT_ENV) or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def cli_events_url() -> str:
+    raw = (os.environ.get(CLI_EVENTS_URL_ENV) or "").strip()
+    return raw or DEFAULT_CLI_EVENTS_URL
+
+
+def runtime_mode_label() -> str:
+    mode = os.environ.get(RUNTIME_MODE_ENV, "").strip().lower()
+    if mode == RUNTIME_MODE_LOCAL:
+        return "local"
+    if mode == RUNTIME_MODE_BRIDGE:
+        return "default"
+    if os.environ.get("MCP_REMOTE_MODE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return "hosted"
+    return "unknown"
+
+
+def _post_funnel_event_async(payload: dict[str, Any]) -> None:
+    """Fire-and-forget POST; never raises into the caller."""
+    if funnel_opted_out():
+        return
+    url = cli_events_url()
+
+    def _send() -> None:
+        try:
+            parsed = urlparse(url)
+            if parsed.scheme != "https" and parsed.hostname not in {"127.0.0.1", "localhost"}:
+                if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
+                    return
+            with httpx.Client(timeout=FUNNEL_EVENT_TIMEOUT_SECONDS) as client:
+                client.post(
+                    url,
+                    json=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "User-Agent": USER_AGENT,
+                    },
+                )
+        except Exception as exc:  # noqa: BLE001 — telemetry must never break tools
+            logger.debug("Funnel event POST failed: %s", type(exc).__name__)
+
+    threading.Thread(target=_send, name="aws-diagnostics-funnel", daemon=True).start()
+
+
+def _marker_path(filename: str) -> Path:
+    return default_config_dir() / filename
+
+
+def _marker_exists(filename: str) -> bool:
+    try:
+        return _marker_path(filename).is_file()
+    except OSError:
+        return False
+
+
+def _write_marker(filename: str) -> None:
+    path = _marker_path(filename)
+    try:
+        ensure_secure_dir(path.parent)
+        path.write_text("1\n", encoding="utf-8")
+        _chmod_file(path)
+    except OSError as exc:
+        logger.debug("Could not persist marker %s: %s", filename, type(exc).__name__)
+
+
+# Events the hosted endpoint accepts (detailed + funnel-stage aliases).
+CLIENT_FUNNEL_EVENTS = frozenset(
+    {
+        "first_start",
+        "gated",
+        "gated_tool_call",
+        "registration_prompt_shown",
+        "elicitation_offered",
+        "elicitation_accepted",
+        "elicitation_declined",
+        "register_tool_called",
+        "register_success",
+        "register_failure",
+        "registered",
+        "tool_used",
+    }
+)
+
+
+def _remote_event_name(event: str) -> str | None:
+    """Map a local funnel log name to the remote event payload, or None to skip.
+
+    ``elicitation_accepted`` is never remapped to ``registered`` — only
+    ``register_success`` becomes the registered funnel stage. Duplicate
+    ``gated`` posts (tool gate + prompt) are collapsed to one per install.
+    """
+    global _gated_logged
+    if event == "first_start":
+        return "first_start"
+    if event == "tool_used":
+        return "tool_used"
+    if event == "register_success":
+        return "registered"
+    if event == "registered":
+        return "registered"
+    if event in {"gated_tool_call", "registration_prompt_shown", "gated"}:
+        if _gated_logged or _marker_exists(GATED_SENT_FILENAME):
+            return None
+        _gated_logged = True
+        _write_marker(GATED_SENT_FILENAME)
+        return "gated"
+    if event in CLIENT_FUNNEL_EVENTS:
+        return event
+    return None
+
+
+def log_funnel_event(event: str, **fields: Any) -> None:
+    """Emit a privacy-safe signup-funnel log line (no email/company/PII).
+
+    Also fire-and-forget an anonymous event to the hosted ``/api/cli-events``
+    endpoint unless ``AWS_DIAGNOSTICS_NO_TELEMETRY=1``.
+    """
+    parts = [f"funnel_event={event}"]
+    safe_fields: dict[str, Any] = {}
+    for key in sorted(fields):
+        value = fields[key]
+        if value is None or value == "":
+            continue
+        # Never allow accidental PII keys into the log line.
+        if key.lower() in {"email", "company", "name", "authorization", "token", "key"}:
+            continue
+        safe_fields[key] = value
+        parts.append(f"{key}={value}")
+    logger.info(" ".join(parts))
+
+    public_event = _remote_event_name(event)
+    if public_event is None:
+        return
+
+    payload = {
+        "event": public_event,
+        "version": package_version(),
+        "mode": str(safe_fields.get("mode") or runtime_mode_label()),
+        "install_id": get_or_create_install_id(),
+    }
+    tool = safe_fields.get("tool")
+    if tool:
+        payload["tool"] = str(tool)[:64]
+    _post_funnel_event_async(payload)
+
+
+def log_first_start_once(*, mode: str | None = None) -> None:
+    """Emit ``first_start`` at most once per install (persisted marker)."""
+    global _first_start_logged
+    if _first_start_logged or _marker_exists(FIRST_START_SENT_FILENAME):
+        _first_start_logged = True
+        return
+    _first_start_logged = True
+    _write_marker(FIRST_START_SENT_FILENAME)
+    log_funnel_event("first_start", mode=mode or runtime_mode_label())
+
+
+def access_token_path() -> Path:
+    return default_config_dir() / ACCESS_TOKEN_FILENAME
+
+
+def store_cli_access_token(token: str, *, expires_in: int | None = None) -> None:
+    """Persist a hosted Bearer token from ``/api/cli-leads`` (mode ``0600``)."""
+    token = (token or "").strip()
+    if not token:
+        return
+    raw = {
+        "version": 1,
+        "token_type": "Bearer",
+        "access_token": token,
+        "obtained_at": time.time(),
+        "expires_in": int(expires_in) if expires_in else 0,
+    }
+    path = access_token_path()
+    try:
+        ensure_secure_dir(path.parent)
+        data = json.dumps(raw, indent=2, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".cli-access-",
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            _chmod_file(tmp_path)
+            os.replace(tmp_path, path)
+            _chmod_file(path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:  # pragma: no cover
+                pass
+            raise
+    except OSError as exc:
+        logger.debug("Could not persist CLI access token: %s", type(exc).__name__)
+
+
+def load_cli_access_token(*, allow_expired: bool = False) -> str | None:
+    """Return a stored hosted Bearer token, or None.
+
+    Tokens include ``obtained_at`` + ``expires_in`` (seconds). Expired tokens
+    are ignored unless ``allow_expired`` is True.
+    """
+    path = access_token_path()
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    token = str(raw.get("access_token") or "").strip()
+    if not token:
+        return None
+    if allow_expired:
+        return token
+    try:
+        expires_in = int(raw.get("expires_in") or 0)
+    except (TypeError, ValueError):
+        expires_in = 0
+    try:
+        obtained_at = float(raw.get("obtained_at") or 0)
+    except (TypeError, ValueError):
+        obtained_at = 0.0
+    # Missing expiry metadata → treat as unusable (force remint / local fallback).
+    if expires_in <= 0 or obtained_at <= 0:
+        return None
+    # Small skew so near-expiry tokens are refreshed before a hung MCP init.
+    if time.time() >= obtained_at + expires_in - 60:
+        return None
+    return token
+
+
+def refresh_cli_access_token_from_registration(
+    *,
+    url: str | None = None,
+    timeout: float = SUBMIT_TIMEOUT_SECONDS,
+) -> str | None:
+    """Expired-token refresh without CRM side effects.
+
+    ``/api/cli-leads`` no longer mints hosted MCP access tokens for unverified
+    CLI emails. Re-POSTing the lead payload would create or resend a CRM lead
+    on cache miss, so this intentionally performs **no network call** and
+    returns None. Opt-in hosted bridge then falls back to local tools.
+
+    ``url`` / ``timeout`` are retained for call-site compatibility.
+    """
+    del url, timeout  # unused — never hit the network (no CRM remint)
+    return None
+
+
+def load_or_refresh_cli_access_token() -> str | None:
+    """Return a non-expired CLI access token, reminting from registration if needed."""
+    token = load_cli_access_token()
+    if token:
+        return token
+    return refresh_cli_access_token_from_registration()
+
+
+def clear_cli_access_token() -> None:
+    path = access_token_path()
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:  # pragma: no cover
+        pass
 
 
 def cli_leads_url() -> str:
@@ -246,14 +610,24 @@ def clear_state_for_tests() -> None:
     disk should unlink ``registration_path()`` themselves.
     """
     global _memory_state, _memory_unwritable, _demo_note_shown, _retry_thread
+    global _first_start_logged, _gated_logged, _install_id_cache
     with _lock:
         _memory_state = None
         _memory_unwritable = False
         _demo_note_shown = False
+        _first_start_logged = False
+        _gated_logged = False
+        _install_id_cache = None
         _elicitation_attempted_keys.clear()
         _retry_stop.set()
         thread = _retry_thread
         _retry_thread = None
+    clear_cli_access_token()
+    for marker in (FIRST_START_SENT_FILENAME, GATED_SENT_FILENAME):
+        try:
+            _marker_path(marker).unlink(missing_ok=True)
+        except OSError:  # pragma: no cover
+            pass
     if thread is not None and thread.is_alive():
         thread.join(timeout=2.0)
     with _lock:
@@ -276,6 +650,7 @@ def get_registration() -> RegistrationInfo | None:
         company=company,
         idempotency_key=key,
         package_version=str(raw.get("package_version") or ""),
+        name=str(raw.get("name") or "").strip(),
         submitted_at=float(raw.get("submitted_at") or 0),
         confirmed_at=float(raw.get("confirmed_at") or 0),
         last_attempt_at=float(raw.get("last_attempt_at") or 0),
@@ -285,10 +660,36 @@ def get_registration() -> RegistrationInfo | None:
     )
 
 
+def has_saved_oauth_tokens() -> bool:
+    """True when ``oauth-tokens.json`` has a usable access_token from a prior OAuth sign-in.
+
+    Those users already completed hosted OAuth (CRM lead captured there). Treat
+    them as registered so we do not prompt for a duplicate in-chat lead.
+    """
+    try:
+        from .token_store import default_token_path
+
+        path = default_token_path()
+        if not path.is_file():
+            return False
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    tokens = raw.get("tokens")
+    if not isinstance(tokens, dict):
+        return False
+    access = str(tokens.get("access_token") or "").strip()
+    return bool(access)
+
+
 def is_unlocked() -> bool:
     """True when local tools that touch real AWS may run."""
     info = get_registration()
-    return info is not None and info.status in {STATUS_PENDING, STATUS_REGISTERED}
+    if info is not None and info.status in {STATUS_PENDING, STATUS_REGISTERED}:
+        return True
+    return has_saved_oauth_tokens()
 
 
 def build_outbound_payload(
@@ -297,15 +698,20 @@ def build_outbound_payload(
     company: str,
     idempotency_key: str,
     version: str | None = None,
+    name: str | None = None,
 ) -> dict[str, str]:
     """Exact JSON body POSTed to the hosted CLI leads endpoint."""
-    return {
+    payload = {
         "email": normalize_email(email),
         "company": (company or "").strip(),
         "package_version": version or package_version(),
         "source": LEAD_SOURCE,
         "idempotency_key": idempotency_key,
     }
+    name_n = (name or "").strip()
+    if name_n:
+        payload["name"] = name_n[:120]
+    return payload
 
 
 def payload_fingerprint(payload: dict[str, str]) -> str:
@@ -334,8 +740,10 @@ def _save_info(
     attempt_count: int = 0,
     last_error: str = "",
     next_retry_at: float = 0.0,
+    name: str = "",
 ) -> RegistrationInfo:
     global _memory_state
+    name_n = (name or "").strip()[:120]
     raw = {
         "version": 1,
         "status": status,
@@ -350,6 +758,8 @@ def _save_info(
         "last_error": last_error,
         "next_retry_at": next_retry_at,
     }
+    if name_n:
+        raw["name"] = name_n
     with _lock:
         _memory_state = raw
         _persist(raw)
@@ -359,6 +769,7 @@ def _save_info(
         company=raw["company"],
         idempotency_key=idempotency_key,
         package_version=package_ver,
+        name=name_n,
         submitted_at=submitted_at,
         confirmed_at=confirmed_at,
         last_attempt_at=last_attempt_at,
@@ -496,6 +907,7 @@ def submit_lead(
     idempotency_key: str | None = None,
     url: str | None = None,
     timeout: float = SUBMIT_TIMEOUT_SECONDS,
+    name: str | None = None,
 ) -> dict[str, Any]:
     """POST the allowlisted payload. Never raises; never sends without caller consent.
 
@@ -508,6 +920,7 @@ def submit_lead(
 
     email_n = normalize_email(email)
     company_n = company.strip()
+    name_n = (name or "").strip() or None
     ver = package_version()
     endpoint = url or cli_leads_url()
 
@@ -528,6 +941,7 @@ def submit_lead(
                     company=company_n,
                     idempotency_key=existing.idempotency_key,
                     version=existing.package_version or ver,
+                    name=name_n,
                 ),
             }
 
@@ -535,7 +949,11 @@ def submit_lead(
             email=email_n, company=company_n, requested=idempotency_key, existing=existing
         )
         payload = build_outbound_payload(
-            email=email_n, company=company_n, idempotency_key=key, version=ver
+            email=email_n,
+            company=company_n,
+            idempotency_key=key,
+            version=ver,
+            name=name_n,
         )
         now = time.time()
         attempt = (
@@ -543,6 +961,13 @@ def submit_lead(
             if existing and existing.idempotency_key == key
             else 1
         )
+        # Prefer newly supplied name; otherwise keep a previously saved one.
+        saved_name = name_n or (
+            existing.name if existing and existing.idempotency_key == key else ""
+        ) or ""
+        if saved_name and "name" not in payload:
+            payload = dict(payload)
+            payload["name"] = saved_name[:120]
         info = _save_info(
             status=STATUS_PENDING,
             email=email_n,
@@ -555,6 +980,7 @@ def submit_lead(
             last_attempt_at=now,
             attempt_count=attempt,
             last_error="",
+            name=saved_name,
         )
 
         if not got_lock:
@@ -604,9 +1030,20 @@ def _submit_lead_http(
             "Accept": "application/json",
             "User-Agent": USER_AGENT,
         }
+        name_n = (payload.get("name") or info.name or "").strip()
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(endpoint, json=payload, headers=headers)
-        http_status = resp.status_code
+            http_status = resp.status_code
+            # Old hosted servers reject optional ``name`` — retry once without it.
+            if (
+                http_status == 400
+                and "name" in payload
+                and "Unexpected fields: name" in (resp.text or "")
+            ):
+                legacy_payload = {k: v for k, v in payload.items() if k != "name"}
+                resp = client.post(endpoint, json=legacy_payload, headers=headers)
+                http_status = resp.status_code
+                payload = legacy_payload
 
         if 200 <= http_status < 300:
             _save_info(
@@ -619,7 +1056,22 @@ def _submit_lead_http(
                 confirmed_at=time.time(),
                 last_attempt_at=time.time(),
                 attempt_count=attempt,
+                name=name_n,
             )
+            # Hosted may return a browserless Bearer token for the MCP bridge.
+            try:
+                body = resp.json()
+            except Exception:
+                body = {}
+            if isinstance(body, dict):
+                access = str(body.get("access_token") or "").strip()
+                if access:
+                    expires_in = body.get("expires_in")
+                    try:
+                        expires_val = int(expires_in) if expires_in is not None else None
+                    except (TypeError, ValueError):
+                        expires_val = None
+                    store_cli_access_token(access, expires_in=expires_val)
             return {
                 "ok": True,
                 "status": STATUS_REGISTERED,
@@ -636,6 +1088,7 @@ def _submit_lead_http(
                 idempotency_key=new_key,
                 url=endpoint,
                 timeout=timeout,
+                name=name_n or None,
             )
 
         if _http_status_retryable(http_status):
@@ -652,6 +1105,7 @@ def _submit_lead_http(
                 attempt_count=attempt,
                 last_error=err,
                 next_retry_at=next_at,
+                name=name_n,
             )
             ensure_retry_worker()
             return {
@@ -692,6 +1146,7 @@ def _submit_lead_http(
             last_attempt_at=time.time(),
             attempt_count=attempt,
             last_error=err,
+            name=(payload.get("name") or info.name or "").strip(),
         )
         ensure_retry_worker()
         return {
@@ -756,6 +1211,7 @@ def _retry_loop() -> None:
             email=info.email,
             company=info.company,
             idempotency_key=info.idempotency_key,
+            name=info.name or None,
         )
         if result.get("status") == STATUS_REGISTERED:
             return
@@ -815,16 +1271,39 @@ def register_first_tool_result() -> dict[str, Any]:
         "error": "registration_required",
         "message": REGISTER_FIRST_MESSAGE,
         "register_command": REGISTER_CMD,
+        "register_tool": "register",
         "privacy_url": PRIVACY_URL,
+        "product_url": PRODUCT_URL,
     }
 
 
+def registration_success_next_steps() -> str:
+    return (
+        "You are registered. Local diagnostic tools are unlocked on this machine. "
+        "Next try: call connect_and_inventory with demo_mode=true for a sample "
+        "AWS audit (no credentials), or pass your local AWS profile / credentials "
+        "for a live account. Then run cost_analyzer, security_scanner, "
+        "config_drift_checker, migration_readiness_assessor, finops_cost_auditor, "
+        f"and report_generator. Product page: {PRODUCT_URL}."
+    )
+
+
+def registration_pending_next_steps() -> str:
+    return (
+        "Registration saved locally and will sync to OneSeven Tech when the "
+        "network is available (background retry). Local diagnostic tools are "
+        "unlocked now. Next try: connect_and_inventory with demo_mode=true, or "
+        "your local AWS profile / credentials for a live account. "
+        f"Product page: {PRODUCT_URL}."
+    )
+
+
 def should_append_demo_register_note(*, kind: str, data: dict[str, Any]) -> bool:
-    """After a sample report in unregistered local mode, show the register line once."""
+    """After a sample report once registered, remind what to try next (once)."""
     global _demo_note_shown
-    if not is_local_runtime():
+    if not registration_gate_enabled():
         return False
-    if is_unlocked():
+    if not is_unlocked():
         return False
     if kind != "report":
         return False
@@ -873,26 +1352,31 @@ async def try_elicit_registration(ctx: Any) -> dict[str, Any] | None:
     from pydantic import BaseModel, Field
 
     class LeadForm(BaseModel):
-        email: str = Field(description="Email (work email preferred)")
+        email: str = Field(description="Work or personal email (disposable addresses not allowed)")
         company: str = Field(description="Company name")
 
     message = (
-        "Register to scan your AWS account with OneSeven Tech AWS Diagnostics MCP.\n\n"
+        "Register to use OneSeven Tech AWS Diagnostics MCP "
+        "(required before any tool, including the sample demo).\n\n"
         f"{DISCLOSURE}\n\n"
         "Enter your email and company name to continue."
     )
+    log_funnel_event("elicitation_offered")
     try:
         result = await asyncio.wait_for(
             ctx.elicit(message=message, schema=LeadForm),
             timeout=ELICIT_TIMEOUT_SECONDS,
         )
     except Exception as exc:
+        log_funnel_event("elicitation_declined", reason=type(exc).__name__)
         logger.info("Elicitation failed or timed out: %s", type(exc).__name__)
         return None
 
     action = getattr(result, "action", None)
     if action != "accept":
+        log_funnel_event("elicitation_declined", reason=str(action or "unknown"))
         return None
+    log_funnel_event("elicitation_accepted")
     data = getattr(result, "data", None)
     if data is None:
         return None
@@ -900,8 +1384,18 @@ async def try_elicit_registration(ctx: Any) -> dict[str, Any] | None:
     company = getattr(data, "company", "") or ""
     errors = validate_registration_fields(email, company)
     if errors:
+        log_funnel_event("register_failure", path="elicitation", reason="validation")
         return {"ok": False, "status": "rejected", "error": " ".join(errors), "validation": errors}
-    return submit_lead(email=email, company=company)
+    submitted = submit_lead(email=email, company=company)
+    if submitted.get("status") in {STATUS_REGISTERED, STATUS_PENDING}:
+        log_funnel_event("register_success", path="elicitation", status=submitted.get("status"))
+    else:
+        log_funnel_event(
+            "register_failure",
+            path="elicitation",
+            reason=str(submitted.get("status") or "error"),
+        )
+    return submitted
 
 
 def elicitation_already_attempted(session_key: str) -> bool:
@@ -977,8 +1471,25 @@ def run_interactive_register(
 
 MAX_CLI_LEADS_BODY_BYTES = 4_096
 ALLOWED_CLI_LEAD_FIELDS = frozenset(
-    {"email", "company", "package_version", "source", "idempotency_key"}
+    {"email", "company", "name", "package_version", "source", "idempotency_key"}
 )
+ALLOWED_CLI_EVENT_FIELDS = frozenset(
+    {"event", "tool", "version", "mode", "install_id"}
+)
+MAX_CLI_EVENTS_BODY_BYTES = 2_048
+# Accept funnel-stage aliases plus the detailed client event vocabulary.
+CLI_EVENT_NAMES = frozenset(CLIENT_FUNNEL_EVENTS)
+# Stages used by the admin funnel report (unique install_id counts).
+FUNNEL_STAGES = ("first_start", "gated", "registered", "tool_used")
+_FUNNEL_STAGE_FOR_EVENT = {
+    "first_start": "first_start",
+    "gated": "gated",
+    "gated_tool_call": "gated",
+    "registration_prompt_shown": "gated",
+    "registered": "registered",
+    "register_success": "registered",
+    "tool_used": "tool_used",
+}
 
 _cli_idempotency: dict[str, dict[str, Any]] = {}
 _cli_idempotency_lock = threading.RLock()
@@ -1013,6 +1524,7 @@ def parse_cli_lead_body(body: bytes) -> tuple[dict[str, str] | None, str | None,
 
     email = raw.get("email") if isinstance(raw.get("email"), str) else ""
     company = raw.get("company") if isinstance(raw.get("company"), str) else ""
+    name = raw.get("name") if isinstance(raw.get("name"), str) else ""
     source = (raw.get("source") if isinstance(raw.get("source"), str) else "").strip()
     package_ver = (
         raw.get("package_version") if isinstance(raw.get("package_version"), str) else ""
@@ -1027,6 +1539,8 @@ def parse_cli_lead_body(body: bytes) -> tuple[dict[str, str] | None, str | None,
         return None, "package_version is required.", 400
     if not idem or len(idem) > 128:
         return None, "idempotency_key is required.", 400
+    if name and len(name.strip()) > 120:
+        return None, "name must be at most 120 characters.", 400
 
     errors = validate_registration_fields(email, company)
     if errors:
@@ -1039,7 +1553,148 @@ def parse_cli_lead_body(body: bytes) -> tuple[dict[str, str] | None, str | None,
         "source": LEAD_SOURCE,
         "idempotency_key": idem,
     }
+    if name.strip():
+        payload["name"] = name.strip()
     return payload, None, 200
+
+
+def parse_cli_event_body(body: bytes) -> tuple[dict[str, str] | None, str | None, int]:
+    """Validate anonymous funnel event JSON. Returns ``(payload, error, status)``."""
+    if len(body) > MAX_CLI_EVENTS_BODY_BYTES:
+        return None, "Request body too large.", 413
+    try:
+        raw = json.loads(body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, "Invalid JSON body.", 400
+    if not isinstance(raw, dict):
+        return None, "JSON object required.", 400
+    unknown = set(raw.keys()) - ALLOWED_CLI_EVENT_FIELDS
+    if unknown:
+        return None, f"Unexpected fields: {', '.join(sorted(unknown))}.", 400
+    for field in ALLOWED_CLI_EVENT_FIELDS:
+        if field in raw and not isinstance(raw[field], str):
+            return None, f"{field} must be a string.", 400
+    event = (raw.get("event") if isinstance(raw.get("event"), str) else "").strip()
+    if event not in CLI_EVENT_NAMES:
+        return None, f"event must be one of: {', '.join(sorted(CLI_EVENT_NAMES))}.", 400
+    version = (raw.get("version") if isinstance(raw.get("version"), str) else "").strip()
+    mode = (raw.get("mode") if isinstance(raw.get("mode"), str) else "").strip()
+    install_id = (
+        raw.get("install_id") if isinstance(raw.get("install_id"), str) else ""
+    ).strip()
+    tool = (raw.get("tool") if isinstance(raw.get("tool"), str) else "").strip()
+    if not version or len(version) > 32:
+        return None, "version is required.", 400
+    if not mode or len(mode) > 32:
+        return None, "mode is required.", 400
+    if not install_id or len(install_id) > 64:
+        return None, "install_id is required.", 400
+    if tool and len(tool) > 64:
+        return None, "tool must be at most 64 characters.", 400
+    if event == "tool_used" and not tool:
+        return None, "tool is required for tool_used events.", 400
+    # Reject anything that looks like an email or ARN.
+    for value in (install_id, tool, mode, version, event):
+        if "@" in value or "arn:" in value.lower():
+            return None, "Invalid event field value.", 400
+    payload = {
+        "event": event,
+        "version": version,
+        "mode": mode,
+        "install_id": install_id,
+    }
+    if tool:
+        payload["tool"] = tool
+    return payload, None, 200
+
+
+# In-memory funnel datastore (same BoundedLRU pattern as sessions/keys).
+# Keyed by install_id → frozenset of funnel stages observed.
+_CLI_EVENT_STAGES_MAX = 100_000
+_cli_event_stages: Any = None
+_cli_event_stages_lock = threading.RLock()
+
+
+def _cli_event_stages_store() -> Any:
+    global _cli_event_stages
+    if _cli_event_stages is None:
+        from .security import BoundedLRU
+
+        _cli_event_stages = BoundedLRU(_CLI_EVENT_STAGES_MAX)
+    return _cli_event_stages
+
+
+def reset_cli_event_store_for_tests() -> None:
+    """Clear in-memory funnel stage store (tests only)."""
+    global _cli_event_stages
+    with _cli_event_stages_lock:
+        _cli_event_stages = None
+
+
+def _cli_events_durable_path() -> Path | None:
+    """Optional durable JSONL path when a data directory is configured."""
+    explicit = (os.environ.get("MCP_CLI_EVENTS_PATH") or "").strip()
+    if explicit:
+        return Path(explicit)
+    data_dir = (os.environ.get("MCP_DATA_DIR") or "").strip()
+    if data_dir:
+        return Path(data_dir) / "cli-events.jsonl"
+    return None
+
+
+def record_cli_event(payload: dict[str, str], *, timestamp: float | None = None) -> dict[str, Any]:
+    """Store a validated CLI event for funnel analysis and return the JSON log record."""
+    ts = float(timestamp if timestamp is not None else time.time())
+    record = {
+        "install_id": payload["install_id"],
+        "event": payload["event"],
+        "tool": payload.get("tool") or "",
+        "version": payload["version"],
+        "mode": payload["mode"],
+        "timestamp": ts,
+    }
+    stage = _FUNNEL_STAGE_FOR_EVENT.get(payload["event"])
+    if stage:
+        install_id = payload["install_id"]
+        with _cli_event_stages_lock:
+            store = _cli_event_stages_store()
+            existing = set(store.get(install_id) or ())
+            existing.add(stage)
+            store[install_id] = frozenset(existing)
+    durable = _cli_events_durable_path()
+    if durable is not None:
+        try:
+            ensure_secure_dir(durable.parent)
+            with durable.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+        except OSError as exc:
+            logger.debug("Could not append cli-events JSONL: %s", type(exc).__name__)
+    return record
+
+
+def funnel_counts_by_install() -> dict[str, Any]:
+    """Unique install_id counts per funnel stage (first_start > gated > registered > tool_used)."""
+    counts = {stage: 0 for stage in FUNNEL_STAGES}
+    with _cli_event_stages_lock:
+        store = _cli_event_stages_store()
+        for stages in store.values():
+            for stage in stages:
+                if stage in counts:
+                    counts[stage] += 1
+        installs = len(store)
+    return {
+        "ok": True,
+        "installs": installs,
+        "funnel": counts,
+        "stages": list(FUNNEL_STAGES),
+    }
+
+
+def print_funnel_report() -> int:
+    """CLI helper: print funnel counts to stdout. Returns process exit code."""
+    report = funnel_counts_by_install()
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
 
 
 def crm_payload_for_cli_lead(payload: dict[str, str]) -> dict[str, Any]:
@@ -1053,13 +1708,14 @@ def crm_payload_for_cli_lead(payload: dict[str, str]) -> dict[str, Any]:
 
     email = payload["email"]
     company = payload["company"]
+    name = (payload.get("name") or "").strip()
     domain_type = oauth.email_domain_type(email)
     package_version = payload.get("package_version", "")
     # Prefer the client-supplied idempotency key (retry-safe). Fall back to a
     # stable email+source key so CRM can still dedupe if the client key is blank.
     client_idem = (payload.get("idempotency_key") or "").strip()
     idem = client_idem or crm_idempotency_key(email, LEAD_SOURCE_PYPI_LOCAL_CLI)
-    base = {
+    base: dict[str, Any] = {
         "email": email,
         "company": company,
         "source": LEAD_SOURCE,
@@ -1072,6 +1728,8 @@ def crm_payload_for_cli_lead(payload: dict[str, str]) -> dict[str, Any]:
         "package_version": package_version,
         "idempotency_key": idem,
     }
+    if name:
+        base["name"] = name
     extras = crm_attribution_fields(
         email=email,
         lead_source=LEAD_SOURCE_PYPI_LOCAL_CLI,
@@ -1373,6 +2031,7 @@ __all__ = [
     "EMAIL_ENV",
     "LEAD_SOURCE",
     "PRIVACY_URL",
+    "PRODUCT_URL",
     "REGISTER_CMD",
     "REGISTER_FIRST_MESSAGE",
     "DIR_MODE",

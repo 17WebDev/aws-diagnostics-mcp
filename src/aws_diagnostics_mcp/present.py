@@ -468,11 +468,18 @@ def _inventory_structured(data: dict[str, Any]) -> dict[str, Any]:
     else:
         regions_enabled_n = regions_enabled
         regions_enabled_list = []
-    return {
+    # Registration gate copy is product-authored; keep it intact (no 512-char trim).
+    if data.get("registration_required"):
+        err = data.get("error") or data.get("message")
+    elif data.get("error"):
+        err = _customer_error_text(data["error"])
+    else:
+        err = data.get("error")
+    payload: dict[str, Any] = {
         "kind": "inventory",
         **_structured_notice(),
         "connected": data.get("connected"),
-        "error": _customer_error_text(data["error"]) if data.get("error") else data.get("error"),
+        "error": err,
         "account_hash": data.get("account_hash"),
         "principal_type": data.get("principal_type"),
         "regions_enabled": regions_enabled_n,
@@ -482,6 +489,12 @@ def _inventory_structured(data: dict[str, Any]) -> dict[str, Any]:
         **_errors_fields(data),
         "next_step": data.get("next_step"),
     }
+    if data.get("registration_required"):
+        payload["registration_required"] = True
+        for key in ("register_tool", "register_command", "privacy_url", "product_url", "message"):
+            if data.get(key) is not None:
+                payload[key] = data.get(key)
+    return payload
 
 
 def _cost_structured(data: dict[str, Any]) -> dict[str, Any]:
@@ -682,6 +695,13 @@ def markdown_for(kind: str, data: dict[str, Any]) -> str:
         return "\n".join([
             *_untrusted_notice_lines(),
             f"**Error:** {_escape_md(data['error'])}",
+        ])
+    if kind == "inventory" and data.get("registration_required"):
+        # Trusted product copy — do not truncate via sanitize_error_text (512-char cap).
+        msg = data.get("message") or data.get("error") or "Registration is required."
+        return "\n".join([
+            *_untrusted_notice_lines(),
+            f"**Registration required:** {_escape_md(msg)}",
         ])
     if kind == "inventory" and data.get("connected") is False:
         return "\n".join([

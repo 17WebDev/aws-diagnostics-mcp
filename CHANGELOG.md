@@ -18,6 +18,59 @@
   `MCP_KEY_SECRET` is missing. Access tokens were already signed; auth codes
   remain short-lived in-memory (5-minute TTL).
 
+## 0.2.3
+
+In-chat registration before any tool (signup funnel fix for PyPI / `uvx`).
+
+### Added
+
+- `register` MCP tool (email + company; optional name/role) for in-chat signup
+  in any MCP client. Posts to `/api/cli-leads` with the same payload,
+  idempotency, and retry behavior as the terminal `register` command.
+  Optional name is forwarded to CRM and persisted across background retries.
+- Privacy-safe funnel logs plus anonymous fire-and-forget events to
+  `/api/cli-events` (detailed client events + funnel stages `first_start`,
+  `gated`, `registered`, `tool_used` with version, mode, install id — never
+  email/AWS). Structured JSON logging; in-memory funnel store; optional JSONL
+  when `MCP_DATA_DIR` / `MCP_CLI_EVENTS_PATH` is set. Authenticated
+  `GET /api/cli-events/funnel` (Bearer `MCP_ADMIN_TOKEN` or `MCP_KEY_SECRET`)
+  and `funnel-report` CLI. Opt out with `AWS_DIAGNOSTICS_NO_TELEMETRY=1`.
+- Existing `oauth-tokens.json` from a prior hosted OAuth sign-in counts as
+  registered (no duplicate CRM lead).
+
+### Changed
+
+- **Breaking:** registration is required before **any** diagnostic tool in both
+  `--local` and the default stdio path — including `demo_mode`. Prefer the
+  in-chat `register` tool or MCP elicitation; terminal `register` and
+  email/company env vars remain as fallbacks.
+- Default `uvx aws-diagnostics-mcp` no longer starts browser OAuth at connect
+  time (stderr authorize URLs were invisible to chat clients). Registration
+  unlocks **local** tools only (profile/credentials); it does not switch
+  execution to remote `role_arn` mode. Optional
+  `AWS_DIAGNOSTICS_HOSTED_BRIDGE=1` may attempt a Bearer bridge with ~3s
+  connect/read timeouts (and an overall deadline) and always falls back to
+  local on failure. **Deploy the hosted server before publishing this PyPI
+  client** (new clients retry without `name` if an older server rejects it).
+- `/api/cli-leads` no longer issues hosted MCP access tokens for unverified
+  CLI emails (OAuth remains the path to shared `/mcp`). Expired-token refresh
+  does not re-POST leads to CRM.
+- Hosted HTTP transport does not expose the `register` tool (OAuth already
+  captures the lead) and does not write CLI registration state to the shared
+  server config dir.
+- CLI events rate limit raised to ~300 requests/minute/IP.
+
+### Fixed
+
+- Outside MCP clients that completed OAuth Dynamic Client Registration but
+  never loaded `/oauth/authorize` because the sign-in URL was only printed to
+  stderr.
+- Returning users no longer hang MCP init on expired tokens, unreachable hosts,
+  or silent sockets; gate copy uses **Registration required** (full message,
+  not truncated) instead of **Connection failed**.
+- Funnel telemetry: `first_start` once per install; de-dupe double `gated`;
+  do not map `elicitation_accepted` to `registered` on failed flows.
+
 ## 0.2.2
 
 Migration readiness and FinOps tools (ships after 0.2.1).

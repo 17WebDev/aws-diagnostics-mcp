@@ -69,6 +69,8 @@ DEFAULT_SIGNUP_IP_LIMIT = 10
 DEFAULT_SIGNUP_IP_WINDOW_SECONDS = 600.0  # 10 minutes
 DEFAULT_SIGNUP_EMAIL_LIMIT = 5
 DEFAULT_SIGNUP_EMAIL_WINDOW_SECONDS = 3600.0  # 1 hour
+DEFAULT_CLI_EVENTS_IP_LIMIT = 300
+DEFAULT_CLI_EVENTS_IP_WINDOW_SECONDS = 60.0  # 1 minute
 
 
 class SlidingWindowRateLimiter:
@@ -114,6 +116,7 @@ class SlidingWindowRateLimiter:
 
 _signup_ip_limiter: SlidingWindowRateLimiter | None = None
 _signup_email_limiter: SlidingWindowRateLimiter | None = None
+_cli_events_ip_limiter: SlidingWindowRateLimiter | None = None
 _limiter_lock = threading.Lock()
 
 
@@ -149,15 +152,43 @@ def signup_email_limiter() -> SlidingWindowRateLimiter:
         return _signup_email_limiter
 
 
+def cli_events_ip_limiter() -> SlidingWindowRateLimiter:
+    global _cli_events_ip_limiter
+    with _limiter_lock:
+        if _cli_events_ip_limiter is None:
+            _cli_events_ip_limiter = SlidingWindowRateLimiter(
+                max_requests=_env_int(
+                    "MCP_CLI_EVENTS_IP_LIMIT", DEFAULT_CLI_EVENTS_IP_LIMIT
+                ),
+                window_seconds=float(
+                    os.environ.get(
+                        "MCP_CLI_EVENTS_IP_WINDOW_SECONDS",
+                        str(DEFAULT_CLI_EVENTS_IP_WINDOW_SECONDS),
+                    )
+                ),
+            )
+        return _cli_events_ip_limiter
+
+
 def reset_rate_limiters_for_tests() -> None:
-    global _signup_ip_limiter, _signup_email_limiter
+    global _signup_ip_limiter, _signup_email_limiter, _cli_events_ip_limiter
     with _limiter_lock:
         if _signup_ip_limiter is not None:
             _signup_ip_limiter.reset()
         if _signup_email_limiter is not None:
             _signup_email_limiter.reset()
+        if _cli_events_ip_limiter is not None:
+            _cli_events_ip_limiter.reset()
         _signup_ip_limiter = None
         _signup_email_limiter = None
+        _cli_events_ip_limiter = None
+
+
+def check_cli_events_rate_limits(*, ip: str) -> str | None:
+    """Return an error message when funnel events are rate limited, else None."""
+    if not cli_events_ip_limiter().allow(f"cli-events-ip:{ip}"):
+        return "Too many events from this network. Please try again later."
+    return None
 
 
 def client_ip_from_request(request: Any) -> str:

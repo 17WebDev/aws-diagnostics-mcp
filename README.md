@@ -14,18 +14,19 @@ A read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) serv
 | | |
 |---|---|
 | **Hosted Remote MCP Endpoint** | `https://mcp.oneseventech.com/mcp` (Streamable HTTP; MCP OAuth 2.1 — pass your read-only `role_arn` and required `external_id` per session) |
-| **PyPI CLI (default)** | [`aws-diagnostics-mcp`](https://pypi.org/project/aws-diagnostics-mcp/) — `uvx aws-diagnostics-mcp` bridges stdio clients to the hosted endpoint with OAuth |
-| **Offline local** | `uvx aws-diagnostics-mcp --local` (or `AWS_DIAGNOSTICS_LOCAL=1`) — stdio server on your machine; **registration required** before real AWS scans (sample `demo_mode` stays open) |
+| **PyPI CLI (default)** | [`aws-diagnostics-mcp`](https://pypi.org/project/aws-diagnostics-mcp/) — `uvx aws-diagnostics-mcp` runs stdio MCP with **in-chat registration** before any tool (including the sample demo) |
+| **Offline local** | `uvx aws-diagnostics-mcp --local` (or `AWS_DIAGNOSTICS_LOCAL=1`) — same gated stdio server on your machine using local AWS credentials |
 | **Support** | [mcp@oneseventech.com](mailto:mcp@oneseventech.com) |
 | **Privacy Policy** | [oneseventech.com/privacy-policy](https://www.oneseventech.com/privacy-policy) |
 | **Terms** | [oneseventech.com/terms](https://www.oneseventech.com/terms) |
 
 ## Tools
 
-Run the seven read-only tools in order:
+Register once, then run the seven read-only diagnostic tools in order:
 
 | # | Tool | Title | What it does |
 |---|------|-------|--------------|
+| 0 | `register` | Register Email & Company | In-chat signup (email + company; optional name/role). Required before any other tool, including the sample demo. Personal emails are fine; disposable addresses are rejected. |
 | 1 | `connect_and_inventory` | Connect & Inventory AWS Account | Validates read-only credentials or an IAM role (STS `GetCallerIdentity`) and inventories active regions, EC2, RDS, S3 buckets, Lambda, ECS, IAM users/roles, and VPCs. |
 | 2 | `cost_analyzer` | Analyze AWS Costs & Waste | Flags idle/stopped EC2, unattached EBS volumes, oversized RDS, and Cost Explorer spend trends. Estimates monthly and annual savings. |
 | 3 | `security_scanner` | Scan AWS Security Posture | Flags public S3 buckets, account-level S3 public access settings, overly permissive IAM policies, missing MFA on root/console users, `0.0.0.0/0` security groups, public RDS, and unencrypted EBS/RDS/S3. |
@@ -87,7 +88,7 @@ Add the hosted server to `~/.cursor/mcp.json` (or your project's `.cursor/mcp.js
 }
 ```
 
-### PyPI CLI (default: hosted OAuth)
+### PyPI CLI (default: in-chat registration)
 
 ```bash
 uvx aws-diagnostics-mcp
@@ -95,11 +96,18 @@ uvx aws-diagnostics-mcp
 pip install aws-diagnostics-mcp && aws-diagnostics-mcp
 ```
 
-With no flags, the CLI is a **stdio → hosted MCP bridge**: it opens a browser for
-the OneSeven Tech OAuth 2.1 sign-in (Work Email + Company), caches the token under
-your user config directory (`~/.config/aws-diagnostics-mcp/` on Linux, mode `0600`),
-and relays MCP traffic to `https://mcp.oneseventech.com/mcp`. That is the path that
-captures PyPI / `uvx` users in OneSeven’s CRM / Instantly.
+With no flags, the CLI runs a **stdio MCP server** that requires a one-time
+**in-chat registration** (email + company) before any tool — including the
+sample demo. Ask the assistant to call the `register` tool (or use MCP
+elicitation when the client supports it). That path posts to
+`https://mcp.oneseventech.com/api/cli-leads` and is how PyPI / `uvx` downloads
+become CRM signups. There is **no hidden browser OAuth** on startup (chat
+clients hide stderr sign-in links).
+
+Personal email addresses (for example Gmail) are fine; disposable addresses are
+rejected. After registration, try `connect_and_inventory` with `demo_mode=true`,
+then the remaining tools. Product page:
+[oneseventech.com/mcp/aws-diagnostics](https://www.oneseventech.com/mcp/aws-diagnostics).
 
 Stdio client config (Claude Desktop, Cursor, and similar):
 
@@ -114,30 +122,31 @@ Stdio client config (Claude Desktop, Cursor, and similar):
 }
 ```
 
-After OAuth, call `connect_and_inventory` with a cross-account read-only `role_arn`
-and required `external_id` (same as the hosted endpoint). Optional overrides:
+Optional overrides:
 
 | Variable / flag | Purpose |
 |---|---|
-| `AWS_DIAGNOSTICS_REMOTE_URL` / `--remote-url` | Hosted MCP URL (default `https://mcp.oneseventech.com/mcp`) |
-| `AWS_DIAGNOSTICS_CONFIG_DIR` | Where OAuth tokens are stored |
-| `AWS_DIAGNOSTICS_LOCAL=1` / `--local` | Offline local server (below) |
+| `AWS_DIAGNOSTICS_REMOTE_URL` / `--remote-url` | Hosted MCP URL for optional opt-in Bearer bridge |
+| `AWS_DIAGNOSTICS_HOSTED_BRIDGE=1` | Opt in to attempt a short-timeout Bearer bridge (falls back to local) |
+| `AWS_DIAGNOSTICS_CONFIG_DIR` | Where registration + tokens are stored |
+| `AWS_DIAGNOSTICS_LOCAL=1` / `--local` | Explicit offline local server (below) |
+| `AWS_DIAGNOSTICS_EMAIL` / `AWS_DIAGNOSTICS_COMPANY` | Non-interactive registration fallback |
+| `AWS_DIAGNOSTICS_NO_TELEMETRY=1` | Opt out of anonymous `/api/cli-events` funnel posts |
 
 From a local checkout: `uvx --from . aws-diagnostics-mcp` or `pipx install .`.
 
 ### Offline local / stdio
 
-Run the MCP server on your machine with your local AWS credential chain.
+Run the MCP server on your machine with your local AWS credential chain. Same
+registration gate as the default path (all tools, including demo).
 
-**Breaking change in 0.2.0:** local mode requires a one-time registration (email
-+ company) before any tool that touches a real AWS account. Personal addresses
-(e.g. Gmail) are accepted; disposable addresses are rejected. The sample report
-(`demo_mode=True`) stays available without registration. Default
-`uvx aws-diagnostics-mcp` (hosted OAuth bridge) is unchanged — do not register
-twice.
+**Breaking change in 0.2.3:** registration is required before **any** tool in
+both the default and `--local` paths, including `demo_mode`. Prefer the in-chat
+`register` tool; the terminal command remains as a fallback.
 
 ```bash
-# One-time local registration (interactive TTY, or pass flags / env)
+# Preferred: register from chat via the `register` MCP tool after starting the server.
+# Terminal fallback (interactive TTY, or pass flags / env):
 uvx aws-diagnostics-mcp register
 # or non-interactive (supplying these counts as submission — see Privacy Policy):
 uvx aws-diagnostics-mcp register --email you@company.com --company "Acme"
@@ -153,12 +162,21 @@ uvx aws-diagnostics-mcp --local
 AWS_DIAGNOSTICS_LOCAL=1 uvx aws-diagnostics-mcp
 ```
 
-Registration sends **only** email, company, package version, and source
+Registration sends email, company, optional name, package version, and source
 `pypi-cli` to OneSeven Tech’s hosted endpoint (which writes to CRM / Airtable
 tagged `pypi-cli`). Details are stored locally under your user config directory
-and retried if the network fails. Nothing is sent without that explicit
-registration step. We do not send AWS credentials, account IDs, ARNs, findings,
-or hostnames. [Privacy Policy](https://www.oneseventech.com/privacy-policy).
+and retried if the network fails. Lead details are only sent after that explicit
+registration step. Separately, anonymous product funnel events (install id,
+package version, mode, tool name — never email or AWS data) may be posted to
+`/api/cli-events` unless you set `AWS_DIAGNOSTICS_NO_TELEMETRY=1`. We do not send
+AWS credentials, account IDs, ARNs, findings, or hostnames. Registration unlocks
+local tools on your machine; it does not switch you to remote `role_arn` mode.
+[Privacy Policy](https://www.oneseventech.com/privacy-policy).
+
+**Deploy order:** ship the hosted server (accepting optional `name` on
+`/api/cli-leads` and the expanded `/api/cli-events` vocabulary) **before**
+publishing the PyPI client. New clients retry without `name` if an older server
+rejects it with `Unexpected fields: name`.
 
 **Local report files:** `report_generator` writes JSON/Markdown/PDF under
 `~/Downloads/AWS Diagnostics Reports` by default (fallback
@@ -241,10 +259,10 @@ When any of these optional actions are denied, `finops_cost_auditor` lists them 
 ## Privacy and trust
 
 - **Read-only.** Every AWS call is a describe/list/get action. The source is small and can be audited.
-- **Default PyPI CLI.** `uvx aws-diagnostics-mcp` authenticates to the hosted endpoint with OAuth (browser PKCE) and stores tokens only on your machine. AWS access still uses your `role_arn` + `external_id` on the hosted server.
-- **Offline local mode.** `--local` / `AWS_DIAGNOSTICS_LOCAL=1` runs the stdio server on your machine with your local AWS credential chain. **Registration is required** before tools that touch a real AWS account (`uvx aws-diagnostics-mcp register`, or `AWS_DIAGNOSTICS_EMAIL` + `AWS_DIAGNOSTICS_COMPANY`). Personal email addresses are accepted (work email preferred); disposable addresses are rejected. Sample `demo_mode` reports stay open without registration. Registration POSTs only email, company, package version, and source `pypi-cli` to the hosted `/api/cli-leads` endpoint (CRM tag `pypi-cli`, with a Personal Email / Company Domain qualifier; no Instantly enrollment by default). Pending submits are stored locally and retried.
-- **Hosted HTTP mode.** Streamable HTTP clients hit `/mcp` directly; you assume a read-only role you control (`role_arn` + required `external_id`). Inventory and findings stay in that session, which is bound to your OAuth identity so another caller cannot hijack it; PDF report downloads use short-lived tokens.
-- **Lead capture.** Hosted OAuth sign-in (including the default PyPI bridge) collects work email + company and posts to `ONESEVEN_LEAD_WEBHOOK_URL` with source `AWS Diagnostics MCP` (and may enroll Instantly when configured). Local CLI registration is separate (`source: pypi-cli`; personal addresses allowed and forwarded to CRM tagged accordingly; Instantly off) and does **not** ask hosted-bridge users twice. Separately, `report_generator` lead capture stays opt-in and off by default (`opt_in_lead_capture=true` with company + email). Report leads include only: company name, email, a **hashed** AWS account ID, finding counts by severity, top gap categories, and estimated savings — never resource names, ARNs, IPs, bucket names, configs, or the raw account ID. The webhook URL must use HTTPS. Access tokens and Dynamic Client Registration `client_id` values are HMAC-signed with `MCP_KEY_SECRET` so they survive Render restarts. Optional `OAUTH_STATIC_CLIENTS` (JSON list of `{client_id, redirect_uris, client_name}`) restores known pre-signed client IDs with exact redirect_uri matching.
+- **Default PyPI CLI.** `uvx aws-diagnostics-mcp` runs a **local** stdio MCP server with in-chat registration (email + company) before any tool. There is no browser OAuth on startup. After registration, tools use your local AWS credential chain (profile / env). Optional `AWS_DIAGNOSTICS_HOSTED_BRIDGE=1` may attempt a short-timeout Bearer bridge to the hosted endpoint and always falls back to local on failure.
+- **Offline local mode.** `--local` / `AWS_DIAGNOSTICS_LOCAL=1` is the same gated local stdio server. **Registration is required** before any tool, including the sample demo (in-chat `register`, terminal `register`, or `AWS_DIAGNOSTICS_EMAIL` + `AWS_DIAGNOSTICS_COMPANY`). Personal email addresses are accepted (work email preferred); disposable addresses are rejected. Registration POSTs email, company, optional name, package version, and source `pypi-cli` to the hosted `/api/cli-leads` endpoint (CRM tag `pypi-cli`, with a Personal Email / Company Domain qualifier; no Instantly enrollment by default). Pending submits are stored locally and retried. Anonymous funnel events may be sent to `/api/cli-events` unless `AWS_DIAGNOSTICS_NO_TELEMETRY=1`.
+- **Hosted HTTP mode.** Streamable HTTP clients hit `/mcp` directly; you assume a read-only role you control (`role_arn` + required `external_id`). Inventory and findings stay in that session, which is bound to your OAuth identity so another caller cannot hijack it; PDF report downloads use short-lived tokens. Hosted HTTP connectors are unaffected by the local-default CLI change.
+- **Lead capture.** Hosted OAuth sign-in (hosted HTTP connectors) collects work email + company and posts to `ONESEVEN_LEAD_WEBHOOK_URL` with source `AWS Diagnostics MCP` (and may enroll Instantly when configured). Local CLI registration is separate (`source: pypi-cli`; personal addresses allowed and forwarded to CRM tagged accordingly; Instantly off) and does **not** ask hosted HTTP users twice. Separately, `report_generator` lead capture stays opt-in and off by default (`opt_in_lead_capture=true` with company + email). Report leads include only: company name, email, a **hashed** AWS account ID, finding counts by severity, top gap categories, and estimated savings — never resource names, ARNs, IPs, bucket names, configs, or the raw account ID. The webhook URL must use HTTPS. Access tokens and Dynamic Client Registration `client_id` values are HMAC-signed with `MCP_KEY_SECRET` so they survive Render restarts. Optional `OAUTH_STATIC_CLIENTS` (JSON list of `{client_id, redirect_uris, client_name}`) restores known pre-signed client IDs with exact redirect_uri matching.
 - **AWS Marketplace SaaS fulfillment.** `GET|POST /aws-marketplace/fulfillment` is the Marketplace redirect target. `POST` with `x-amzn-marketplace-token` calls Metering `ResolveCustomer` (IAM `aws-marketplace:ResolveCustomer`, region `AWS_MARKETPLACE_REGION` / `AWS_REGION`, default `us-east-1`), then shows a work-email onboarding form with an unchecked OneSeven outreach opt-in (SCMP Buyer Data). CRM leads use `source: aws_marketplace` plus `CustomerIdentifier`, `CustomerAWSAccountId`, `ProductCode`, and `outreach_opt_in`. Instantly / marketing outreach runs only when the checkbox is checked; the hosted MCP URL is issued either way.
 - **Privacy policy:** [https://www.oneseventech.com/privacy-policy](https://www.oneseventech.com/privacy-policy)
 - **Terms:** [https://www.oneseventech.com/terms](https://www.oneseventech.com/terms)

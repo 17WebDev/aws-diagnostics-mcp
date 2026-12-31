@@ -240,13 +240,38 @@ def test_run_local_stdio_clears_remote_mode_unless_forced(monkeypatch: pytest.Mo
     run.assert_called_once_with()
 
 
-def test_run_hosted_bridge_maps_bridge_error_to_exit():
-    from aws_diagnostics_mcp.hosted_bridge import BridgeError
+def test_run_hosted_bridge_default_stays_local(monkeypatch: pytest.MonkeyPatch):
+    """Default path must not auto-bridge after registration (stay local)."""
+    from aws_diagnostics_mcp import registration
 
-    with patch("anyio.run", side_effect=BridgeError("boom")):
-        with pytest.raises(SystemExit) as ei:
+    monkeypatch.setattr(registration, "is_unlocked", lambda: True)
+    monkeypatch.setattr(
+        registration, "load_or_refresh_cli_access_token", lambda: "tok_test"
+    )
+    with patch.object(server_mod, "_try_hosted_bearer_bridge") as bridge:
+        with patch.object(server_mod.mcp, "run") as run:
             server_mod._run_hosted_bridge("https://mcp.oneseventech.com/mcp")
-    assert ei.value.code == 1
+    bridge.assert_not_called()
+    run.assert_called_once_with()
+
+
+def test_run_hosted_bridge_opt_in_falls_back_on_bearer_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Opt-in Bearer bridge failures must fall back to gated local MCP."""
+    from aws_diagnostics_mcp import registration
+
+    monkeypatch.setenv("AWS_DIAGNOSTICS_HOSTED_BRIDGE", "1")
+    monkeypatch.setattr(registration, "is_unlocked", lambda: True)
+    monkeypatch.setattr(
+        registration, "load_or_refresh_cli_access_token", lambda: "tok_test"
+    )
+    monkeypatch.setattr(
+        server_mod, "_try_hosted_bearer_bridge", lambda *a, **k: False
+    )
+    with patch.object(server_mod.mcp, "run") as run:
+        server_mod._run_hosted_bridge("https://mcp.oneseventech.com/mcp")
+    run.assert_called_once_with()
 
 
 def test_cli_config_is_frozen():

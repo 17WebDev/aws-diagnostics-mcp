@@ -159,7 +159,8 @@ def test_tools_list_exposes_seven_tools_including_new_ones() -> None:
     assert names == set(TOOL_TITLES)
     assert "migration_readiness_assessor" in names
     assert "finops_cost_auditor" in names
-    assert len(names) == 7
+    assert "register" in names
+    assert len(names) == 8
     by_name = {t.name: t for t in tools}
     for name in ("migration_readiness_assessor", "finops_cost_auditor"):
         dumped = by_name[name].model_dump(mode="json", exclude_none=False)

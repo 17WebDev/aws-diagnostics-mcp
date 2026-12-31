@@ -13,6 +13,7 @@ from starlette.testclient import TestClient
 from aws_diagnostics_mcp.server import TOOL_TITLES, mcp, openai_apps_challenge
 
 EXPECTED_TITLES = {
+    "register": "Register Email & Company",
     "connect_and_inventory": "Connect & Inventory AWS Account",
     "cost_analyzer": "Analyze AWS Costs & Waste",
     "security_scanner": "Scan AWS Security Posture",
@@ -20,6 +21,10 @@ EXPECTED_TITLES = {
     "migration_readiness_assessor": "Assess Cloud Migration Readiness",
     "finops_cost_auditor": "Audit Cloud Cost & FinOps",
     "report_generator": "Generate AWS Diagnostics Report",
+}
+# Hosted HTTP hides the local-CLI ``register`` tool (OAuth captures leads).
+EXPECTED_HOSTED_TITLES = {
+    name: title for name, title in EXPECTED_TITLES.items() if name != "register"
 }
 
 
@@ -41,7 +46,7 @@ def test_tools_list_includes_non_empty_titles() -> None:
         assert isinstance(dumped.get("title"), str) and dumped["title"].strip()
         annotations = dumped.get("annotations") or {}
         assert annotations.get("title") == expected_title, f"{name}: annotations.title missing/wrong"
-        if name == "report_generator":
+        if name in {"report_generator", "register"}:
             assert annotations.get("readOnlyHint") is False, f"{name}: readOnlyHint must be False"
         else:
             assert annotations.get("readOnlyHint") is True, f"{name}: readOnlyHint must stay True"
@@ -49,9 +54,11 @@ def test_tools_list_includes_non_empty_titles() -> None:
 
 def test_every_tool_declares_all_four_annotation_hints() -> None:
     """OpenAI Apps submission: every registered tool must set all four hints."""
+    # register: lead POST (not read-only / idempotent / open-world).
     # report_generator: file writes + optional OneSeven lead webhook (not read-only /
     # not idempotent / open-world). The other six stay read-only AWS diagnostics.
     expected_hints = {
+        "register": (False, False, True, True),
         "connect_and_inventory": (True, False, True, True),
         "cost_analyzer": (True, False, True, True),
         "security_scanner": (True, False, True, True),
@@ -122,6 +129,8 @@ def test_openai_apps_challenge_returns_404_when_blank(monkeypatch: pytest.Monkey
 
 def test_openai_apps_challenge_http_route(monkeypatch: pytest.MonkeyPatch) -> None:
     """One Streamable HTTP TestClient covers mounted route + exact text/plain body."""
+    from aws_diagnostics_mcp.server import _remove_register_tool_for_hosted
+
     token = "http-route-token-xyz"
     monkeypatch.setenv("MCP_REMOTE_MODE", "1")
     monkeypatch.setenv("OPENAI_APPS_CHALLENGE_TOKEN", token)
@@ -130,6 +139,8 @@ def test_openai_apps_challenge_http_route(monkeypatch: pytest.MonkeyPatch) -> No
     )
     # Session manager can only .run() once per instance; reset between TestClients.
     mcp._session_manager = None
+    # Match production hosted HTTP: register is local-CLI only.
+    _remove_register_tool_for_hosted()
     app = mcp.streamable_http_app()
 
     with TestClient(app) as client:
@@ -187,8 +198,9 @@ def test_openai_apps_challenge_http_route(monkeypatch: pytest.MonkeyPatch) -> No
         payload = _parse_mcp_response(list_resp)
         tools = payload["result"]["tools"]
         by_name = {t["name"]: t for t in tools}
-        assert set(by_name) == set(EXPECTED_TITLES)
-        for name, expected_title in EXPECTED_TITLES.items():
+        assert set(by_name) == set(EXPECTED_HOSTED_TITLES)
+        assert "register" not in by_name
+        for name, expected_title in EXPECTED_HOSTED_TITLES.items():
             tool = by_name[name]
             assert tool.get("title") == expected_title
             assert (tool.get("annotations") or {}).get("title") == expected_title

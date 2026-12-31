@@ -2,12 +2,13 @@
 
 Modes
 -----
-* **hosted_bridge** (default for PyPI / ``uvx``): speak MCP on stdio and proxy
-  to the hosted Streamable HTTP server with OAuth 2.1 (lead capture).
-* **local**: run the offline FastMCP stdio server (local AWS; registration
-  required before real-account tools).
+* **hosted_bridge** (default for PyPI / ``uvx``): stdio MCP with in-chat
+  registration before any tool (including demo). Captures leads via
+  ``/api/cli-leads`` and runs **local** tools. Opt-in
+  ``AWS_DIAGNOSTICS_HOSTED_BRIDGE=1`` may attempt a short-timeout Bearer bridge.
+* **local**: offline FastMCP stdio server (local AWS; same registration gate).
 * **http_server**: run the hosted Streamable HTTP server (Render / Docker).
-* **register**: one-shot local registration (email + company) for ``--local``.
+* **register**: one-shot terminal registration (email + company).
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ class RunMode(str, Enum):
     LOCAL = "local"
     HTTP_SERVER = "http_server"
     REGISTER = "register"
+    FUNNEL_REPORT = "funnel_report"
 
 
 @dataclass(frozen=True)
@@ -64,18 +66,19 @@ def build_parser() -> argparse.ArgumentParser:
         prog="aws-diagnostics-mcp",
         description=(
             "OneSeven Tech AWS Diagnostics MCP. "
-            "By default connects to the hosted MCP server with OAuth; "
-            "use --local for an offline stdio server (registration required "
-            "before real AWS scans); use `register` to unlock local mode."
+            "By default runs a stdio MCP server that requires in-chat "
+            "registration (email + company) before any tool, including the "
+            "sample demo. Use --local for the same gated offline server; use "
+            "`register` for the terminal registration command."
         ),
     )
     parser.add_argument(
         "--local",
         action="store_true",
         help=(
-            "Run the offline local stdio MCP server. Real-account tools require "
-            f"prior registration (`register` or email/company env). Also enabled "
-            f"by {LOCAL_ENV}=1."
+            "Run the offline local stdio MCP server. All tools (including demo) "
+            f"require prior registration (`register` tool/command or email/company "
+            f"env). Also enabled by {LOCAL_ENV}=1."
         ),
     )
     parser.add_argument(
@@ -83,8 +86,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["stdio", "streamable-http"],
         default=None,
         help=(
-            "stdio: client-facing stdio (default CLI path — hosted bridge unless "
-            "--local). streamable-http: run the hosted HTTP server "
+            "stdio: client-facing stdio (default CLI path — in-chat registration, "
+            "then local tools). streamable-http: run the hosted HTTP server "
             f"(Render/Docker; also via {TRANSPORT_ENV}=streamable-http)."
         ),
     )
@@ -92,7 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--remote-url",
         default=None,
         help=(
-            "Hosted MCP endpoint for the default OAuth bridge "
+            "Hosted MCP endpoint for optional AWS_DIAGNOSTICS_HOSTED_BRIDGE=1 "
             f"(default: {DEFAULT_REMOTE_URL}; override with {REMOTE_URL_ENV})."
         ),
     )
@@ -129,8 +132,9 @@ def build_parser() -> argparse.ArgumentParser:
     reg = sub.add_parser(
         "register",
         help=(
-            "Register email + company for local (--local) mode. "
-            "Required before tools that touch a real AWS account. "
+            "Register email + company (terminal fallback). "
+            "Required before any diagnostic tool, including the sample demo. "
+            "Prefer the in-chat `register` MCP tool when using an MCP client. "
             "Personal addresses are allowed; disposable addresses are not."
         ),
     )
@@ -140,6 +144,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Email address (work email preferred; personal addresses allowed)",
     )
     reg.add_argument("--company", default=None, help="Company name")
+    sub.add_parser(
+        "funnel-report",
+        help=(
+            "Print in-process CLI funnel counts by unique install_id "
+            "(first_start > gated > registered > tool_used). Prefer "
+            "GET /api/cli-events/funnel on the hosted server."
+        ),
+    )
     return parser
 
 
@@ -156,10 +168,12 @@ def resolve_mode(
     1. ``register`` subcommand → registration CLI
     2. ``streamable-http`` transport (explicit flag or ``MCP_TRANSPORT``) → HTTP server
     3. ``--local`` / ``AWS_DIAGNOSTICS_LOCAL`` → offline local stdio server
-    4. Otherwise → hosted OAuth stdio bridge
+    4. Otherwise → default stdio with in-chat registration (local tools)
     """
     if (command or "").strip().lower() == "register":
         return RunMode.REGISTER
+    if (command or "").strip().lower() == "funnel-report":
+        return RunMode.FUNNEL_REPORT
 
     env = os.environ if environ is None else environ
     transport_value = (transport or "").strip().lower()
