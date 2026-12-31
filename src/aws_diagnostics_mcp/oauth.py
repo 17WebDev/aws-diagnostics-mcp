@@ -9,9 +9,11 @@ ChatGPT, and other MCP clients expect:
 - ``GET|POST /oauth/authorize`` (branded Email + Company sign-in)
 - ``POST /oauth/token`` (authorization_code + PKCE S256)
 
-Access tokens are HMAC-signed with ``MCP_KEY_SECRET`` so they survive Render
-restarts. Authorization codes and DCR client records stay in-process memory
-(short-lived / re-registerable).
+Access tokens and DCR ``client_id`` values are HMAC-signed with
+``MCP_KEY_SECRET`` so they survive Render restarts/deploys. Optional
+``OAUTH_STATIC_CLIENTS`` restores known pre-signed client IDs (exact
+redirect_uri match). Authorization codes stay in-process memory (5-minute
+TTL; mid-flow only).
 """
 
 from __future__ import annotations
@@ -152,8 +154,14 @@ EmailDomainType = Literal["Company Domain", "Personal Email"]
 
 AUTH_CODE_TTL_SECONDS = 300
 ACCESS_TOKEN_TTL_SECONDS = 86400 * 7  # 7 days
-CLIENT_ID_BYTES = 16
 AUTH_CODE_BYTES = 32
+
+# Stateless DCR client_id: ``sc.<payload_b64url>.<sig_b64url>`` (truncated HMAC).
+SIGNED_CLIENT_ID_PREFIX = "sc."
+SIGNED_CLIENT_SIG_BYTES = 12  # 96-bit truncated HMAC-SHA256
+SIGNED_CLIENT_NAME_MAX = 64
+# Domain-separation label so client_id MACs never collide with access-token MACs.
+_CLIENT_ID_MAC_PREFIX = "oauth-dcr-client-v1:"
 
 # Used for qualification tagging only — personal domains are allowed on authorize.
 PERSONAL_EMAIL_DOMAINS = frozenset(
@@ -236,17 +244,46 @@ def issuer_url() -> str:
 
 
 def signing_secret() -> bytes:
-    """HMAC key for access tokens. Falls back to a process-local secret in tests/dev."""
+    """HMAC key for access tokens and signed DCR client_ids.
+
+    Uses ``MCP_KEY_SECRET``. Falls back to a process-local secret in tests/dev
+    (tokens and client_ids will not survive restarts without the env var).
+    """
     secret = (os.environ.get("MCP_KEY_SECRET") or "").strip()
     if secret:
         return secret.encode("utf-8")
-    # Dev/test fallback — tokens will not survive restarts without MCP_KEY_SECRET.
+    # Dev/test fallback — tokens/client_ids will not survive restarts without MCP_KEY_SECRET.
     fallback = getattr(signing_secret, "_fallback", None)
     if fallback is None:
         fallback = secrets.token_bytes(32)
         setattr(signing_secret, "_fallback", fallback)
-        logger.warning("MCP_KEY_SECRET is unset; OAuth access tokens will not survive restarts")
+        logger.warning(
+            "MCP_KEY_SECRET is unset; OAuth access tokens and DCR client_ids "
+            "will not survive restarts"
+        )
     return fallback
+
+
+def ensure_oauth_signing_configured() -> None:
+    """Fail closed in remote/hosted mode when ``MCP_KEY_SECRET`` is missing.
+
+    Called at HTTP-server startup so deploys cannot silently mint unverifiable
+    client_ids / access tokens against a process-local fallback key.
+    """
+    secret = (os.environ.get("MCP_KEY_SECRET") or "").strip()
+    if secret:
+        return
+    from .state import is_remote_mode
+
+    if not is_remote_mode():
+        return
+    msg = (
+        "MCP_KEY_SECRET must be set in remote/hosted mode "
+        "(signs OAuth access tokens and DCR client registrations so they "
+        "survive Render restarts)."
+    )
+    logger.error(msg)
+    raise SystemExit(msg)
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -256,6 +293,157 @@ def _b64url_encode(raw: bytes) -> str:
 def _b64url_decode(value: str) -> bytes:
     pad = "=" * (-len(value) % 4)
     return base64.urlsafe_b64decode(value + pad)
+
+
+def _client_id_mac(body_b64: str) -> str:
+    digest = hmac.new(
+        signing_secret(),
+        f"{_CLIENT_ID_MAC_PREFIX}{body_b64}".encode("ascii"),
+        hashlib.sha256,
+    ).digest()[:SIGNED_CLIENT_SIG_BYTES]
+    return _b64url_encode(digest)
+
+
+def _normalize_redirect_uris(redirect_uris: list[str]) -> list[str]:
+    """Validate and normalize redirect_uris (same rules as DCR register)."""
+    if not redirect_uris:
+        raise ValueError("redirect_uris is required")
+    cleaned: list[str] = []
+    for uri in redirect_uris:
+        u = str(uri).strip()
+        if not u:
+            continue
+        parsed = urllib.parse.urlparse(u)
+        if parsed.scheme not in {"https", "http"}:
+            raise ValueError(f"Unsupported redirect_uri scheme: {u}")
+        if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1"}:
+            raise ValueError("http redirect_uris are only allowed for localhost")
+        cleaned.append(u)
+    if not cleaned:
+        raise ValueError("redirect_uris is required")
+    return cleaned
+
+
+def mint_signed_client_id(
+    *,
+    client_name: str,
+    redirect_uris: list[str],
+    token_endpoint_auth_method: str = "none",
+) -> str:
+    """Return a compact HMAC-signed client_id embedding registration metadata."""
+    name = (client_name or "MCP Client").strip() or "MCP Client"
+    if len(name) > SIGNED_CLIENT_NAME_MAX:
+        name = name[:SIGNED_CLIENT_NAME_MAX]
+    method = (token_endpoint_auth_method or "none").strip() or "none"
+    payload = {
+        "n": name,
+        "u": list(redirect_uris),
+        "m": method,
+    }
+    body = _b64url_encode(
+        json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    return f"{SIGNED_CLIENT_ID_PREFIX}{body}.{_client_id_mac(body)}"
+
+
+def verify_signed_client_id(client_id: str) -> dict[str, Any] | None:
+    """Decode a signed DCR client_id into a client record, or ``None`` if invalid."""
+    if not client_id or not client_id.startswith(SIGNED_CLIENT_ID_PREFIX):
+        return None
+    rest = client_id[len(SIGNED_CLIENT_ID_PREFIX) :]
+    if "." not in rest:
+        return None
+    body, sig = rest.rsplit(".", 1)
+    if not body or not sig:
+        return None
+    expected = _client_id_mac(body)
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    name = str(payload.get("n") or "MCP Client").strip() or "MCP Client"
+    method = str(payload.get("m") or "none").strip() or "none"
+    raw_uris = payload.get("u")
+    if not isinstance(raw_uris, list) or not raw_uris:
+        return None
+    try:
+        uris = _normalize_redirect_uris([str(u) for u in raw_uris])
+    except ValueError:
+        return None
+    return {
+        "client_id": client_id,
+        "client_name": name,
+        "redirect_uris": uris,
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": method,
+        "scope": "mcp",
+        "stateless": True,
+    }
+
+
+def static_clients() -> dict[str, dict[str, Any]]:
+    """Parse ``OAUTH_STATIC_CLIENTS`` JSON list into ``client_id → record``.
+
+    Expected shape: ``[{"client_id": "...", "redirect_uris": ["..."], "client_name": "..."}]``.
+    Invalid entries are skipped with a warning (fail open for other clients).
+    """
+    raw = (os.environ.get("OAUTH_STATIC_CLIENTS") or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("OAUTH_STATIC_CLIENTS is not valid JSON; ignoring")
+        return {}
+    if not isinstance(parsed, list):
+        logger.warning("OAUTH_STATIC_CLIENTS must be a JSON list; ignoring")
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for idx, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            logger.warning("OAUTH_STATIC_CLIENTS[%s] is not an object; skipping", idx)
+            continue
+        client_id = str(item.get("client_id") or "").strip()
+        if not client_id:
+            logger.warning("OAUTH_STATIC_CLIENTS[%s] missing client_id; skipping", idx)
+            continue
+        raw_uris = item.get("redirect_uris") or []
+        if isinstance(raw_uris, str):
+            raw_uris = [raw_uris]
+        if not isinstance(raw_uris, list):
+            logger.warning(
+                "OAUTH_STATIC_CLIENTS[%s] redirect_uris must be a list; skipping", idx
+            )
+            continue
+        try:
+            uris = _normalize_redirect_uris([str(u) for u in raw_uris])
+        except ValueError as exc:
+            logger.warning(
+                "OAUTH_STATIC_CLIENTS[%s] invalid redirect_uris: %s; skipping",
+                idx,
+                exc,
+            )
+            continue
+        name = str(item.get("client_name") or "MCP Client").strip() or "MCP Client"
+        out[client_id] = {
+            "client_id": client_id,
+            "client_name": name,
+            "redirect_uris": uris,
+            "grant_types": ["authorization_code"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": str(
+                item.get("token_endpoint_auth_method") or "none"
+            ).strip()
+            or "none",
+            "scope": str(item.get("scope") or "mcp").strip() or "mcp",
+            "static": True,
+        }
+    return out
 
 
 def protected_resource_metadata() -> dict[str, Any]:
@@ -382,31 +570,24 @@ def register_client(
     token_endpoint_auth_method: str | None = None,
     scope: str | None = None,
 ) -> dict[str, Any]:
-    if not redirect_uris:
-        raise ValueError("redirect_uris is required")
-    cleaned: list[str] = []
-    for uri in redirect_uris:
-        u = str(uri).strip()
-        if not u:
-            continue
-        parsed = urllib.parse.urlparse(u)
-        if parsed.scheme not in {"https", "http"}:
-            raise ValueError(f"Unsupported redirect_uri scheme: {u}")
-        if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1"}:
-            raise ValueError("http redirect_uris are only allowed for localhost")
-        cleaned.append(u)
-    if not cleaned:
-        raise ValueError("redirect_uris is required")
-
-    client_id = secrets.token_urlsafe(CLIENT_ID_BYTES)
+    cleaned = _normalize_redirect_uris(list(redirect_uris) if redirect_uris else [])
+    name = (client_name or "MCP Client").strip() or "MCP Client"
+    method = (token_endpoint_auth_method or "none").strip() or "none"
+    # Stateless signed client_id so authorize/token work after Render deploys
+    # without re-registration (OpenAI ChatGPT has no re-register UI).
+    client_id = mint_signed_client_id(
+        client_name=name,
+        redirect_uris=cleaned,
+        token_endpoint_auth_method=method,
+    )
     record = {
         "client_id": client_id,
         "client_id_issued_at": int(time.time()),
-        "client_name": (client_name or "MCP Client").strip() or "MCP Client",
+        "client_name": name,
         "redirect_uris": cleaned,
         "grant_types": grant_types or ["authorization_code"],
         "response_types": response_types or ["code"],
-        "token_endpoint_auth_method": token_endpoint_auth_method or "none",
+        "token_endpoint_auth_method": method,
         "scope": scope or "mcp",
     }
     with _lock:
@@ -415,12 +596,28 @@ def register_client(
 
 
 def get_client(client_id: str) -> dict[str, Any] | None:
+    """Resolve a DCR client: in-memory cache, then static env, then signed client_id."""
+    cid = (client_id or "").strip()
+    if not cid:
+        return None
     with _lock:
-        row = _clients.get(client_id)
-        return dict(row) if row else None
+        row = _clients.get(cid)
+        if row:
+            return dict(row)
+    static = static_clients().get(cid)
+    if static:
+        return dict(static)
+    signed = verify_signed_client_id(cid)
+    if signed:
+        # Cheap warm-cache so hot clients stay in the LRU after verify.
+        with _lock:
+            _clients[cid] = dict(signed)
+        return signed
+    return None
 
 
 def client_allows_redirect(client: dict[str, Any], redirect_uri: str) -> bool:
+    """True only for an exact redirect_uri match (no prefix / origin wildcards)."""
     allowed = client.get("redirect_uris") or []
     return redirect_uri in allowed
 
