@@ -62,60 +62,18 @@ from .security import (
 logger = logging.getLogger(__name__)
 
 # Restrictive headers for /oauth/authorize HTML responses (reflected-XSS defense in depth).
-# ``form-action`` is 'self' by default. After a redirect_uri is validated against the
-# DCR client, authorize HTML responses add that URI's origin so Chrome allows the
-# post-POST redirect to the MCP client's callback (ChatGPT, Claude, Cursor, loopback).
-_AUTHORIZE_CSP_PREFIX = "default-src 'none'; style-src 'unsafe-inline'; "
-_AUTHORIZE_CSP_SUFFIX = "; frame-ancestors 'none'; base-uri 'none'"
-
-
-def redirect_uri_form_action_origin(redirect_uri: str) -> str | None:
-    """Return the CSP ``form-action`` origin for a validated OAuth redirect_uri.
-
-    Origins are ``scheme://host[:port]`` (no path/query). ``http`` is only accepted
-    for loopback hosts, matching ``register_client``. Returns ``None`` when the URI
-    cannot yield a safe origin — callers then keep ``form-action 'self'`` only.
-    """
-    uri = (redirect_uri or "").strip()
-    if not uri:
-        return None
-    try:
-        parts = urllib.parse.urlsplit(uri)
-    except Exception:
-        return None
-    scheme = (parts.scheme or "").lower()
-    host = (parts.hostname or "").lower()
-    if scheme not in {"https", "http"} or not host:
-        return None
-    if scheme == "http" and host not in {"localhost", "127.0.0.1"}:
-        return None
-    port = parts.port
-    if port is not None:
-        return f"{scheme}://{host}:{port}"
-    return f"{scheme}://{host}"
-
-
-def authorize_content_security_policy(*, form_action_origin: str | None = None) -> str:
-    """Build the authorize-page CSP, optionally allowing one validated redirect origin."""
-    if form_action_origin:
-        # Never accept wildcards / scheme-only sources from callers.
-        origin = form_action_origin.strip()
-        if (
-            not origin
-            or "*" in origin
-            or origin in {"https:", "http:", "https://*", "http://*"}
-            or origin.endswith(":")
-        ):
-            form_action = "form-action 'self'"
-        else:
-            form_action = f"form-action 'self' {origin}"
-    else:
-        form_action = "form-action 'self'"
-    return f"{_AUTHORIZE_CSP_PREFIX}{form_action}{_AUTHORIZE_CSP_SUFFIX}"
-
+# Intentionally omit ``form-action``: Chrome enforces it across the entire post-POST
+# redirect chain (ChatGPT → OpenAI platform relay → …), and those hops are not
+# knowable up front. ``redirect_uri`` is still strictly validated against the DCR
+# client before any 302. Other HTML pages (e.g. Marketplace fulfillment) keep
+# ``form-action 'self'``.
+AUTHORIZE_CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; style-src 'unsafe-inline'; "
+    "frame-ancestors 'none'; base-uri 'none'"
+)
 
 AUTHORIZE_SECURITY_HEADERS: dict[str, str] = {
-    "Content-Security-Policy": authorize_content_security_policy(),
+    "Content-Security-Policy": AUTHORIZE_CONTENT_SECURITY_POLICY,
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
@@ -123,18 +81,9 @@ AUTHORIZE_SECURITY_HEADERS: dict[str, str] = {
 }
 
 
-def authorize_security_headers(*, validated_redirect_uri: str | None = None) -> dict[str, str]:
-    """Security headers for authorize HTML. Pass ``validated_redirect_uri`` only after DCR match."""
-    origin = (
-        redirect_uri_form_action_origin(validated_redirect_uri)
-        if validated_redirect_uri
-        else None
-    )
-    headers = dict(AUTHORIZE_SECURITY_HEADERS)
-    headers["Content-Security-Policy"] = authorize_content_security_policy(
-        form_action_origin=origin
-    )
-    return headers
+def authorize_security_headers() -> dict[str, str]:
+    """Security headers for /oauth/authorize HTML (no form-action; see module comment)."""
+    return dict(AUTHORIZE_SECURITY_HEADERS)
 
 
 def html_escape(value: str | None) -> str:

@@ -601,9 +601,9 @@ def test_signed_client_survives_in_memory_clear() -> None:
     assert resp.status_code == 200, resp.body
     html = resp.body.decode()
     assert "Connect AWS Diagnostics MCP" in html
-    # #33 CSP: validated redirect origin remains in form-action after restart.
     csp = resp.headers.get("content-security-policy", "")
-    assert "form-action 'self' https://chatgpt.com" in csp
+    assert csp == oauth.AUTHORIZE_CONTENT_SECURITY_POLICY
+    assert "form-action" not in csp
 
 
 def test_tampered_signed_client_id_rejected() -> None:
@@ -659,7 +659,8 @@ def test_static_oauth_client_works(monkeypatch: pytest.MonkeyPatch) -> None:
     resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
     assert resp.status_code == 200, resp.body
     csp = resp.headers.get("content-security-policy", "")
-    assert "form-action 'self' https://chatgpt.com" in csp
+    assert csp == oauth.AUTHORIZE_CONTENT_SECURITY_POLICY
+    assert "form-action" not in csp
 
 
 def test_static_oauth_client_rejects_unregistered_redirect(
@@ -693,10 +694,10 @@ def test_static_oauth_client_rejects_unregistered_redirect(
     resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
     assert resp.status_code == 400
     assert "redirect_uri is not registered" in resp.body.decode()
-    # Unvalidated redirect must not appear in CSP form-action.
     csp = resp.headers.get("content-security-policy", "")
     assert "evil.example" not in csp
-    assert csp == oauth.authorize_content_security_policy()
+    assert csp == oauth.AUTHORIZE_CONTENT_SECURITY_POLICY
+    assert "form-action" not in csp
 
 
 def test_ensure_oauth_signing_configured_fails_closed_in_remote(

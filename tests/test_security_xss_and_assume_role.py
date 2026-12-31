@@ -95,31 +95,16 @@ def _request(
     )
 
 
-def _assert_authorize_security_headers(
-    resp,
-    *,
-    form_action_origin: str | None = None,
-) -> None:
+def _assert_authorize_security_headers(resp) -> None:
     assert resp.headers.get("x-frame-options") == "DENY"
     assert resp.headers.get("x-content-type-options") == "nosniff"
     csp = resp.headers.get("content-security-policy", "")
+    assert csp == oauth.AUTHORIZE_SECURITY_HEADERS["Content-Security-Policy"]
     assert "default-src 'none'" in csp
     assert "style-src 'unsafe-inline'" in csp
     assert "frame-ancestors 'none'" in csp
     assert "base-uri 'none'" in csp
-    if form_action_origin:
-        assert (
-            csp
-            == oauth.authorize_content_security_policy(
-                form_action_origin=form_action_origin
-            )
-        )
-        assert f"form-action 'self' {form_action_origin}" in csp
-    else:
-        assert csp == oauth.AUTHORIZE_SECURITY_HEADERS["Content-Security-Policy"]
-        assert "form-action 'self'" in csp
-        assert "form-action 'self' http" not in csp
-        assert "form-action 'self' https" not in csp
+    assert "form-action" not in csp
 
 
 def _assert_no_attribute_breakout(body: str, raw_payload: str) -> None:
@@ -190,7 +175,7 @@ def test_authorize_get_escapes_xss_in_query_params(payload: str) -> None:
     resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
     assert resp.status_code == 200
     body = resp.body.decode()
-    _assert_authorize_security_headers(resp, form_action_origin="http://127.0.0.1:8765")
+    _assert_authorize_security_headers(resp)
     _assert_no_attribute_breakout(body, payload)
     assert html.escape(payload, quote=True) in body
 
@@ -204,7 +189,7 @@ def test_authorize_html_responses_include_security_headers() -> None:
     )
     resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
     assert resp.status_code == 200
-    _assert_authorize_security_headers(resp, form_action_origin="http://127.0.0.1:8765")
+    _assert_authorize_security_headers(resp)
 
 
 @pytest.mark.parametrize("payload", XSS_PAYLOADS[:3])

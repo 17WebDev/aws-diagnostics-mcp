@@ -1,8 +1,9 @@
-"""CSP form-action on /oauth/authorize must allow the validated redirect_uri origin.
+"""Authorize-page CSP omits form-action; redirect_uri validation stays strict.
 
-Chrome applies ``form-action`` to the navigation after a form POST, including the
-OAuth redirect to the client's ``redirect_uri``. Without that origin in CSP, ChatGPT
-/ Claude / Cursor (and loopback local clients) appear to do nothing on submit.
+Chrome enforces ``form-action`` across the entire post-POST redirect chain
+(ChatGPT connector → OpenAI platform relay → …). Listing every hop is not
+practical, so /oauth/authorize drops ``form-action`` and relies on DCR
+``redirect_uri`` matching (unregistered URIs still get 400).
 """
 
 from __future__ import annotations
@@ -65,91 +66,59 @@ def _authorize_get(client_id: str, redirect_uri: str):
     return asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
 
 
-def _assert_base_csp_directives(csp: str) -> None:
+def _assert_authorize_csp(csp: str) -> None:
+    assert csp == oauth.AUTHORIZE_CONTENT_SECURITY_POLICY
+    assert csp == oauth.AUTHORIZE_SECURITY_HEADERS["Content-Security-Policy"]
     assert "default-src 'none'" in csp
     assert "style-src 'unsafe-inline'" in csp
     assert "frame-ancestors 'none'" in csp
     assert "base-uri 'none'" in csp
-    assert "*" not in csp.split("form-action", 1)[-1].split(";", 1)[0]
-    assert "form-action https:" not in csp
-    assert "form-action http:" not in csp
+    assert "form-action" not in csp
 
 
 @pytest.mark.parametrize(
-    ("redirect_uri", "expected_origin"),
-    [
-        (CHATGPT_REDIRECT, "https://chatgpt.com"),
-        (CLAUDE_REDIRECT, "https://claude.ai"),
-        (LOOPBACK_REDIRECT, "http://127.0.0.1:8765"),
-        (LOCALHOST_REDIRECT, "http://localhost:9876"),
-    ],
+    "redirect_uri",
+    [CHATGPT_REDIRECT, CLAUDE_REDIRECT, LOOPBACK_REDIRECT, LOCALHOST_REDIRECT],
 )
-def test_authorize_csp_form_action_includes_validated_redirect_origin(
+def test_authorize_csp_omits_form_action_for_validated_redirect(
     redirect_uri: str,
-    expected_origin: str,
 ) -> None:
     client = oauth.register_client(redirect_uris=[redirect_uri])
     resp = _authorize_get(client["client_id"], redirect_uri)
     assert resp.status_code == 200
     csp = resp.headers.get("content-security-policy", "")
-    _assert_base_csp_directives(csp)
-    assert csp == oauth.authorize_content_security_policy(
-        form_action_origin=expected_origin
-    )
-    assert f"form-action 'self' {expected_origin}" in csp
-    # Path must not appear — only the origin.
-    assert "/connector/" not in csp
-    assert "/callback" not in csp
-    assert "/oauth/callback" not in csp
+    _assert_authorize_csp(csp)
+    # Redirect host must not be injected into CSP (no per-origin form-action).
+    assert "chatgpt.com" not in csp
+    assert "claude.ai" not in csp
+    assert "127.0.0.1" not in csp
+    assert "localhost" not in csp
 
 
-def test_unregistered_redirect_uri_never_appears_in_csp() -> None:
+def test_unregistered_redirect_uri_still_rejected_with_400() -> None:
     client = oauth.register_client(redirect_uris=[CHATGPT_REDIRECT])
     resp = _authorize_get(client["client_id"], UNREGISTERED_REDIRECT)
     assert resp.status_code == 400
+    assert "redirect_uri is not registered" in resp.body.decode()
     csp = resp.headers.get("content-security-policy", "")
-    _assert_base_csp_directives(csp)
-    assert csp == oauth.AUTHORIZE_SECURITY_HEADERS["Content-Security-Policy"]
-    assert "form-action 'self'" in csp
+    _assert_authorize_csp(csp)
     assert "evil.example" not in csp
-    assert "chatgpt.com" not in csp
     assert UNREGISTERED_REDIRECT not in csp
-    assert "https://evil.example" not in csp
 
 
-def test_unknown_client_keeps_default_form_action_self() -> None:
+def test_unknown_client_keeps_authorize_csp_without_form_action() -> None:
     resp = _authorize_get("not-a-registered-client", CHATGPT_REDIRECT)
     assert resp.status_code == 400
     csp = resp.headers.get("content-security-policy", "")
-    assert csp == oauth.AUTHORIZE_SECURITY_HEADERS["Content-Security-Policy"]
+    _assert_authorize_csp(csp)
     assert "chatgpt.com" not in csp
 
 
-def test_redirect_uri_form_action_origin_helpers() -> None:
-    assert (
-        oauth.redirect_uri_form_action_origin(CHATGPT_REDIRECT) == "https://chatgpt.com"
-    )
-    assert oauth.redirect_uri_form_action_origin(CLAUDE_REDIRECT) == "https://claude.ai"
-    assert (
-        oauth.redirect_uri_form_action_origin(LOOPBACK_REDIRECT)
-        == "http://127.0.0.1:8765"
-    )
-    assert (
-        oauth.redirect_uri_form_action_origin(LOCALHOST_REDIRECT)
-        == "http://localhost:9876"
-    )
-    # Non-loopback http is rejected (same policy as register_client).
-    assert oauth.redirect_uri_form_action_origin("http://example.com/cb") is None
-    assert oauth.redirect_uri_form_action_origin("not-a-url") is None
-    assert oauth.redirect_uri_form_action_origin("") is None
+def test_marketplace_fulfillment_keeps_form_action_self() -> None:
+    from aws_diagnostics_mcp import aws_marketplace
 
-
-def test_authorize_csp_builder_rejects_wildcard_origins() -> None:
-    assert (
-        oauth.authorize_content_security_policy(form_action_origin="*")
-        == oauth.AUTHORIZE_SECURITY_HEADERS["Content-Security-Policy"]
-    )
-    assert (
-        oauth.authorize_content_security_policy(form_action_origin="https:")
-        == oauth.AUTHORIZE_SECURITY_HEADERS["Content-Security-Policy"]
-    )
+    csp = aws_marketplace.FULFILLMENT_SECURITY_HEADERS["Content-Security-Policy"]
+    assert "form-action 'self'" in csp
+    assert "default-src 'none'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert "base-uri 'none'" in csp
