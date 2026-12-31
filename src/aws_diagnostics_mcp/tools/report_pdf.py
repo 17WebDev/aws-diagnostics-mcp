@@ -456,8 +456,18 @@ def _make_flowables():
 
         def wrap(self, aw, ah):
             self.width = aw
-            # Floor height so label + value + up to 3 caption lines never collide.
-            self.height = max(float(self.height), 96.0)
+            # Floor height from caption depth so short labels stay compact and
+            # long captions never collide with the value band.
+            n = max(len(self.cards), 1)
+            gap = 10
+            card_w = (aw - gap * (n - 1)) / n if aw and aw > 0 else 120.0
+            max_lines = 1
+            for card in self.cards:
+                sub = card.get("sub", "") or ""
+                lines = _wrap(sub, F["r"], 7.0, max(card_w - 22, 40))
+                max_lines = max(max_lines, min(len(lines), 3))
+            floor = 78.0 + max(0, max_lines - 1) * 10.0
+            self.height = max(float(self.height), floor)
             return aw, self.height
 
         def draw(self):
@@ -497,11 +507,11 @@ def _make_flowables():
                     sub_size -= 0.4
                 lines = lines[:3]
                 # Keep a clear gap under the value glyph (ascent ~0.8*size).
-                gap_under_value = 10
+                gap_under_value = 8
                 sub_top = value_y - (size * 0.15) - gap_under_value
-                line_step = sub_size + 2.2
+                line_step = sub_size + 2.0
                 # If captions would clip the card floor, drop lines rather than overlap.
-                while lines and (sub_top - (len(lines) - 1) * line_step) < 8:
+                while lines and (sub_top - (len(lines) - 1) * line_step) < 7:
                     lines = lines[:-1]
                 c.setFont(F["r"], sub_size)
                 for j, ln in enumerate(lines):
@@ -1225,22 +1235,28 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
 
     savings_status = str(rep.get("savings_status") or "")
     upper_sav = float(rep.get("upper_estimate_monthly_savings_usd") or 0.0)
+    # Keep card captions to one short line; long partial/upper notes go in a footnote.
+    waste_footnote: str | None = None
     if monthly_waste is None:
-        waste_val, waste_sub = "n/a", "Savings estimate unavailable"
+        waste_val, waste_sub = "n/a", "Unavailable"
     elif savings_status == "partial" and monthly_waste > 0:
         waste_val = f"at least {_money(monthly_waste, 0)}/mo"
         ann = annual_sav if annual_sav is not None else monthly_waste * 12
-        waste_sub = f"at least {_money(float(ann), 0)}/yr (partial)"
+        waste_sub = f"{_money(float(ann), 0)}/yr · partial"
     elif monthly_waste <= 0:
-        waste_val, waste_sub = "$0/mo", "No priced waste identified"
+        waste_val, waste_sub = "$0/mo", "No priced waste"
     else:
         waste_val = f"{_money(monthly_waste, 0)}/mo"
         ann = annual_sav if annual_sav is not None else monthly_waste * 12
-        waste_sub = f"{_money(float(ann), 0)}/yr estimated"
-    if upper_sav > 0:
-        waste_sub = (waste_sub + "; " if waste_sub else "") + (
-            f"up to {_money_compact(upper_sav)}/mo upper estimate (old snapshots, separate)"
-        )
+        waste_sub = f"{_money(float(ann), 0)}/yr"
+    if savings_status == "partial" or upper_sav > 0:
+        note_bits: list[str] = []
+        if savings_status == "partial" and monthly_waste and monthly_waste > 0:
+            note_bits.append("at least (partial)")
+        if upper_sav > 0:
+            note_bits.append(f"snapshots +{_money_compact(upper_sav)}/mo")
+        if note_bits:
+            waste_footnote = "Savings note: " + "; ".join(note_bits) + "."
 
     cards = [
         {"label": "Critical & high", "value": str(crit_high),
@@ -1249,11 +1265,12 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
         {"label": "Est. monthly waste", "value": waste_val, "sub": waste_sub, "accent": "#1FB89A"},
         {"label": "Monthly AWS spend", "value": spend_val, "sub": spend_sub, "accent": ACCENT},
         {"label": "Total findings", "value": str(total),
-         "sub": f"Across {len(rep.get('tools_run') or [])} diagnostic tools", "accent": ACCENT},
+         "sub": f"{len(rep.get('tools_run') or [])} diagnostic tools", "accent": ACCENT},
     ]
 
     body = ParagraphStyle("body", fontName=F["r"], fontSize=8.4, leading=11.8, textColor=_hex(BODY))
     disc = ParagraphStyle("disc", parent=body, fontSize=7.0, leading=9.4, textColor=_hex(MUTED))
+    kpi_note = ParagraphStyle("kpi_note", parent=body, fontSize=7.0, leading=9.0, textColor=_hex(MUTED))
 
     doc = BaseDocTemplate(
         str(path), pagesize=(PAGE_W, PAGE_H),
@@ -1280,18 +1297,23 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     ])
 
     story: list[Any] = [NextPageTemplate("inner")]
-    # Default KPICards height (≥96) keeps captions clear of the value band.
-    story.append(fl["KPICards"](cards))
-    story.append(Spacer(1, 10))
-    story.append(fl["GradeVerdict"](grade, verdict, height=70))
-    story.append(Spacer(1, 10))
+    # Short one-line captions → compact KPI height (~78–88); wrap() still prevents overlap.
+    story.append(fl["KPICards"](cards, height=82))
+    if waste_footnote:
+        story.append(Spacer(1, 3))
+        story.append(Paragraph(format_untrusted_for_html(waste_footnote), kpi_note))
+        story.append(Spacer(1, 6))
+    else:
+        story.append(Spacer(1, 8))
+    story.append(fl["GradeVerdict"](grade, verdict, height=62))
+    story.append(Spacer(1, 8))
     story.append(fl["SectionTitle"](
         "Severity snapshot",
-        "Distribution of security, cost, and configuration findings.",
+        "Security, cost, and configuration findings by severity.",
     ))
+    story.append(Spacer(1, 3))
+    story.append(fl["SeverityBreakdown"](counts, height=40))
     story.append(Spacer(1, 4))
-    story.append(fl["SeverityBreakdown"](counts, height=44))
-    story.append(Spacer(1, 6))
     if incomplete:
         notice = incomplete
         if not findings:
@@ -1300,22 +1322,21 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                 "Do not treat this as a clean account."
             )
         story.append(Paragraph(format_untrusted_for_html(notice), body))
-        story.append(Spacer(1, 6))
+        story.append(Spacer(1, 4))
     elif not findings:
         story.append(Paragraph("The read-only scan identified no findings.", body))
-        story.append(Spacer(1, 6))
-    story.append(Paragraph(format_untrusted_for_html(UNTRUSTED_DATA_NOTICE), disc))
-    story.append(Spacer(1, 10))
+        story.append(Spacer(1, 4))
+    # Untrusted handling stays in sanitize/format helpers; no visible notice on the brief.
     # Keep title with the risk cards so the header never orphans alone on page 1.
     story.append(KeepTogether([
         fl["SectionTitle"](
             "Top risks for leadership",
-            "Plain-English risks with business impact. Technical IDs stay in the detailed PDF.",
+            "Plain-English risks; technical IDs stay in the detailed PDF.",
         ),
-        Spacer(1, 6),
+        Spacer(1, 4),
         fl["TopRiskCards"](risks[:4]),
     ]))
-    story.append(Spacer(1, 12))
+    story.append(Spacer(1, 10))
     headline = "Need help fixing these gaps?" if findings or crit_high else "Want a deeper AWS review?"
     story.append(KeepTogether([
         fl["SectionTitle"](

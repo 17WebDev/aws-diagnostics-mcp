@@ -60,11 +60,13 @@ def test_executive_pdf_is_one_or_two_pages_with_leadership_content(
     assert pdf.stat().st_size > 1000
     reader = PdfReader(str(pdf))
     assert 1 <= len(reader.pages) <= 2
+    page1 = reader.pages[0].extract_text() or ""
     text = "\n".join((p.extract_text() or "") for p in reader.pages)
     assert "Executive Brief" in text
     assert "OneSeven Tech" in text
     assert "CRITICAL ATTENTION" in text or "Action needed" in text
-    assert "Top risks for leadership" in text or "Priority actions" in text
+    # Page 1 must hold KPIs + verdict + severity + top risks (not blank after severity).
+    assert "Top risks for leadership" in page1
     assert "Priority actions" in text
     assert "$298" in text or "waste" in text.lower() or "Estimated" in text or "EST. MONTHLY" in text
     assert "oneseventech.com/book-a-call" in text
@@ -73,6 +75,9 @@ def test_executive_pdf_is_one_or_two_pages_with_leadership_content(
     # Leadership copy: no raw SG IDs / open-world CIDRs in titles
     assert "sg-" not in text.lower()
     assert "0.0.0.0/0" not in text
+    # Brief omits the visible untrusted-data notice (sanitization still applies in code).
+    assert "untrusted data" not in text.lower()
+    assert "AWS-derived names" not in text
     # Not the old multi-page engineer dump
     assert "Findings by severity" not in text
     assert "Prioritized remediation roadmap" not in text
@@ -140,9 +145,9 @@ def test_leadership_titles_scrub_tech_ids() -> None:
 
 
 def test_kpi_cards_reserve_caption_space_below_value() -> None:
-    """wrap() floors height so captions never collide with the value band."""
+    """wrap() floors height from caption depth so values and captions never collide."""
     fl = _make_flowables()
-    cards = [
+    long_cards = [
         {
             "label": "Est. monthly waste",
             "value": "at least $298/mo",
@@ -153,10 +158,20 @@ def test_kpi_cards_reserve_caption_space_below_value() -> None:
         {"label": "Monthly AWS spend", "value": "$12,400", "sub": "Nov 2026 net AWS spend", "accent": "#6C80FC"},
         {"label": "Total findings", "value": "18", "sub": "Across 5 diagnostic tools", "accent": "#6C80FC"},
     ]
-    flow = fl["KPICards"](cards, height=82)  # intentional undersize — wrap must raise floor
-    w, h = flow.wrap(612 - 80, 200)
-    assert h >= 96
-    assert flow.height >= 96
+    long_flow = fl["KPICards"](long_cards, height=70)
+    _, long_h = long_flow.wrap(612 - 80, 200)
+    assert long_h >= 88  # multi-line caption needs extra room
+
+    short_cards = [
+        {"label": "Est. monthly waste", "value": "at least $298/mo", "sub": "$3,578/yr · partial", "accent": "#1FB89A"},
+        {"label": "Critical & high", "value": "4", "sub": "1 critical · 3 high", "accent": "#E5484D"},
+        {"label": "Monthly AWS spend", "value": "$12,400", "sub": "Nov 2026 net AWS spend", "accent": "#6C80FC"},
+        {"label": "Total findings", "value": "18", "sub": "5 diagnostic tools", "accent": "#6C80FC"},
+    ]
+    short_flow = fl["KPICards"](short_cards, height=70)
+    _, short_h = short_flow.wrap(612 - 80, 200)
+    assert 78 <= short_h <= 88  # one-line captions stay compact
+    assert short_h < long_h
 
 
 def test_executive_partial_savings_and_upper_estimate(tmp_path: Path) -> None:
@@ -188,12 +203,15 @@ def test_executive_partial_savings_and_upper_estimate(tmp_path: Path) -> None:
     build_pdf(rep, "https://www.oneseventech.com/book-a-call", out)
     text = "\n".join((p.extract_text() or "") for p in PdfReader(str(out)).pages)
     assert "at least" in text.lower()
-    assert "upper estimate" in text.lower()
-    # detailed keeps technical tables
+    # Long upper-estimate copy is a footnote under the KPI row, not inside the card.
+    assert "snapshots" in text.lower() and "+$5.00/mo" in text.replace(" ", "")
+    assert "untrusted data" not in text.lower()
+    # detailed keeps technical tables + fuller savings caption
     detailed = tmp_path / "partial-detailed.pdf"
     build_detailed_pdf(rep, "https://www.oneseventech.com/book-a-call", detailed)
     dtext = "\n".join((p.extract_text() or "") for p in PdfReader(str(detailed)).pages)
     assert "at least" in dtext.lower()
+    assert "upper estimate" in dtext.lower()
     assert report_mod.wants_detailed_pdf(["detailed_pdf"])
     assert report_mod.wants_executive_pdf(["pdf"])
     assert not report_mod.wants_executive_pdf(["detailed"])

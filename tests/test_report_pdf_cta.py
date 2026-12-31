@@ -20,6 +20,7 @@ def test_pdf_source_uses_next_steps_constant() -> None:
 
 
 def test_pdf_cta_uses_next_steps_not_book_a_fix(tmp_path: Path) -> None:
+    from aws_diagnostics_mcp.tools.report_pdf import build_detailed_pdf
     from aws_diagnostics_mcp.untrusted import UNTRUSTED_DATA_NOTICE
 
     rep = {
@@ -44,12 +45,17 @@ def test_pdf_cta_uses_next_steps_not_book_a_fix(tmp_path: Path) -> None:
     assert "NEXT STEPS" in text
     assert "Review Your Findings" in text
     assert "oneseventech.com/book-a-call" in text
-    # Single plain untrusted-data notice (no per-name labels).
-    assert "untrusted data" in text.lower()
-    assert text.lower().count("untrusted data") == 1
+    # Executive brief omits the visible untrusted-data notice (handling stays in code).
+    assert "untrusted data" not in text.lower()
+    assert "AWS-derived" not in text
     assert "untrusted:" not in text.lower()
-    # Notice text is present (PDF extract may soft-wrap).
-    assert "AWS-derived" in text or UNTRUSTED_DATA_NOTICE.split("—")[0].strip() in text
+    # Detailed engineer PDF still carries the single plain notice.
+    detailed = tmp_path / "detailed.pdf"
+    build_detailed_pdf(rep, "https://www.oneseventech.com/book-a-call", detailed)
+    dtext = "\n".join((page.extract_text() or "") for page in PdfReader(str(detailed)).pages)
+    assert "untrusted data" in dtext.lower()
+    assert dtext.lower().count("untrusted data") == 1
+    assert "AWS-derived" in dtext or UNTRUSTED_DATA_NOTICE.split("—")[0].strip() in dtext
 
 
 def test_pdf_does_not_show_markdown_backslash_escapes(tmp_path: Path) -> None:
