@@ -307,11 +307,32 @@ def to_markdown(rep: dict[str, Any], link: str) -> str:
     return "\n".join(lines)
 
 
+# Aliases that select the multi-page engineer PDF instead of the executive brief.
+DETAILED_PDF_FORMATS = frozenset({"detailed", "detailed_pdf", "full", "full_pdf"})
+
+
+def wants_executive_pdf(formats: list[str]) -> bool:
+    """True when formats include the default executive brief PDF."""
+    return "pdf" in formats
+
+
+def wants_detailed_pdf(formats: list[str]) -> bool:
+    """True when formats request the full multi-page detailed PDF."""
+    return bool(DETAILED_PDF_FORMATS.intersection(formats))
+
+
 def to_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
-    """Render the OneSeven Tech branded executive PDF."""
+    """Render the OneSeven Tech branded executive brief PDF (default)."""
     from .report_pdf import build_pdf
 
     build_pdf(rep, link, path)
+
+
+def to_detailed_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
+    """Render the full multi-page engineer PDF (opt-in via formats)."""
+    from .report_pdf import build_detailed_pdf
+
+    build_detailed_pdf(rep, link, path)
 
 
 DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
@@ -472,13 +493,20 @@ def clear_registered_reports() -> None:
     _LOCAL_REPORT_REGISTRY.clear()
 
 
-def _pdf_bytes(rep: dict[str, Any], link: str) -> bytes:
-    """Render the branded PDF into memory (used for remote delivery)."""
+def _pdf_bytes(rep: dict[str, Any], link: str, detailed: bool = False) -> bytes:
+    """Render a branded PDF into memory (used for remote / embed delivery).
+
+    ``detailed`` is a plain optional arg (not keyword-only) so test doubles that
+    wrap ``_pdf_bytes(rep, link)`` keep working for the default executive path.
+    """
     import tempfile
 
     with tempfile.TemporaryDirectory(prefix="aws-diagnostics-") as tmp:
-        p = Path(tmp) / "report.pdf"
-        to_pdf(rep, link, p)
+        p = Path(tmp) / ("detailed.pdf" if detailed else "report.pdf")
+        if detailed:
+            to_detailed_pdf(rep, link, p)
+        else:
+            to_pdf(rep, link, p)
         return p.read_bytes()
 
 
@@ -524,6 +552,11 @@ def report_generator(
 ) -> dict[str, Any]:
     """Compile findings into JSON, Markdown, and PDF reports.
 
+    **PDF formats:** ``pdf`` (default) is the 1–2 page executive brief. Pass
+    ``detailed``, ``detailed_pdf``, ``full``, or ``full_pdf`` for the multi-page
+    engineer PDF (resource IDs, findings table, roadmap). Both may be requested
+    together; results land under ``files.pdf`` / ``files.detailed_pdf``.
+
     **Local mode:** files are written under ``~/Downloads/AWS Diagnostics Reports``
     by default (or ``~/aws-diagnostics-reports`` if Downloads is missing/unwritable).
     Override with ``AWS_DIAGNOSTICS_REPORT_DIR``. Relative ``output_dir`` values
@@ -550,6 +583,8 @@ def report_generator(
     if not state.RESULTS:
         return {"error": "Run connect_and_inventory (and the other tools) first."}
     formats = [f.lower() for f in (formats or ["json", "markdown", "pdf"])]
+    need_exec_pdf = wants_executive_pdf(formats)
+    need_detailed_pdf = wants_detailed_pdf(formats)
     rep = build_report()
     link = book_a_fix_link(company, email)
     rep["book_a_fix_url"] = link
@@ -565,40 +600,54 @@ def report_generator(
     inline_markdown = False
     inline_json: dict[str, Any] | None = None
 
+    def _store_remote_pdf(pdf: bytes, *, filename: str, key: str) -> None:
+        import base64
+
+        token, ttl = state.store_download(pdf, filename)
+        base = os.environ.get("MCP_PUBLIC_BASE_URL", "").rstrip("/")
+        path = f"/reports/{token}.pdf"
+        remote_delivery[key] = {
+            "filename": filename,
+            "mime_type": "application/pdf",
+            "size_bytes": len(pdf),
+            "download_path": path,
+            "download_url": f"{base}{path}" if base else None,
+            "expires_in_seconds": int(ttl),
+            "base64": base64.b64encode(pdf).decode("ascii"),
+        }
+
     if remote:
         if "json" in formats:
             remote_delivery["report_json"] = json.loads(json.dumps(rep, default=str))
         if "markdown" in formats or "md" in formats:
             remote_delivery["markdown"] = md
-        if "pdf" in formats:
+        if need_exec_pdf or need_detailed_pdf:
             try:
-                import base64
-
-                pdf = _pdf_bytes(rep, link)
-                filename = f"aws-diagnostics-report-{stamp}.pdf"
-                token, ttl = state.store_download(pdf, filename)
-                base = os.environ.get("MCP_PUBLIC_BASE_URL", "").rstrip("/")
-                path = f"/reports/{token}.pdf"
-                remote_delivery["pdf"] = {
-                    "filename": filename,
-                    "mime_type": "application/pdf",
-                    "size_bytes": len(pdf),
-                    "download_path": path,
-                    "download_url": f"{base}{path}" if base else None,
-                    "expires_in_seconds": int(ttl),
-                    "base64": base64.b64encode(pdf).decode("ascii"),
-                }
+                if need_exec_pdf:
+                    _store_remote_pdf(
+                        _pdf_bytes(rep, link),
+                        filename=f"aws-diagnostics-report-{stamp}.pdf",
+                        key="pdf",
+                    )
+                if need_detailed_pdf:
+                    _store_remote_pdf(
+                        _pdf_bytes(rep, link, True),
+                        filename=f"aws-diagnostics-report-{stamp}.detailed.pdf",
+                        key="detailed_pdf",
+                    )
             except Exception as exc:
                 pdf_error = f"PDF generation failed ({type(exc).__name__}); JSON/Markdown still returned."
     else:
         out_dir = resolve_local_output_dir(output_dir)
         resolved_output_dir = str(out_dir)
         pdf_name = f"aws-diagnostics-report-{stamp}.report.pdf"
+        detailed_pdf_name = f"aws-diagnostics-report-{stamp}.detailed.pdf"
         json_name = f"aws-diagnostics-report-{stamp}.report.json"
         md_name = f"aws-diagnostics-report-{stamp}.report.md"
         pdf_bytes: bytes | None = None
+        detailed_pdf_bytes: bytes | None = None
 
-        if "pdf" in formats:
+        if need_exec_pdf:
             try:
                 pdf_bytes = _pdf_bytes(rep, link)
             except Exception as exc:
@@ -606,6 +655,15 @@ def report_generator(
                     f"PDF generation failed ({type(exc).__name__}); "
                     "JSON/Markdown still returned when possible."
                 )
+        if need_detailed_pdf:
+            try:
+                detailed_pdf_bytes = _pdf_bytes(rep, link, True)
+            except Exception as exc:
+                detail_msg = (
+                    f"Detailed PDF generation failed ({type(exc).__name__}); "
+                    "JSON/Markdown still returned when possible."
+                )
+                pdf_error = f"{pdf_error} {detail_msg}".strip() if pdf_error else detail_msg
 
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -619,10 +677,14 @@ def report_generator(
                 p = out_dir / md_name
                 p.write_text(md)
                 written["markdown"] = str(p.resolve())
-            if "pdf" in formats and pdf_bytes is not None:
+            if need_exec_pdf and pdf_bytes is not None:
                 p = out_dir / pdf_name
                 p.write_bytes(pdf_bytes)
                 written["pdf"] = str(p.resolve())
+            if need_detailed_pdf and detailed_pdf_bytes is not None:
+                p = out_dir / detailed_pdf_name
+                p.write_bytes(detailed_pdf_bytes)
+                written["detailed_pdf"] = str(p.resolve())
         except OSError as exc:
             output_error = (
                 f"Could not create or write report folder '{out_dir}': {exc}. "
@@ -638,7 +700,7 @@ def report_generator(
             if inline_json is not None:
                 remote_delivery["report_json"] = inline_json
 
-        if "pdf" in formats and pdf_bytes is not None:
+        if need_exec_pdf and pdf_bytes is not None:
             pdf_path = Path(written["pdf"]) if written.get("pdf") else None
             resource_uri = register_local_report(
                 pdf_name,
@@ -655,6 +717,19 @@ def report_generator(
             if return_pdf_base64 and not remote_delivery["pdf"].get("base64"):
                 # Over-cap: path / resource_uri only — never force a multi-MB blob.
                 pass
+        if need_detailed_pdf and detailed_pdf_bytes is not None:
+            detailed_path = Path(written["detailed_pdf"]) if written.get("detailed_pdf") else None
+            detailed_uri = register_local_report(
+                detailed_pdf_name,
+                path=detailed_path,
+                data=detailed_pdf_bytes,
+            )
+            remote_delivery["detailed_pdf"] = _pdf_delivery_payload(
+                filename=detailed_pdf_name,
+                pdf=detailed_pdf_bytes,
+                path=detailed_path,
+                resource_uri=detailed_uri,
+            )
 
     lead: dict[str, Any] = {"sent": False, "reason": "Lead capture not opted in."}
     if opt_in_lead_capture:

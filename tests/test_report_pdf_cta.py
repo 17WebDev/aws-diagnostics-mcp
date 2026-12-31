@@ -90,7 +90,9 @@ def test_pdf_does_not_show_markdown_backslash_escapes(tmp_path: Path) -> None:
     build_pdf(rep, "https://www.oneseventech.com/book-a-call", out)
     reader = PdfReader(str(out))
     text = "\n".join((page.extract_text() or "") for page in reader.pages)
-    assert "Public S3 bucket" in text
+    # Executive brief uses plain-English leadership titles (no raw bucket names).
+    assert "Public cloud storage" in text or "public" in text.lower()
+    assert "oneseven-evil" not in text  # hostile resource name scrubbed from titles
     # Markdown backslashes must not appear; readers should see normal punctuation.
     assert "\\<" not in text
     assert "\\>" not in text
@@ -99,4 +101,5 @@ def test_pdf_does_not_show_markdown_backslash_escapes(tmp_path: Path) -> None:
     # ReportLab still rendered (hostile markup was HTML-escaped before Paragraph).
     assert len(reader.pages) >= 1
     assert "NEXT STEPS" in text
-    assert "Lock down" in text or "lock down" in text.lower()
+    # Priority action is category-mapped leadership copy (not the raw recommendation).
+    assert "public access" in text.lower() or "storage" in text.lower()

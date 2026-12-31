@@ -21,8 +21,11 @@ from aws_diagnostics_mcp.tools.report_pdf import (
     build_detailed_pdf,
     build_pdf,
     _headline_verdict,
+    _leadership_title,
+    _make_flowables,
     _priority_actions,
     _risk_grade,
+    _scrub_tech_ids,
     _top_risks,
 )
 
@@ -67,6 +70,9 @@ def test_executive_pdf_is_one_or_two_pages_with_leadership_content(
     assert "oneseventech.com/book-a-call" in text
     assert "Review Your Findings" in text
     assert "NEXT STEPS" in text
+    # Leadership copy: no raw SG IDs / open-world CIDRs in titles
+    assert "sg-" not in text.lower()
+    assert "0.0.0.0/0" not in text
     # Not the old multi-page engineer dump
     assert "Findings by severity" not in text
     assert "Prioritized remediation roadmap" not in text
@@ -100,11 +106,12 @@ def test_executive_helpers_pick_top_risks_and_actions() -> None:
     risks = _top_risks(findings, limit=3)
     assert len(risks) == 3
     assert risks[0]["severity"] == "critical"
-    assert "Public S3" in risks[0]["title"]
+    assert "public" in risks[0]["title"].lower() and "storage" in risks[0]["title"].lower()
+    assert "sg-" not in risks[0]["title"].lower()
     assert "regulatory" in risks[0]["impact"].lower() or "trust" in risks[0]["impact"].lower()
     assert risks[1]["waste"] == 120
     actions = _priority_actions({"remediation_roadmap": []}, findings, limit=3)
-    assert actions[0].startswith("Enable Block Public Access")
+    assert "public access" in actions[0].lower() or "Block public" in actions[0] or "storage" in actions[0].lower()
     grade = _risk_grade({"critical": 1, "high": 0, "medium": 0, "low": 0}, incomplete=False)
     assert grade["grade"] == "F"
     verdict = _headline_verdict(
@@ -114,6 +121,82 @@ def test_executive_helpers_pick_top_risks_and_actions() -> None:
     )
     assert "Action needed" in verdict
     assert "$120" in verdict
+
+
+def test_leadership_titles_scrub_tech_ids() -> None:
+    assert "0.0.0.0/0" not in _scrub_tech_ids("sg-abc123 open to 0.0.0.0/0 on ports [22]")
+    assert "sg-" not in _scrub_tech_ids("sg-abc123 open to 0.0.0.0/0").lower()
+    title = _leadership_title({
+        "category": "network_exposure",
+        "title": "Security group sg-0abc open to 0.0.0.0/0 on ports [22, 3389]",
+    })
+    assert "sg-" not in title.lower()
+    assert "0.0.0.0/0" not in title
+    assert "public" in title.lower() or "internet" in title.lower()
+    assert _leadership_title({
+        "category": "identity",
+        "title": "Root user MFA not enabled",
+    }) == "Root account login is not protected with MFA"
+
+
+def test_kpi_cards_reserve_caption_space_below_value() -> None:
+    """wrap() floors height so captions never collide with the value band."""
+    fl = _make_flowables()
+    cards = [
+        {
+            "label": "Est. monthly waste",
+            "value": "at least $298/mo",
+            "sub": "at least $3,576/yr (partial); up to $12.50/mo upper estimate (old snapshots, separate)",
+            "accent": "#1FB89A",
+        },
+        {"label": "Critical & high", "value": "4", "sub": "1 critical · 3 high", "accent": "#E5484D"},
+        {"label": "Monthly AWS spend", "value": "$12,400", "sub": "Nov 2026 net AWS spend", "accent": "#6C80FC"},
+        {"label": "Total findings", "value": "18", "sub": "Across 5 diagnostic tools", "accent": "#6C80FC"},
+    ]
+    flow = fl["KPICards"](cards, height=82)  # intentional undersize — wrap must raise floor
+    w, h = flow.wrap(612 - 80, 200)
+    assert h >= 96
+    assert flow.height >= 96
+
+
+def test_executive_partial_savings_and_upper_estimate(tmp_path: Path) -> None:
+    from aws_diagnostics_mcp.tools import report as report_mod
+
+    rep = {
+        "generated_at": "2026-12-31T00:00:00Z",
+        "account_hash": "demo",
+        "tools_run": ["finops_cost_auditor"],
+        "severity_counts": {"critical": 0, "high": 1, "medium": 0, "low": 0, "info": 0},
+        "findings": [{
+            "severity": "high",
+            "title": "Idle EC2",
+            "category": "idle_compute",
+            "recommendation": "Stop idle instances.",
+            "estimated_monthly_savings_usd": 25,
+        }],
+        "remediation_roadmap": [],
+        "top_gap_categories": ["idle_compute"],
+        "estimated_monthly_savings_usd": 25.0,
+        "estimated_annual_savings_usd": 300.0,
+        "savings_status": "partial",
+        "upper_estimate_monthly_savings_usd": 5.0,
+        "upper_estimate_annual_savings_usd": 60.0,
+        "errors_total": 0,
+        "spend": {"months": []},
+    }
+    out = tmp_path / "partial-exec.pdf"
+    build_pdf(rep, "https://www.oneseventech.com/book-a-call", out)
+    text = "\n".join((p.extract_text() or "") for p in PdfReader(str(out)).pages)
+    assert "at least" in text.lower()
+    assert "upper estimate" in text.lower()
+    # detailed keeps technical tables
+    detailed = tmp_path / "partial-detailed.pdf"
+    build_detailed_pdf(rep, "https://www.oneseventech.com/book-a-call", detailed)
+    dtext = "\n".join((p.extract_text() or "") for p in PdfReader(str(detailed)).pages)
+    assert "at least" in dtext.lower()
+    assert report_mod.wants_detailed_pdf(["detailed_pdf"])
+    assert report_mod.wants_executive_pdf(["pdf"])
+    assert not report_mod.wants_executive_pdf(["detailed"])
 
 
 def test_executive_incomplete_scan_does_not_claim_clean(tmp_path: Path) -> None:
@@ -138,6 +221,43 @@ def test_executive_incomplete_scan_does_not_claim_clean(tmp_path: Path) -> None:
     assert "could not be completed" in text or "incomplete" in text.lower()
     assert "clean account" in text.lower() or "Incomplete" in text
     assert "identified no findings" not in text.lower()
+
+
+def test_detailed_pdf_reachable_via_formats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """formats=['detailed_pdf'] writes the engineer PDF; default pdf stays executive."""
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+    state.drop_session(state.DEFAULT_SESSION_KEY)
+    state.set_current_session(state.DEFAULT_SESSION_KEY)
+    connect_and_inventory(demo_mode=True)
+    cost_analyzer()
+    security_scanner()
+    both = report_generator(
+        output_dir=str(tmp_path / "both"),
+        formats=["pdf", "detailed_pdf"],
+    )
+    files = both.get("files") or {}
+    assert files.get("pdf"), both
+    assert files.get("detailed_pdf"), both
+    exec_text = "\n".join(
+        (p.extract_text() or "") for p in PdfReader(files["pdf"]).pages
+    )
+    detail_text = "\n".join(
+        (p.extract_text() or "") for p in PdfReader(files["detailed_pdf"]).pages
+    )
+    assert "Executive Brief" in exec_text
+    assert "Findings by severity" not in exec_text
+    assert "Findings by severity" in detail_text
+    assert len(PdfReader(files["detailed_pdf"]).pages) >= 2
+
+    only = report_generator(
+        output_dir=str(tmp_path / "only"),
+        formats=["detailed"],
+    )
+    only_files = only.get("files") or {}
+    assert only_files.get("detailed_pdf")
+    assert "pdf" not in only_files
 
 
 def test_detailed_pdf_still_available_for_engineers(
