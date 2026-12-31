@@ -18,6 +18,39 @@
   `MCP_KEY_SECRET` is missing. Access tokens were already signed; auth codes
   remain short-lived in-memory (5-minute TTL).
 
+## 0.2.3
+
+In-chat registration before any tool (signup funnel fix for PyPI / `uvx`).
+
+### Added
+
+- `register` MCP tool (email + company; optional name/role) for in-chat signup
+  in any MCP client. Posts to `/api/cli-leads` with the same payload,
+  idempotency, and retry behavior as the terminal `register` command.
+- Privacy-safe funnel logs: `registration_prompt_shown`,
+  `elicitation_offered` / `accepted` / `declined`, `register_tool_called`,
+  `register_success` / `register_failure`, `gated_tool_call`.
+- `/api/cli-leads` returns a browserless hosted `access_token` on success so
+  the CLI can reach `/mcp` without opening a hidden OAuth browser window.
+  `McpOAuthGate` also accepts issued `ost_` API keys as Bearer auth.
+
+### Changed
+
+- **Breaking:** registration is required before **any** diagnostic tool in both
+  `--local` and the default stdio path — including `demo_mode`. Prefer the
+  in-chat `register` tool or MCP elicitation; terminal `register` and
+  email/company env vars remain as fallbacks.
+- Default `uvx aws-diagnostics-mcp` no longer starts browser OAuth at connect
+  time (stderr authorize URLs were invisible to chat clients). Unregistered
+  sessions run the gated local FastMCP server; after registration a stored
+  Bearer token may bridge to hosted without a browser.
+
+### Fixed
+
+- Outside MCP clients that completed OAuth Dynamic Client Registration but
+  never loaded `/oauth/authorize` because the sign-in URL was only printed to
+  stderr.
+
 ## 0.2.2
 
 Migration readiness and FinOps tools (ships after 0.2.1).

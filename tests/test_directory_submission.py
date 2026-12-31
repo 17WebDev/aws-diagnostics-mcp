@@ -13,6 +13,7 @@ from starlette.testclient import TestClient
 from aws_diagnostics_mcp.server import TOOL_TITLES, mcp, openai_apps_challenge
 
 EXPECTED_TITLES = {
+    "register": "Register Email & Company",
     "connect_and_inventory": "Connect & Inventory AWS Account",
     "cost_analyzer": "Analyze AWS Costs & Waste",
     "security_scanner": "Scan AWS Security Posture",
@@ -41,7 +42,7 @@ def test_tools_list_includes_non_empty_titles() -> None:
         assert isinstance(dumped.get("title"), str) and dumped["title"].strip()
         annotations = dumped.get("annotations") or {}
         assert annotations.get("title") == expected_title, f"{name}: annotations.title missing/wrong"
-        if name == "report_generator":
+        if name in {"report_generator", "register"}:
             assert annotations.get("readOnlyHint") is False, f"{name}: readOnlyHint must be False"
         else:
             assert annotations.get("readOnlyHint") is True, f"{name}: readOnlyHint must stay True"
@@ -49,9 +50,11 @@ def test_tools_list_includes_non_empty_titles() -> None:
 
 def test_every_tool_declares_all_four_annotation_hints() -> None:
     """OpenAI Apps submission: every registered tool must set all four hints."""
+    # register: lead POST (not read-only / idempotent / open-world).
     # report_generator: file writes + optional OneSeven lead webhook (not read-only /
     # not idempotent / open-world). The other six stay read-only AWS diagnostics.
     expected_hints = {
+        "register": (False, False, True, True),
         "connect_and_inventory": (True, False, True, True),
         "cost_analyzer": (True, False, True, True),
         "security_scanner": (True, False, True, True),

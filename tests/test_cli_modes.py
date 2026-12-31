@@ -240,13 +240,17 @@ def test_run_local_stdio_clears_remote_mode_unless_forced(monkeypatch: pytest.Mo
     run.assert_called_once_with()
 
 
-def test_run_hosted_bridge_maps_bridge_error_to_exit():
+def test_run_hosted_bridge_falls_back_to_local_on_bearer_error(monkeypatch: pytest.MonkeyPatch):
+    """Bearer bridge failures must not open a browser; fall back to gated local MCP."""
     from aws_diagnostics_mcp.hosted_bridge import BridgeError
+    from aws_diagnostics_mcp import registration
 
+    monkeypatch.setattr(registration, "is_unlocked", lambda: True)
+    monkeypatch.setattr(registration, "load_cli_access_token", lambda: "tok_test")
     with patch("anyio.run", side_effect=BridgeError("boom")):
-        with pytest.raises(SystemExit) as ei:
+        with patch.object(server_mod.mcp, "run") as run:
             server_mod._run_hosted_bridge("https://mcp.oneseventech.com/mcp")
-    assert ei.value.code == 1
+    run.assert_called_once_with()
 
 
 def test_cli_config_is_frozen():

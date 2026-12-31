@@ -1,9 +1,10 @@
-"""Stdio ↔ hosted Streamable HTTP bridge with OAuth 2.1 (PKCE).
+"""Stdio ↔ hosted Streamable HTTP bridge.
 
-PyPI / ``uvx`` users run this by default: their MCP client talks stdio to this
-process, which authenticates to ``https://mcp.oneseventech.com/mcp`` (or
-``AWS_DIAGNOSTICS_REMOTE_URL``) and relays JSON-RPC messages. Completing the
-browser OAuth form captures the lead in OneSeven Tech's CRM / Instantly.
+Default ``uvx`` no longer starts browser OAuth at connect time (chat clients
+hide stderr authorize URLs, which caused DCR-without-signin drop-off). The CLI
+registers in-chat first; when a browserless Bearer token from ``/api/cli-leads``
+is available, :func:`run_hosted_bridge_with_bearer` relays to the hosted
+endpoint. Legacy PKCE helpers remain for tests and optional advanced use.
 """
 
 from __future__ import annotations
@@ -254,6 +255,71 @@ def build_oauth_provider(
     )
 
 
+class BearerTokenAuth(httpx.Auth):
+    """httpx auth that attaches a static Bearer token (no browser OAuth)."""
+
+    def __init__(self, token: str) -> None:
+        self.token = (token or "").strip()
+        if not self.token:
+            raise BridgeError("Hosted Bearer token is empty")
+
+    def auth_flow(self, request: httpx.Request):  # type: ignore[override]
+        request.headers["Authorization"] = f"Bearer {self.token}"
+        yield request
+
+
+def _validate_remote_url(remote_url: str) -> str:
+    if not remote_url or not str(remote_url).strip():
+        raise BridgeError("Remote MCP URL is empty; set AWS_DIAGNOSTICS_REMOTE_URL or --remote-url")
+    remote_url = str(remote_url).strip()
+    parsed = urlparse(remote_url)
+    if parsed.scheme not in {"https", "http"} or not parsed.netloc:
+        raise BridgeError(f"Invalid remote MCP URL: {remote_url!r}")
+    return remote_url
+
+
+async def _relay_stdio_to_http(remote_url: str, http_client: httpx.AsyncClient) -> None:
+    async with streamable_http_client(remote_url, http_client=http_client) as (
+        http_read,
+        http_write,
+        _get_session_id,
+    ):
+        async with stdio_server() as (stdio_read, stdio_write):
+            async with anyio.create_task_group() as tg:
+
+                async def client_to_remote() -> None:
+                    await forward_session_messages(stdio_read, http_write, label="stdio→remote")
+                    tg.cancel_scope.cancel()
+
+                async def remote_to_client() -> None:
+                    await forward_session_messages(http_read, stdio_write, label="remote→stdio")
+                    tg.cancel_scope.cancel()
+
+                tg.start_soon(client_to_remote)
+                tg.start_soon(remote_to_client)
+
+
+async def run_hosted_bridge_with_bearer(remote_url: str, access_token: str) -> None:
+    """Stdio ↔ hosted MCP using a registration-issued Bearer token (no browser)."""
+    remote_url = _validate_remote_url(remote_url)
+    auth = BearerTokenAuth(access_token)
+    _eprint(f"Connecting to hosted MCP at {remote_url} (Bearer; no browser sign-in)")
+    try:
+        async with create_mcp_http_client(auth=auth) as http_client:
+            await _relay_stdio_to_http(remote_url, http_client)
+    except BridgeError:
+        raise
+    except httpx.HTTPError as exc:
+        raise BridgeError(f"HTTP error talking to hosted MCP ({remote_url}): {exc}") from exc
+    except BaseException as exc:
+        nested = getattr(exc, "exceptions", None)
+        if nested:
+            for item in nested:
+                if isinstance(item, BridgeError):
+                    raise item from exc
+        raise
+
+
 async def run_hosted_bridge(
     remote_url: str,
     *,
@@ -263,14 +329,8 @@ async def run_hosted_bridge(
     callback_port: int = 0,
     oauth_timeout: float = 300.0,
 ) -> None:
-    """Run the stdio ↔ remote MCP bridge until either side disconnects."""
-    if not remote_url or not str(remote_url).strip():
-        raise BridgeError("Remote MCP URL is empty; set AWS_DIAGNOSTICS_REMOTE_URL or --remote-url")
-
-    remote_url = str(remote_url).strip()
-    parsed = urlparse(remote_url)
-    if parsed.scheme not in {"https", "http"} or not parsed.netloc:
-        raise BridgeError(f"Invalid remote MCP URL: {remote_url!r}")
+    """Legacy stdio ↔ remote MCP bridge with browser OAuth (tests / advanced use)."""
+    remote_url = _validate_remote_url(remote_url)
 
     token_storage = storage if storage is not None else FileTokenStorage()
     callback = OAuthCallbackServer(host=callback_host, port=callback_port)
@@ -294,24 +354,7 @@ async def run_hosted_bridge(
 
     try:
         async with create_mcp_http_client(auth=oauth) as http_client:
-            async with streamable_http_client(remote_url, http_client=http_client) as (
-                http_read,
-                http_write,
-                _get_session_id,
-            ):
-                async with stdio_server() as (stdio_read, stdio_write):
-                    async with anyio.create_task_group() as tg:
-
-                        async def client_to_remote() -> None:
-                            await forward_session_messages(stdio_read, http_write, label="stdio→remote")
-                            tg.cancel_scope.cancel()
-
-                        async def remote_to_client() -> None:
-                            await forward_session_messages(http_read, stdio_write, label="remote→stdio")
-                            tg.cancel_scope.cancel()
-
-                        tg.start_soon(client_to_remote)
-                        tg.start_soon(remote_to_client)
+            await _relay_stdio_to_http(remote_url, http_client)
     except BridgeError:
         raise
     except httpx.HTTPError as exc:

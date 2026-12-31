@@ -526,7 +526,7 @@ def test_inventory_wrapper_param_validation_shows_error_on_dashboard(
     """Exception path returns connected=null + counts={} — dashboard must still show the error."""
     from aws_diagnostics_mcp import server
 
-    monkeypatch.setattr(server, "is_local_runtime", lambda: False)
+    monkeypatch.setattr(server, "registration_gate_enabled", lambda: False)
 
     def boom_connect_and_inventory(**_kwargs):
         raise ParamValidationError(report="Invalid role ARN: arn:aws:iam::123456789012:role/x")

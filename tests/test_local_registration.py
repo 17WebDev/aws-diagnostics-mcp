@@ -73,6 +73,11 @@ def _live_tool_names() -> list[str]:
     return sorted(t.name for t in tools)
 
 
+def _diagnostic_tool_names() -> list[str]:
+    """Diagnostic tools that must be gated (excludes the register tool)."""
+    return [n for n in _live_tool_names() if n != "register"]
+
+
 def _call_tool(name: str, arguments: dict[str, Any] | None = None) -> CallToolResult:
     result = asyncio.run(mcp.call_tool(name, arguments or {}))
     assert isinstance(result, CallToolResult)
@@ -389,17 +394,19 @@ def test_tools_blocked_before_registration_zero_aws(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr("aws_diagnostics_mcp.tools.inventory.connect", boom_connect)
 
-    names = _live_tool_names()
+    names = _diagnostic_tool_names()
     assert "connect_and_inventory" in names
+    assert "register" in _live_tool_names()
     blocked: dict[str, str] = {}
     for name in names:
         args: dict[str, Any] = {}
         if name == "connect_and_inventory":
-            args = {"demo_mode": False}
+            args = {"demo_mode": True}
         result = _call_tool(name, args)
         text = _text(result)
         blocked[name] = text
         assert "register" in text.lower()
+        assert "registration" in text.lower() or "email" in text.lower()
     assert aws_calls == []
     assert set(blocked) == set(names)
 
@@ -413,7 +420,7 @@ def test_tools_allowed_after_registration(monkeypatch: pytest.MonkeyPatch, lead_
     _call_tool("connect_and_inventory", {"demo_mode": True})
     assert state.is_demo_mode()
 
-    names = _live_tool_names()
+    names = _diagnostic_tool_names()
     after: dict[str, str] = {}
     for name in names:
         args: dict[str, Any] = {"demo_mode": True} if name == "connect_and_inventory" else {}
@@ -442,7 +449,7 @@ def test_tools_allowed_after_registration(monkeypatch: pytest.MonkeyPatch, lead_
     assert set(after) == set(names)
 
 
-def test_demo_mode_open_without_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_demo_mode_blocked_without_registration(monkeypatch: pytest.MonkeyPatch) -> None:
     set_local_runtime(True)
     aws_calls: list[str] = []
 
@@ -452,7 +459,8 @@ def test_demo_mode_open_without_registration(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr("aws_diagnostics_mcp.tools.inventory.connect", boom)
     result = _call_tool("connect_and_inventory", {"demo_mode": True})
-    assert "registration required" not in _text(result).lower()
+    text = _text(result).lower()
+    assert "registration" in text or "register" in text
     assert aws_calls == []
     for name in (
         "cost_analyzer",
@@ -460,24 +468,27 @@ def test_demo_mode_open_without_registration(monkeypatch: pytest.MonkeyPatch) ->
         "config_drift_checker",
         "migration_readiness_assessor",
         "finops_cost_auditor",
+        "report_generator",
     ):
         r = _call_tool(name, {})
-        assert "registration required" not in _text(r).lower()
+        assert "register" in _text(r).lower()
 
 
-def test_demo_report_appends_register_line_once() -> None:
+def test_demo_report_appends_next_step_note_once(lead_server) -> None:
     set_local_runtime(True)
+    submit_lead(email="ops@oneseventech.com", company="OneSeven", idempotency_key="demo-note")
     _call_tool("connect_and_inventory", {"demo_mode": True})
     r1 = _call_tool("report_generator", {})
     t1 = _text(r1)
-    assert "uvx aws-diagnostics-mcp register" in t1
+    assert "oneseventech.com/mcp/aws-diagnostics" in t1.lower() or "registered" in t1.lower()
     r2 = _call_tool("report_generator", {})
     t2 = _text(r2)
-    assert t2.count("uvx aws-diagnostics-mcp register") == 0
+    # Note is appended at most once.
+    assert t2.count("You are registered") <= 1
 
 
 def test_malformed_demo_args_cannot_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Raw non-bool demo_mode must not reach AWS; only boolean True is demo."""
+    """Raw non-bool demo_mode must not reach AWS while unregistered."""
     set_local_runtime(True)
     aws_calls: list[str] = []
     monkeypatch.setattr(
@@ -490,7 +501,7 @@ def test_malformed_demo_args_cannot_bypass(monkeypatch: pytest.MonkeyPatch) -> N
         result = asyncio.run(tool.fn(demo_mode=bad, ctx=None))  # type: ignore[arg-type]
         assert "register" in _text(result).lower()
     assert aws_calls == []
-    # Through MCP schema, coerced values may become demo True — still zero AWS.
+    # Through MCP schema, coerced values may become demo True — still gated.
     for coerced in ("true", 1, True):
         _call_tool("connect_and_inventory", {"demo_mode": coerced})  # type: ignore[dict-item]
     assert aws_calls == []
@@ -500,7 +511,8 @@ def test_switch_demo_to_real_while_unregistered_blocked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     set_local_runtime(True)
-    _call_tool("connect_and_inventory", {"demo_mode": True})
+    blocked_demo = _call_tool("connect_and_inventory", {"demo_mode": True})
+    assert "register" in _text(blocked_demo).lower()
     aws_calls: list[str] = []
     monkeypatch.setattr(
         "aws_diagnostics_mcp.tools.inventory.connect",
@@ -734,8 +746,8 @@ def test_default_mode_still_hosted_bridge() -> None:
     assert cfg.mode == RunMode.HOSTED_BRIDGE
 
 
-def test_version_is_022() -> None:
-    assert __version__ == "0.2.2"
+def test_version_is_023() -> None:
+    assert __version__ == "0.2.3"
 
 
 # --- wheel secrets -----------------------------------------------------------
@@ -874,7 +886,8 @@ def test_stdio_subprocess_demo_and_blocked_real(tmp_path: Path) -> None:
         )
         tool_names = [t["name"] for t in tools["result"]["tools"]]
         assert "connect_and_inventory" in tool_names
-        assert len(tool_names) >= 5
+        assert "register" in tool_names
+        assert len(tool_names) >= 6
 
         demo = _stdio_rpc(
             proc,
@@ -888,7 +901,8 @@ def test_stdio_subprocess_demo_and_blocked_real(tmp_path: Path) -> None:
                 },
             },
         )
-        assert "registration required" not in json.dumps(demo).lower()
+        demo_blob = json.dumps(demo).lower()
+        assert "register" in demo_blob
 
         report = _stdio_rpc(
             proc,
@@ -899,7 +913,7 @@ def test_stdio_subprocess_demo_and_blocked_real(tmp_path: Path) -> None:
                 "params": {"name": "report_generator", "arguments": {}},
             },
         )
-        assert "uvx aws-diagnostics-mcp register" in json.dumps(report)
+        assert "register" in json.dumps(report).lower()
 
         blocked = _stdio_rpc(
             proc,
@@ -940,7 +954,7 @@ def test_stdio_subprocess_demo_and_blocked_real(tmp_path: Path) -> None:
                 "method": "tools/call",
                 "params": {
                     "name": "connect_and_inventory",
-                    "arguments": {"demo_mode": False},
+                    "arguments": {"demo_mode": True},
                 },
             },
         )
@@ -1791,15 +1805,17 @@ def test_repeated_manual_registration_idempotent(lead_server) -> None:
     assert len(lead_server[2].requests) == 1
 
 
-def test_bridge_mode_does_not_require_registration_at_runtime(
+def test_bridge_runtime_requires_registration_including_demo(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from aws_diagnostics_mcp.registration import set_bridge_runtime
+
     set_local_runtime(False)
+    set_bridge_runtime(True)
     assert is_unlocked() is False
-    # Gate is local-only — tools run (demo path) without register-first.
     result = _call_tool("connect_and_inventory", {"demo_mode": True})
-    assert "registration required" not in _text(result).lower()
-    assert REGISTER_FIRST_MESSAGE not in _text(result)
+    assert "register" in _text(result).lower()
+    set_bridge_runtime(False)
 
 
 def test_personal_gmail_cli_env_flags_elicit_and_crm_tag(

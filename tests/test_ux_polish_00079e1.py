@@ -75,7 +75,7 @@ def test_dashboard_unescapes_markdown_then_html_escapes() -> None:
 def test_tool_wrapper_sets_is_error_true(monkeypatch: pytest.MonkeyPatch) -> None:
     from aws_diagnostics_mcp import server
 
-    monkeypatch.setattr(server, "is_local_runtime", lambda: False)
+    monkeypatch.setattr(server, "registration_gate_enabled", lambda: False)
 
     def boom_security_scanner():
         raise ParamValidationError(report="Invalid bucket: bad")
@@ -92,7 +92,7 @@ def test_tool_wrapper_sets_is_error_true(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_tool_wrapper_passes_through_mcp_error_and_session_denied(monkeypatch: pytest.MonkeyPatch) -> None:
     from aws_diagnostics_mcp import server
 
-    monkeypatch.setattr(server, "is_local_runtime", lambda: False)
+    monkeypatch.setattr(server, "registration_gate_enabled", lambda: False)
 
     def raise_mcp():
         raise McpError(ErrorData(code=-32000, message="boom"))
