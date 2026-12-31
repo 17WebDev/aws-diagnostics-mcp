@@ -41,33 +41,37 @@ def test_tools_list_includes_non_empty_titles() -> None:
         assert isinstance(dumped.get("title"), str) and dumped["title"].strip()
         annotations = dumped.get("annotations") or {}
         assert annotations.get("title") == expected_title, f"{name}: annotations.title missing/wrong"
-        assert annotations.get("readOnlyHint") is True, f"{name}: readOnlyHint must stay True"
+        if name == "report_generator":
+            assert annotations.get("readOnlyHint") is False, f"{name}: readOnlyHint must be False"
+        else:
+            assert annotations.get("readOnlyHint") is True, f"{name}: readOnlyHint must stay True"
 
 
 def test_every_tool_declares_all_four_annotation_hints() -> None:
     """OpenAI Apps submission: every registered tool must set all four hints."""
-    expected_open_world = {
-        "connect_and_inventory": True,
-        "cost_analyzer": True,
-        "security_scanner": True,
-        "config_drift_checker": True,
-        "migration_readiness_assessor": True,
-        "finops_cost_auditor": True,
-        # Formats already-collected data + local report files; no AWS API calls.
-        "report_generator": False,
+    # report_generator: file writes + optional OneSeven lead webhook (not read-only /
+    # not idempotent / open-world). The other six stay read-only AWS diagnostics.
+    expected_hints = {
+        "connect_and_inventory": (True, False, True, True),
+        "cost_analyzer": (True, False, True, True),
+        "security_scanner": (True, False, True, True),
+        "config_drift_checker": (True, False, True, True),
+        "migration_readiness_assessor": (True, False, True, True),
+        "finops_cost_auditor": (True, False, True, True),
+        "report_generator": (False, False, False, True),
     }
     tools = asyncio.run(mcp.list_tools())
     by_name = {t.name: t for t in tools}
-    assert set(by_name) == set(expected_open_world)
+    assert set(by_name) == set(expected_hints)
 
-    for name, open_world in expected_open_world.items():
+    for name, (read_only, destructive, idempotent, open_world) in expected_hints.items():
         annotations = by_name[name].model_dump(mode="json", exclude_none=False).get("annotations") or {}
         for key in ("readOnlyHint", "destructiveHint", "openWorldHint", "idempotentHint"):
             assert key in annotations, f"{name}: missing annotation {key}"
             assert annotations[key] is not None, f"{name}: {key} must be explicitly set"
-        assert annotations["readOnlyHint"] is True, name
-        assert annotations["destructiveHint"] is False, name
-        assert annotations["idempotentHint"] is True, name
+        assert annotations["readOnlyHint"] is read_only, name
+        assert annotations["destructiveHint"] is destructive, name
+        assert annotations["idempotentHint"] is idempotent, name
         assert annotations["openWorldHint"] is open_world, name
 
 

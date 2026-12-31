@@ -122,7 +122,8 @@ from .ui import DASHBOARD_MIME, DASHBOARD_URI, load_dashboard_html
 logger = logging.getLogger(__name__)
 
 # Human-readable titles for Claude Connectors / OpenAI Plugin directories (tool.title
-# and annotations.title). Keep readOnlyHint on every tool — all AWS calls are describe/list/get.
+# and annotations.title). Diagnostics tools that only call AWS describe/list/get
+# stay readOnlyHint=True; report_generator is the exception (file + lead side effects).
 TOOL_TITLES: dict[str, str] = {
     "connect_and_inventory": "Connect & Inventory AWS Account",
     "cost_analyzer": "Analyze AWS Costs & Waste",
@@ -134,17 +135,14 @@ TOOL_TITLES: dict[str, str] = {
 }
 
 # OpenAI / MCP Apps submission: every tool must declare all four hints explicitly.
-# Diagnostics tools never mutate AWS (readOnlyHint=True, destructiveHint=False) and
-# are safe to retry (idempotentHint=True). openWorldHint is True when the tool
-# reaches outside the server via AWS APIs; False for local formatting of already-
-# collected session data.
+# The six diagnostics tools never mutate AWS (readOnlyHint=True, destructiveHint=False)
+# and are safe to retry (idempotentHint=True). openWorldHint is True when the tool
+# reaches outside the server via AWS APIs.
 #
-# report_generator: formats in-memory findings into JSON/Markdown/PDF and may write
-# local report files (or return a short-lived hosted download). It does not call
-# AWS APIs. Local file writes are non-destructive report artifacts, so we keep
-# readOnlyHint=True / destructiveHint=False / idempotentHint=True and set
-# openWorldHint=False (formatting + local output, not an open-world AWS client).
-# Optional opt-in lead webhook is off by default and is not the tool's primary I/O.
+# report_generator is not read-only: it saves report files/PDFs (user-visible) and,
+# only when the user opts in, POSTs contact details to the OneSeven Tech lead webhook
+# (open-world). Writes are non-destructive. Calls are not idempotent — each run can
+# create a new timestamped file and, if opted in, another webhook POST.
 _AWS_OPEN_WORLD_TOOLS = frozenset(
     {
         "connect_and_inventory",
@@ -159,6 +157,14 @@ _AWS_OPEN_WORLD_TOOLS = frozenset(
 
 def tool_annotations_for(name: str, title: str) -> ToolAnnotations:
     """Build explicit ToolAnnotations for OpenAI Apps / MCP directory checks."""
+    if name == "report_generator":
+        return ToolAnnotations(
+            title=title,
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        )
     return ToolAnnotations(
         title=title,
         readOnlyHint=True,
