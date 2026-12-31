@@ -27,12 +27,13 @@ In-chat registration before any tool (signup funnel fix for PyPI / `uvx`).
 - `register` MCP tool (email + company; optional name/role) for in-chat signup
   in any MCP client. Posts to `/api/cli-leads` with the same payload,
   idempotency, and retry behavior as the terminal `register` command.
-- Privacy-safe funnel logs: `registration_prompt_shown`,
-  `elicitation_offered` / `accepted` / `declined`, `register_tool_called`,
-  `register_success` / `register_failure`, `gated_tool_call`.
-- `/api/cli-leads` returns a browserless hosted `access_token` on success so
-  the CLI can reach `/mcp` without opening a hidden OAuth browser window.
-  `McpOAuthGate` also accepts issued `ost_` API keys as Bearer auth.
+  Optional name is forwarded to CRM.
+- Privacy-safe funnel logs (stderr) plus anonymous fire-and-forget events to
+  `/api/cli-events` (`first_start`, `gated`, `registered`, `tool_used` with
+  version, mode, install id — never email/AWS). Opt out with
+  `AWS_DIAGNOSTICS_NO_TELEMETRY=1`.
+- Existing `oauth-tokens.json` from a prior hosted OAuth sign-in counts as
+  registered (no duplicate CRM lead).
 
 ### Changed
 
@@ -41,15 +42,25 @@ In-chat registration before any tool (signup funnel fix for PyPI / `uvx`).
   in-chat `register` tool or MCP elicitation; terminal `register` and
   email/company env vars remain as fallbacks.
 - Default `uvx aws-diagnostics-mcp` no longer starts browser OAuth at connect
-  time (stderr authorize URLs were invisible to chat clients). Unregistered
-  sessions run the gated local FastMCP server; after registration a stored
-  Bearer token may bridge to hosted without a browser.
+  time (stderr authorize URLs were invisible to chat clients). Registration
+  unlocks **local** tools only (profile/credentials); it does not switch
+  execution to remote `role_arn` mode. Optional
+  `AWS_DIAGNOSTICS_HOSTED_BRIDGE=1` may attempt a short-timeout Bearer bridge
+  and always falls back to local on failure.
+- `/api/cli-leads` no longer issues hosted MCP access tokens for unverified
+  CLI emails (OAuth remains the path to shared `/mcp`).
+- Hosted HTTP transport does not expose the `register` tool (OAuth already
+  captures the lead) and does not write CLI registration state to the shared
+  server config dir.
 
 ### Fixed
 
 - Outside MCP clients that completed OAuth Dynamic Client Registration but
   never loaded `/oauth/authorize` because the sign-in URL was only printed to
   stderr.
+- Returning users no longer hang MCP init on expired tokens or unreachable
+  hosts; gate copy uses **Registration required** (full message, not truncated)
+  instead of **Connection failed**.
 
 ## 0.2.2
 

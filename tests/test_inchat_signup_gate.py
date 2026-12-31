@@ -5,8 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from mcp.types import CallToolResult, TextContent
@@ -15,13 +19,17 @@ from aws_diagnostics_mcp import registration, state
 from aws_diagnostics_mcp.registration import (
     EMAIL_ENV,
     COMPANY_ENV,
+    FUNNEL_OPT_OUT_ENV,
+    REGISTER_FIRST_MESSAGE,
     clear_state_for_tests,
     is_unlocked,
     set_bridge_runtime,
     set_local_runtime,
+    store_cli_access_token,
     submit_lead,
 )
 from aws_diagnostics_mcp.server import mcp
+import aws_diagnostics_mcp.server as server_mod
 
 
 DIAGNOSTIC_TOOLS = (
@@ -41,7 +49,10 @@ def _iso(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv(EMAIL_ENV, raising=False)
     monkeypatch.delenv(COMPANY_ENV, raising=False)
     monkeypatch.delenv("AWS_DIAGNOSTICS_CLI_LEADS_URL", raising=False)
+    monkeypatch.delenv("AWS_DIAGNOSTICS_CLI_EVENTS_URL", raising=False)
     monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv(FUNNEL_OPT_OUT_ENV, raising=False)
+    monkeypatch.delenv("AWS_DIAGNOSTICS_HOSTED_BRIDGE", raising=False)
     clear_state_for_tests()
     registration.reset_cli_idempotency_for_tests()
     set_local_runtime(False)
@@ -69,9 +80,6 @@ def _text(result: CallToolResult) -> str:
 
 @pytest.fixture
 def lead_server(monkeypatch: pytest.MonkeyPatch):
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import threading
-
     class Handler(BaseHTTPRequestHandler):
         requests: list[dict[str, Any]] = []
 
@@ -80,14 +88,7 @@ def lead_server(monkeypatch: pytest.MonkeyPatch):
             raw = self.rfile.read(length)
             payload = json.loads(raw.decode("utf-8"))
             type(self).requests.append({"path": self.path, "payload": payload})
-            body = json.dumps(
-                {
-                    "ok": True,
-                    "access_token": "test.access.token",
-                    "token_type": "Bearer",
-                    "expires_in": 3600,
-                }
-            ).encode()
+            body = json.dumps({"ok": True, "crm_sent": True}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -116,11 +117,22 @@ def test_all_seven_tools_gated_both_modes(runtime: str, caplog: pytest.LogCaptur
     with caplog.at_level(logging.INFO, logger="aws_diagnostics_mcp.registration"):
         for name in DIAGNOSTIC_TOOLS:
             args = {"demo_mode": True} if name == "connect_and_inventory" else {}
-            text = _text(_call(name, args)).lower()
-            assert "register" in text
-            assert "oneseventech.com/mcp/aws-diagnostics" in text
+            text = _text(_call(name, args))
+            lower = text.lower()
+            assert "registration required" in lower
+            assert "connection failed" not in lower
+            assert "oneseventech.com/mcp/aws-diagnostics" in lower
+            # Full gate message must not be truncated at the 512-char sanitize cap.
+            assert "terminal fallback" in lower or "aws_diagnostics_email" in lower
     assert any("gated_tool_call" in r.message for r in caplog.records)
     assert any("registration_prompt_shown" in r.message for r in caplog.records)
+
+
+def test_register_first_message_is_complete() -> None:
+    assert "Registration is required" in REGISTER_FIRST_MESSAGE
+    assert "register" in REGISTER_FIRST_MESSAGE
+    assert "AWS_DIAGNOSTICS_NO_TELEMETRY" in REGISTER_FIRST_MESSAGE
+    assert len(REGISTER_FIRST_MESSAGE) > 512  # would be truncated by old path
 
 
 def test_register_tool_success_and_unlocks(lead_server, caplog: pytest.LogCaptureFixture) -> None:
@@ -133,9 +145,14 @@ def test_register_tool_success_and_unlocks(lead_server, caplog: pytest.LogCaptur
     assert result.isError is False
     text = _text(result).lower()
     assert "registered" in text or "next" in text
+    assert "local" in text
     assert is_unlocked()
     assert any("register_tool_called" in r.message for r in caplog.records)
     assert any("register_success" in r.message for r in caplog.records)
+    # Name forwarded to CLI leads.
+    _httpd, _url, Handler = lead_server
+    assert Handler.requests
+    assert Handler.requests[0]["payload"].get("name") == "Ada"
     # Demo unlocks after register.
     demo = _call("connect_and_inventory", {"demo_mode": True})
     assert "registration required" not in _text(demo).lower()
@@ -147,16 +164,15 @@ def test_register_tool_validation_failure(caplog: pytest.LogCaptureFixture) -> N
     with caplog.at_level(logging.INFO, logger="aws_diagnostics_mcp.registration"):
         result = _call("register", {"email": "temp@mailinator.com", "company": "Acme"})
     assert result.isError is True
-    assert "disposable" in _text(result).lower()
+    text = _text(result).lower()
+    assert "disposable" in text
+    assert "ask the user" in text or "different" in text
     assert is_unlocked() is False
     assert any("register_failure" in r.message for r in caplog.records)
 
 
 def test_register_tool_retry_pending(monkeypatch: pytest.MonkeyPatch) -> None:
     set_local_runtime(True)
-
-    def boom_client(*a, **k):
-        raise ConnectionError("down")
 
     class FakeClient:
         def __init__(self, *a, **k):
@@ -174,9 +190,11 @@ def test_register_tool_retry_pending(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(registration.httpx, "Client", FakeClient)
     monkeypatch.setenv("AWS_DIAGNOSTICS_CLI_LEADS_URL", "https://127.0.0.1:9/api/cli-leads")
     result = _call("register", {"email": "ops@oneseventech.com", "company": "OneSeven"})
-    # Pending still unlocks tools.
+    # Pending still unlocks tools and says it will sync (not silent failure).
     assert result.isError is False
     assert is_unlocked()
+    text = _text(result).lower()
+    assert "saved" in text or "sync" in text or "pending" in text or "retry" in text
 
 
 def test_elicitation_accept_decline_unsupported(
@@ -213,7 +231,7 @@ def test_elicitation_accept_decline_unsupported(
     ctx2.elicit = AsyncMock(return_value=Declined())
     with caplog.at_level(logging.INFO, logger="aws_diagnostics_mcp.registration"):
         out = asyncio.run(tool.fn(demo_mode=True, ctx=ctx2))
-    assert "register" in _text(out).lower()
+    assert "registration required" in _text(out).lower()
     assert any("elicitation_declined" in r.message for r in caplog.records)
 
     # Unsupported: no elicitation capability → tool-result prompt.
@@ -222,13 +240,35 @@ def test_elicitation_accept_decline_unsupported(
     ctx3 = MagicMock()
     ctx3.session.check_client_capability.return_value = False
     out3 = asyncio.run(tool.fn(demo_mode=True, ctx=ctx3))
-    assert "register" in _text(out3).lower()
+    assert "registration required" in _text(out3).lower()
     assert "oneseventech.com/mcp/aws-diagnostics" in _text(out3).lower()
 
 
 def test_already_registered_not_prompted(lead_server) -> None:
     set_local_runtime(True)
     submit_lead(email="ops@oneseventech.com", company="OneSeven", idempotency_key="pre")
+    assert is_unlocked()
+    result = _call("connect_and_inventory", {"demo_mode": True})
+    assert "registration required" not in _text(result).lower()
+
+
+def test_oauth_tokens_count_as_registered(tmp_path: Path) -> None:
+    set_local_runtime(True)
+    token_path = registration.default_config_dir() / "oauth-tokens.json"
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    token_path.write_text(
+        json.dumps(
+            {
+                "tokens": {
+                    "access_token": "legacy-oauth-token",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                },
+                "client_info": None,
+            }
+        ),
+        encoding="utf-8",
+    )
     assert is_unlocked()
     result = _call("connect_and_inventory", {"demo_mode": True})
     assert "registration required" not in _text(result).lower()
@@ -241,12 +281,13 @@ def test_tools_list_includes_register() -> None:
         assert name in names
 
 
-def test_cli_leads_response_includes_access_token(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_leads_response_does_not_include_access_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from starlette.applications import Starlette
     from starlette.routing import Route
     from starlette.testclient import TestClient
 
-    from aws_diagnostics_mcp import oauth
     from aws_diagnostics_mcp.registration import build_outbound_payload, LEAD_SOURCE
     from aws_diagnostics_mcp.security import reset_rate_limiters_for_tests
     from aws_diagnostics_mcp.server import api_cli_leads
@@ -268,18 +309,166 @@ def test_cli_leads_response_includes_access_token(monkeypatch: pytest.MonkeyPatc
         company="OneSeven",
         idempotency_key="tok-1",
         version="0.2.3",
+        name="Ada",
     )
     assert payload["source"] == LEAD_SOURCE
+    assert payload["name"] == "Ada"
     with TestClient(app) as client:
         resp = client.post("/api/cli-leads", json=payload)
     assert resp.status_code == 200
     body = resp.json()
     assert body["ok"] is True
-    assert body["token_type"] == "Bearer"
-    assert body["access_token"]
-    claims = oauth.claims_from_authorization_header(f"Bearer {body['access_token']}")
-    assert claims is not None
-    assert claims.email == "ops@oneseventech.com"
+    assert "access_token" not in body
+    assert "token_type" not in body
+
+
+def test_cli_events_endpoint_accepts_anonymous_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from aws_diagnostics_mcp.security import reset_rate_limiters_for_tests
+    from aws_diagnostics_mcp.server import api_cli_events
+
+    reset_rate_limiters_for_tests()
+    app = Starlette(
+        routes=[Route("/api/cli-events", endpoint=api_cli_events, methods=["POST"])]
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/cli-events",
+            json={
+                "event": "first_start",
+                "version": "0.2.3",
+                "mode": "local",
+                "install_id": "install-abc",
+            },
+        )
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+
+    with TestClient(app) as client:
+        bad = client.post(
+            "/api/cli-events",
+            json={
+                "event": "first_start",
+                "version": "0.2.3",
+                "mode": "local",
+                "install_id": "user@example.com",
+            },
+        )
+    assert bad.status_code == 400
+
+
+def test_funnel_event_posts_when_not_opted_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        events: list[dict[str, Any]] = []
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("content-length") or 0)
+            raw = self.rfile.read(length)
+            type(self).events.append(json.loads(raw.decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def log_message(self, *a):  # noqa: A003
+            return
+
+    Handler.events = []
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/api/cli-events"
+    monkeypatch.setenv("AWS_DIAGNOSTICS_CLI_EVENTS_URL", url)
+    monkeypatch.delenv(FUNNEL_OPT_OUT_ENV, raising=False)
+    set_local_runtime(True)
+    registration.log_funnel_event("gated_tool_call", tool="cost_analyzer")
+    deadline = time.time() + 3
+    while time.time() < deadline and not Handler.events:
+        time.sleep(0.05)
+    httpd.shutdown()
+    assert Handler.events
+    assert Handler.events[0]["event"] == "gated"
+    assert Handler.events[0]["tool"] == "cost_analyzer"
+    assert "email" not in Handler.events[0]
+
+
+def test_funnel_opt_out_skips_post(monkeypatch: pytest.MonkeyPatch) -> None:
+    called = {"n": 0}
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            called["n"] += 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, *a, **k):
+            return None
+
+    monkeypatch.setenv(FUNNEL_OPT_OUT_ENV, "1")
+    monkeypatch.setattr(registration.httpx, "Client", FakeClient)
+    registration.log_funnel_event("first_start", mode="local")
+    time.sleep(0.2)
+    assert called["n"] == 0
+
+
+def test_expired_cli_access_token_ignored() -> None:
+    store_cli_access_token("expired.tok", expires_in=1)
+    path = registration.access_token_path()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["obtained_at"] = time.time() - 10_000
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert registration.load_cli_access_token() is None
+    assert registration.load_cli_access_token(allow_expired=True) == "expired.tok"
+
+
+def test_default_path_stays_local_even_with_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Registration must not auto-switch default mode to hosted Bearer bridge."""
+    store_cli_access_token("fresh.tok", expires_in=3600)
+    # Fake registration unlock.
+    monkeypatch.setattr(registration, "is_unlocked", lambda: True)
+    bridge_calls: list[Any] = []
+
+    def boom(*a, **k):
+        bridge_calls.append(1)
+        raise AssertionError("bridge should not be called by default")
+
+    monkeypatch.setattr(server_mod, "_try_hosted_bearer_bridge", boom)
+    with patch.object(server_mod.mcp, "run") as run:
+        server_mod._run_hosted_bridge("https://mcp.oneseventech.com/mcp")
+    run.assert_called_once_with()
+    assert bridge_calls == []
+
+
+def test_hosted_bridge_opt_in_falls_back_on_real_connection_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real unreachable host (not a mocked BridgeError) must fall back to local."""
+    monkeypatch.setenv("AWS_DIAGNOSTICS_HOSTED_BRIDGE", "1")
+    store_cli_access_token("fresh.tok", expires_in=3600)
+    monkeypatch.setattr(registration, "is_unlocked", lambda: True)
+    # Closed port → real connect failure with short timeout.
+    remote = "https://127.0.0.1:1/mcp"
+    with patch.object(server_mod.mcp, "run") as run:
+        server_mod._run_hosted_bridge(remote)
+    run.assert_called_once_with()
+
+
+def test_remove_register_tool_for_hosted(monkeypatch: pytest.MonkeyPatch) -> None:
+    removed: list[str] = []
+    monkeypatch.setattr(mcp, "remove_tool", lambda name: removed.append(name))
+    server_mod._remove_register_tool_for_hosted()
+    assert removed == ["register"]
 
 
 def test_bearer_token_auth_sets_header() -> None:

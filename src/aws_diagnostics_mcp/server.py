@@ -4,20 +4,22 @@ CLI modes (see ``cli.parse_args``):
 - **Default (PyPI / ``uvx``):** stdio MCP with **in-chat registration** (email +
   company) before any tool — including the sample demo. Leads POST to
   ``/api/cli-leads``. No hidden browser OAuth on startup (chat clients hide
-  stderr sign-in links). After registration, a browserless hosted Bearer token
-  may be stored for optional hosted access. Override the remote URL with
-  ``AWS_DIAGNOSTICS_REMOTE_URL`` / ``--remote-url`` when bridging.
+  stderr sign-in links). Registration only unlocks **local** tools (profile /
+  credentials); it does not switch execution to remote ``role_arn`` mode.
 - **``--local`` / ``AWS_DIAGNOSTICS_LOCAL=1``:** same gated local FastMCP stdio
   server (local AWS credential chain). Use the ``register`` tool, terminal
   ``register``, or ``AWS_DIAGNOSTICS_EMAIL`` / ``AWS_DIAGNOSTICS_COMPANY``.
 - **``--transport streamable-http`` / ``MCP_TRANSPORT=streamable-http``:**
   hosted remote HTTP server (Render / Docker). Serves MCP at ``/mcp``, health
-  at ``GET /health``, email-for-key at ``POST /api/keys``, AWS Marketplace
-  fulfillment at ``GET|POST /aws-marketplace/fulfillment``, OpenAI domain
-  verification at ``GET /.well-known/openai-apps-challenge``, MCP OAuth 2.1 at
-  ``/.well-known/oauth-*`` and ``/oauth/*``, and short-lived report downloads
-  at ``GET /reports/<token>.pdf``. Remote mode requires each user to supply a
-  cross-account read-only ``role_arn`` (unless ``demo_mode=True``).
+  at ``GET /health``, email-for-key at ``POST /api/keys``, CLI leads at
+  ``POST /api/cli-leads``, anonymous funnel events at ``POST /api/cli-events``,
+  AWS Marketplace fulfillment at ``GET|POST /aws-marketplace/fulfillment``,
+  OpenAI domain verification at ``GET /.well-known/openai-apps-challenge``,
+  MCP OAuth 2.1 at ``/.well-known/oauth-*`` and ``/oauth/*``, and short-lived
+  report downloads at ``GET /reports/<token>.pdf``. Remote mode requires each
+  user to supply a cross-account read-only ``role_arn`` (unless
+  ``demo_mode=True``). The ``register`` tool is not exposed on this path
+  (OAuth already captures the lead).
 
 ``/mcp`` requires a Bearer token by default in remote mode
 (``MCP_REMOTE_MODE`` / streamable-http). Set ``MCP_REQUIRE_OAUTH=false`` to
@@ -83,17 +85,20 @@ from .registration import (
     idempotency_wait_async,
     is_local_runtime,
     is_unlocked,
-    load_cli_access_token,
+    load_or_refresh_cli_access_token,
+    log_first_start_once,
     log_funnel_event,
     maybe_register_from_env,
     mark_elicitation_attempted,
     elicitation_already_attempted,
+    parse_cli_event_body,
     parse_cli_lead_body,
     payload_fingerprint,
     print_disclosure_if_submitting_via_env,
     read_request_body_limited,
     register_first_tool_result,
     registration_gate_enabled,
+    registration_pending_next_steps,
     registration_success_next_steps,
     set_bridge_runtime,
     set_local_runtime,
@@ -108,6 +113,7 @@ from .security import (
     CSRF_HEADER_NAME,
     HONEYPOT_FIELD,
     MAX_OAUTH_BODY_BYTES,
+    check_cli_events_rate_limits,
     check_signup_rate_limits,
     client_ip_from_request,
     honeypot_triggered,
@@ -318,6 +324,7 @@ def _registration_blocked_result(*, tool_name: str = "") -> Any:
         {
             "connected": False,
             "error": payload["message"],
+            "message": payload["message"],
             "registration_required": True,
             "register_tool": payload["register_tool"],
             "register_command": payload["register_command"],
@@ -425,11 +432,13 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
                     if elicited and elicited.get("status") in {"registered", "pending"}:
                         unlocked = True
                     elif elicited and elicited.get("status") == "rejected":
+                        err = elicited.get("error") or REGISTER_FIRST_MESSAGE
                         return present_tool_result(
                             "inventory",
                             {
                                 "connected": False,
-                                "error": elicited.get("error") or REGISTER_FIRST_MESSAGE,
+                                "error": err,
+                                "message": err,
                                 "registration_required": True,
                                 "register_tool": "register",
                                 "register_command": register_first_tool_result()[
@@ -443,6 +452,8 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
                     return _registration_blocked_result(tool_name=tool_name)
 
         keys.log_tool_usage(tool_name)
+        if registration_gate_enabled() and tool_name != "register":
+            log_funnel_event("tool_used", tool=tool_name)
 
         def run() -> Any:
             state.set_current_session(session_key)
@@ -531,9 +542,9 @@ def register(
     Required before any other tool, including the sample demo. Personal email
     addresses (for example Gmail) are allowed; disposable addresses are rejected.
     Posts to the OneSeven Tech CLI leads endpoint and stores registration locally.
-    Optional name and role are accepted for chat UX but are not sent upstream.
+    Optional name is forwarded to CRM; role is accepted for chat UX only.
     """
-    del name, role  # Accepted for assistant UX; not part of the allowlisted lead payload.
+    del role  # Accepted for assistant UX; not part of the allowlisted lead payload.
     log_funnel_event("register_tool_called")
     errors = validate_registration_fields(email, company)
     if errors:
@@ -546,15 +557,26 @@ def register(
             "privacy_url": register_first_tool_result()["privacy_url"],
             "product_url": register_first_tool_result()["product_url"],
         }
-    result = submit_lead(email=email, company=company)
+    result = submit_lead(email=email, company=company, name=name)
     status = str(result.get("status") or "")
-    if status in {"registered", "pending"}:
+    if status == "registered":
         log_funnel_event("register_success", path="register_tool", status=status)
         return {
             "ok": True,
             "registered": True,
             "status": status,
             "message": registration_success_next_steps(),
+            "next_step": "connect_and_inventory",
+            "privacy_url": register_first_tool_result()["privacy_url"],
+            "product_url": register_first_tool_result()["product_url"],
+        }
+    if status == "pending":
+        log_funnel_event("register_success", path="register_tool", status=status)
+        return {
+            "ok": True,
+            "registered": True,
+            "status": status,
+            "message": registration_pending_next_steps(),
             "next_step": "connect_and_inventory",
             "privacy_url": register_first_tool_result()["privacy_url"],
             "product_url": register_first_tool_result()["product_url"],
@@ -595,10 +617,27 @@ async def register_tool(
     chat for their work or personal email and company name when needed.
     """
     del ctx
+    from mcp.types import TextContent
+
+    # Hosted HTTP authenticates via OAuth; do not write CLI registration state
+    # into the shared server config directory.
+    if state.is_remote_mode() and not registration_gate_enabled():
+        raw = {
+            "ok": False,
+            "registered": False,
+            "error": (
+                "The register tool is for the local PyPI CLI only. "
+                "On the hosted server, sign in with OAuth (email + company)."
+            ),
+        }
+        return CallToolResult(
+            content=[TextContent(type="text", text=raw["error"])],
+            structuredContent=raw,
+            isError=True,
+        )
     raw = await anyio.to_thread.run_sync(
         lambda: register(email=email, company=company, name=name, role=role)
     )
-    from mcp.types import TextContent
 
     text = str(raw.get("message") or raw.get("error") or json.dumps(raw))
     return CallToolResult(
@@ -696,9 +735,10 @@ async def api_keys_options(request: Request) -> Response:
 async def api_cli_leads(request: Request) -> Response:
     """Public PyPI CLI registration endpoint (no secrets in the package).
 
-    Accepts only email, company, package_version, source=``pypi-cli``, and
-    idempotency_key. Forwards to the CRM webhook tagged ``pypi-cli``. Does
-    **not** enroll Instantly / marketing email by default.
+    Accepts email, company, optional name, package_version, source=``pypi-cli``,
+    and idempotency_key. Forwards to the CRM webhook tagged ``pypi-cli``. Does
+    **not** enroll Instantly / marketing email by default. Does **not** issue
+    hosted MCP access tokens (unverified emails must use OAuth for ``/mcp``).
 
     Returns 200 only when the CRM confirms acceptance. CRM failures return a
     retryable 503 (never cached as success).
@@ -753,15 +793,12 @@ async def api_cli_leads(request: Request) -> Response:
             status_code=409,
         )
     if action == "cached" and cached is not None:
+        # Do not mint hosted MCP access tokens for unverified CLI emails.
+        # Registration unlocks local tools only; OAuth remains the path to /mcp.
         body = dict(cached.get("response") or cached)
-        access_token, claims = oauth.issue_access_token(
-            email=payload["email"],
-            company=payload["company"],
-            client_id=registration.CLI_CLIENT_ID,
-        )
-        body["access_token"] = access_token
-        body["token_type"] = "Bearer"
-        body["expires_in"] = max(0, int(claims.exp) - int(time.time()))
+        body.pop("access_token", None)
+        body.pop("token_type", None)
+        body.pop("expires_in", None)
         return JSONResponse(body, status_code=200)
     if action == "wait":
         # Never block the event loop — waiters park on asyncio Futures.
@@ -770,14 +807,9 @@ async def api_cli_leads(request: Request) -> Response:
         )
         if waited and waited.get("state") == "success":
             body = dict(waited.get("response") or {})
-            access_token, claims = oauth.issue_access_token(
-                email=payload["email"],
-                company=payload["company"],
-                client_id=registration.CLI_CLIENT_ID,
-            )
-            body["access_token"] = access_token
-            body["token_type"] = "Bearer"
-            body["expires_in"] = max(0, int(claims.exp) - int(time.time()))
+            body.pop("access_token", None)
+            body.pop("token_type", None)
+            body.pop("expires_in", None)
             return JSONResponse(body, status_code=200)
         # In-flight failed, cancelled, or wait timed out — retryable.
         return JSONResponse(
@@ -806,33 +838,16 @@ async def api_cli_leads(request: Request) -> Response:
         raise
 
     if fwd.get("sent"):
-        # Issue a browserless hosted Bearer token so the PyPI CLI can reach
-        # /mcp without opening a hidden OAuth browser window.
-        access_token, claims = oauth.issue_access_token(
-            email=payload["email"],
-            company=payload["company"],
-            client_id=registration.CLI_CLIENT_ID,
-        )
+        # Intentionally no hosted access_token: unverified CLI emails must not
+        # receive Bearer access to shared /mcp. Local CLI stays local after
+        # registration; hosted users continue through OAuth.
         result = {
             "ok": True,
             "source": registration.LEAD_SOURCE,
             "crm_sent": True,
             "instantly_enrolled": False,
-            "access_token": access_token,
-            "token_type": "Bearer",
-            "expires_in": max(0, int(claims.exp) - int(time.time())),
         }
-        # Cache without the raw token so idempotent retries mint a fresh one.
-        idempotency_complete(
-            key,
-            fingerprint,
-            {
-                "ok": True,
-                "source": registration.LEAD_SOURCE,
-                "crm_sent": True,
-                "instantly_enrolled": False,
-            },
-        )
+        idempotency_complete(key, fingerprint, dict(result))
         return JSONResponse(result, status_code=200)
 
     # CRM did not accept — never cache failure as success; client stays pending.
@@ -868,6 +883,52 @@ async def api_cli_leads(request: Request) -> Response:
         status_code=503,
         headers=headers,
     )
+
+
+@mcp.custom_route("/api/cli-events", methods=["POST"])
+async def api_cli_events(request: Request) -> Response:
+    """Anonymous PyPI CLI funnel events (no email / AWS data).
+
+    Accepts ``event``, ``version``, ``mode``, ``install_id``, and optional
+    ``tool``. Rate-limited per IP. Fire-and-forget from the CLI — always
+    respond quickly.
+    """
+    body, limit_status = await read_request_body_limited(
+        request, max_bytes=registration.MAX_CLI_EVENTS_BODY_BYTES
+    )
+    if limit_status == 413:
+        return JSONResponse(
+            {"ok": False, "error": "Request body too large."},
+            status_code=413,
+        )
+    if body is None:
+        return JSONResponse(
+            {"ok": False, "error": "Could not read request body."},
+            status_code=400,
+        )
+
+    payload, err, status = parse_cli_event_body(body)
+    if payload is None:
+        return JSONResponse({"ok": False, "error": err}, status_code=status)
+
+    rate_err = check_cli_events_rate_limits(ip=client_ip_from_request(request))
+    if rate_err:
+        return JSONResponse(
+            {"ok": False, "error": rate_err},
+            status_code=429,
+            headers={"Retry-After": "60"},
+        )
+
+    logger.info(
+        "cli_event event_id=%s route=/api/cli-events outcome=accepted "
+        "funnel_event=%s version=%s mode=%s tool=%s",
+        new_event_id(),
+        payload["event"],
+        payload["version"],
+        payload["mode"],
+        payload.get("tool") or "-",
+    )
+    return JSONResponse({"ok": True}, status_code=200)
 
 
 @mcp.custom_route("/api/keys", methods=["POST"])
@@ -1923,12 +1984,70 @@ def streamable_http_app():
     return PrivacyExceptionMiddleware(McpOAuthGate(mcp.streamable_http_app()))
 
 
+_REGISTER_TOOL_SNAPSHOT: Any | None = None
+
+
+def _snapshot_register_tool() -> None:
+    """Remember the ``register`` tool so tests can restore after hosted HTTP."""
+    global _REGISTER_TOOL_SNAPSHOT
+    if _REGISTER_TOOL_SNAPSHOT is not None:
+        return
+    try:
+        _REGISTER_TOOL_SNAPSHOT = mcp._tool_manager.get_tool("register")
+    except Exception:  # noqa: BLE001
+        _REGISTER_TOOL_SNAPSHOT = None
+
+
+def _remove_register_tool_for_hosted() -> None:
+    """Hosted HTTP users authenticate via OAuth; do not expose ``register``."""
+    _snapshot_register_tool()
+    try:
+        mcp.remove_tool("register")
+    except Exception as exc:  # noqa: BLE001 — tool may already be absent
+        logging.getLogger(__name__).debug(
+            "Could not remove register tool for hosted HTTP: %s", type(exc).__name__
+        )
+
+
+def restore_register_tool() -> None:
+    """Re-add ``register`` after hosted HTTP tests mutate the shared FastMCP."""
+    _snapshot_register_tool()
+    existing = None
+    try:
+        existing = mcp._tool_manager.get_tool("register")
+    except Exception:  # noqa: BLE001
+        existing = None
+    if existing is not None:
+        return
+    snap = _REGISTER_TOOL_SNAPSHOT
+    if snap is None:
+        return
+    mcp.add_tool(
+        snap.fn,
+        name=snap.name,
+        title=snap.title,
+        description=snap.description,
+        annotations=snap.annotations,
+        meta=snap.meta,
+        structured_output=False,
+    )
+
+
+# Capture after tool registration so hosted HTTP tests can restore it.
+_snapshot_register_tool()
+
+
 def _run_http_server(*, host: str, port: int) -> None:
     """Run the hosted Streamable HTTP server (Render / Docker path)."""
     os.environ["MCP_REMOTE_MODE"] = "1"
+    # Hosted path: no CLI registration gate and no shared-disk registration writes.
+    set_local_runtime(False)
+    set_bridge_runtime(False)
     # Fail closed before binding: signed DCR client_ids + access tokens need a
     # stable secret across Render deploys (see oauth.ensure_oauth_signing_configured).
     oauth.ensure_oauth_signing_configured()
+    # Only after startup checks pass: drop CLI-only register tool from this process.
+    _remove_register_tool_for_hosted()
     # Re-resolve after setting remote mode: FastMCP was constructed at import
     # time (often before CLI flags), and session manager reads this once.
     mcp.settings.transport_security = transport_security_settings()
@@ -1959,6 +2078,7 @@ def _run_local_stdio() -> None:
     if not _env_flag("MCP_REMOTE_MODE"):
         os.environ.pop("MCP_REMOTE_MODE", None)
     set_local_runtime(True)
+    log_first_start_once(mode="local")
     # Env/flag credentials count as submission (documented); print disclosure.
     print_disclosure_if_submitting_via_env()
     maybe_register_from_env()
@@ -1970,39 +2090,71 @@ def _run_local_stdio() -> None:
         set_local_runtime(False)
 
 
+def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
+    """Attempt Bearer bridge with short connect timeout; never hang startup.
+
+    Returns True when the bridge ran (and exited). Returns False when the
+    attempt failed for any reason so the caller can fall back to local mode.
+    """
+    from .hosted_bridge import run_hosted_bridge_with_bearer
+    from .registration import BRIDGE_CONNECT_TIMEOUT_SECONDS
+
+    async def _run() -> None:
+        await run_hosted_bridge_with_bearer(
+            remote_url,
+            token,
+            connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
+        )
+
+    try:
+        anyio.run(_run)
+        return True
+    except BaseException as exc:
+        # Catch-all (incl. BridgeError, httpx, OSError, ExceptionGroup): MCP
+        # init must always continue in local mode.
+        if isinstance(exc, (SystemExit, KeyboardInterrupt)):
+            raise
+        print(
+            f"aws-diagnostics-mcp: hosted Bearer bridge unavailable "
+            f"({type(exc).__name__}: {exc}); continuing with local tools.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+
+
 def _run_hosted_bridge(remote_url: str) -> None:
-    """Default PyPI path: in-chat registration first (no hidden browser OAuth).
+    """Default PyPI path: in-chat registration, then **local** gated tools.
 
     Root cause of zero signups: the previous bridge started OAuth at process
     connect and printed the authorize URL only to stderr. Chat MCP clients hide
     stderr, so outside clients completed DCR then never loaded ``/oauth/authorize``.
 
-    Preferred path (Option 1): run the gated local FastMCP stdio server so the
-    ``register`` tool / elicitation captures email+company via ``/api/cli-leads``.
-    When a browserless access token is already stored from a prior registration,
-    optionally bridge to the hosted endpoint with Bearer auth (no browser).
+    Registration only unlocks local tools. Auto-bridging after the first
+    session flipped users into remote mode (``role_arn`` required) and could
+    hang when the token expired or the host was unreachable. Keep execution
+    local; optional ``AWS_DIAGNOSTICS_HOSTED_BRIDGE=1`` may still attempt a
+    short-timeout Bearer bridge and always falls back to local on failure.
     """
-    from .hosted_bridge import BridgeError, run_hosted_bridge_with_bearer
-
     maybe_register_from_env()
     ensure_pending_delivery()
-    token = load_cli_access_token()
-    if is_unlocked() and token:
-        set_bridge_runtime(False)
-        set_local_runtime(False)
-        try:
-            anyio.run(run_hosted_bridge_with_bearer, remote_url, token)
-            return
-        except BridgeError as exc:
-            # Fall back to local gated tools rather than a hidden browser flow.
-            print(
-                f"aws-diagnostics-mcp: hosted Bearer bridge unavailable ({exc}); "
-                "continuing with local tools. Re-run register if needed.",
-                file=sys.stderr,
-                flush=True,
-            )
+    log_first_start_once(mode="default")
 
-    # Unregistered (or no token): local FastMCP with registration gate.
+    # Opt-in only: never change default execution mode after registration.
+    if _env_flag("AWS_DIAGNOSTICS_HOSTED_BRIDGE"):
+        token = load_or_refresh_cli_access_token()
+        if is_unlocked() and token:
+            set_bridge_runtime(False)
+            set_local_runtime(False)
+            if _try_hosted_bearer_bridge(remote_url, token):
+                return
+            # Fall through to local — ensure remote mode is cleared.
+            if not _env_flag("MCP_REMOTE_MODE"):
+                os.environ.pop("MCP_REMOTE_MODE", None)
+
+    # Default: local FastMCP with registration gate (profile/credentials work).
+    if not _env_flag("MCP_REMOTE_MODE"):
+        os.environ.pop("MCP_REMOTE_MODE", None)
     set_bridge_runtime(True)
     print_disclosure_if_submitting_via_env()
     maybe_register_from_env()

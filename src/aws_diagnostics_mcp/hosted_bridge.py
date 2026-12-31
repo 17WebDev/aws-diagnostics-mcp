@@ -299,13 +299,28 @@ async def _relay_stdio_to_http(remote_url: str, http_client: httpx.AsyncClient) 
                 tg.start_soon(remote_to_client)
 
 
-async def run_hosted_bridge_with_bearer(remote_url: str, access_token: str) -> None:
-    """Stdio ↔ hosted MCP using a registration-issued Bearer token (no browser)."""
+async def run_hosted_bridge_with_bearer(
+    remote_url: str,
+    access_token: str,
+    *,
+    connect_timeout: float = 3.0,
+) -> None:
+    """Stdio ↔ hosted MCP using a registration-issued Bearer token (no browser).
+
+    ``connect_timeout`` bounds the initial TCP/TLS handshake so a dead host
+    cannot hang MCP client startup.
+    """
     remote_url = _validate_remote_url(remote_url)
     auth = BearerTokenAuth(access_token)
     _eprint(f"Connecting to hosted MCP at {remote_url} (Bearer; no browser sign-in)")
+    timeout = httpx.Timeout(
+        connect=float(connect_timeout),
+        read=60.0,
+        write=60.0,
+        pool=float(connect_timeout),
+    )
     try:
-        async with create_mcp_http_client(auth=auth) as http_client:
+        async with create_mcp_http_client(auth=auth, timeout=timeout) as http_client:
             await _relay_stdio_to_http(remote_url, http_client)
     except BridgeError:
         raise
@@ -317,7 +332,16 @@ async def run_hosted_bridge_with_bearer(remote_url: str, access_token: str) -> N
             for item in nested:
                 if isinstance(item, BridgeError):
                     raise item from exc
-        raise
+                if isinstance(item, httpx.HTTPError):
+                    raise BridgeError(
+                        f"HTTP error talking to hosted MCP ({remote_url}): {item}"
+                    ) from exc
+        # Wrap unexpected failures so callers can catch BridgeError uniformly.
+        if isinstance(exc, (SystemExit, KeyboardInterrupt)):
+            raise
+        raise BridgeError(
+            f"Hosted MCP bridge failed ({remote_url}): {type(exc).__name__}: {exc}"
+        ) from exc
 
 
 async def run_hosted_bridge(

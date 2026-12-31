@@ -22,6 +22,10 @@ EXPECTED_TITLES = {
     "finops_cost_auditor": "Audit Cloud Cost & FinOps",
     "report_generator": "Generate AWS Diagnostics Report",
 }
+# Hosted HTTP hides the local-CLI ``register`` tool (OAuth captures leads).
+EXPECTED_HOSTED_TITLES = {
+    name: title for name, title in EXPECTED_TITLES.items() if name != "register"
+}
 
 
 def test_tool_title_constants_match_expected() -> None:
@@ -125,6 +129,8 @@ def test_openai_apps_challenge_returns_404_when_blank(monkeypatch: pytest.Monkey
 
 def test_openai_apps_challenge_http_route(monkeypatch: pytest.MonkeyPatch) -> None:
     """One Streamable HTTP TestClient covers mounted route + exact text/plain body."""
+    from aws_diagnostics_mcp.server import _remove_register_tool_for_hosted
+
     token = "http-route-token-xyz"
     monkeypatch.setenv("MCP_REMOTE_MODE", "1")
     monkeypatch.setenv("OPENAI_APPS_CHALLENGE_TOKEN", token)
@@ -133,6 +139,8 @@ def test_openai_apps_challenge_http_route(monkeypatch: pytest.MonkeyPatch) -> No
     )
     # Session manager can only .run() once per instance; reset between TestClients.
     mcp._session_manager = None
+    # Match production hosted HTTP: register is local-CLI only.
+    _remove_register_tool_for_hosted()
     app = mcp.streamable_http_app()
 
     with TestClient(app) as client:
@@ -190,8 +198,9 @@ def test_openai_apps_challenge_http_route(monkeypatch: pytest.MonkeyPatch) -> No
         payload = _parse_mcp_response(list_resp)
         tools = payload["result"]["tools"]
         by_name = {t["name"]: t for t in tools}
-        assert set(by_name) == set(EXPECTED_TITLES)
-        for name, expected_title in EXPECTED_TITLES.items():
+        assert set(by_name) == set(EXPECTED_HOSTED_TITLES)
+        assert "register" not in by_name
+        for name, expected_title in EXPECTED_HOSTED_TITLES.items():
             tool = by_name[name]
             assert tool.get("title") == expected_title
             assert (tool.get("annotations") or {}).get("title") == expected_title

@@ -475,7 +475,10 @@ def validate_lead_fields(email: str, company: str) -> list[str]:
     elif not is_valid_email_syntax(email):
         errors.append("Enter a valid email address.")
     elif is_disposable_email(email):
-        errors.append("Disposable email addresses are not allowed.")
+        errors.append(
+            "Disposable email addresses are not allowed. "
+            "Ask the user for a different work or personal email address."
+        )
     if not company:
         errors.append("Company name is required.")
     elif len(company) < 2:
