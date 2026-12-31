@@ -23,7 +23,7 @@ from ..untrusted import (
     sanitize_finding_fields,
 )
 
-BOOK_URL = "https://www.oneseventech.com/call"
+BOOK_URL = "https://www.oneseventech.com/book-a-call"
 CTA_TEXT = "Need help fixing these gaps? Review Your Findings with OneSeven Tech"
 REVIEW_FINDINGS_TEXT = "Review Your Findings"
 _TOP_FINDINGS_LIMIT = 50
@@ -146,6 +146,12 @@ def build_report() -> dict[str, Any]:
             "severity": f.severity.value,
             "action": safe.get("recommendation") or safe.get("title"),
             "finding": safe.get("title"),
+            "why_it_matters": safe.get("why_it_matters") or "",
+            "fix_steps": safe.get("fix_steps") or [],
+            "fix_commands": safe.get("fix_commands") or [],
+            "docs_url": safe.get("docs_url") or "",
+            "effort": safe.get("effort") or "",
+            "get_help": safe.get("get_help") or "",
         })
     demo = state.is_demo_mode()
     all_errors = [e for r in state.RESULTS.values() for e in r.errors]
@@ -269,7 +275,16 @@ def to_markdown(rep: dict[str, Any], link: str) -> str:
     elif not (spend.get("months") or []) and "cost_analyzer" in (rep.get("tools_run") or []):
         lines += ["**Note:** Spend data unavailable.", ""]
 
-    for f in rep["findings"]:
+    from ..remediation import (
+        FIX_COMMANDS_LABEL,
+        REMEDIATION_SECTION_FOOTER,
+        format_remediation_markdown,
+    )
+
+    findings_list = list(rep.get("findings") or [])
+    # Full remediation for top findings; condense the long tail for readability.
+    full_remediation_limit = 15
+    for i, f in enumerate(findings_list):
         loc = f" ({neutralize_untrusted_for_markdown(f['region'])})" if f.get("region") else ""
         lines.append(
             f"- **[{neutralize_untrusted_for_markdown(str(f['severity']).upper())}]** "
@@ -279,7 +294,10 @@ def to_markdown(rep: dict[str, Any], link: str) -> str:
             lines.append(f"  - {neutralize_untrusted_for_markdown(f['detail'])}")
         if f.get("recommendation"):
             lines.append(f"  - Fix: {neutralize_untrusted_for_markdown(f['recommendation'])}")
-    if not rep["findings"]:
+        condensed = i >= full_remediation_limit
+        for row in format_remediation_markdown(f, condensed=condensed):
+            lines.append(row)
+    if not findings_list:
         if err_total > 0:
             unit = "error" if err_total == 1 else "errors"
             lines.append(
@@ -295,7 +313,26 @@ def to_markdown(rep: dict[str, Any], link: str) -> str:
             f"{neutralize_untrusted_for_markdown(r['action'])} — "
             f"{neutralize_untrusted_for_markdown(r['finding'])}"
         )
+        if r.get("effort"):
+            lines.append(f"   - Effort: {neutralize_untrusted_for_markdown(r['effort'])}")
+        if r.get("why_it_matters"):
+            lines.append(
+                f"   - Why it matters: {neutralize_untrusted_for_markdown(r['why_it_matters'])}"
+            )
+        for step in (r.get("fix_steps") or [])[:6]:
+            lines.append(f"   - Step: {neutralize_untrusted_for_markdown(step)}")
+        cmds = r.get("fix_commands") or []
+        if cmds:
+            lines.append(f"   - {FIX_COMMANDS_LABEL}:")
+            for cmd in cmds[:4]:
+                lines.append(f"     - `{cmd}`")
+        if r.get("docs_url"):
+            lines.append(f"   - Docs: {r['docs_url']}")
+        if r.get("get_help"):
+            lines.append(f"   - Get help: {neutralize_untrusted_for_markdown(r['get_help'])}")
     lines += [
+        "",
+        REMEDIATION_SECTION_FOOTER,
         "",
         "---",
         "",

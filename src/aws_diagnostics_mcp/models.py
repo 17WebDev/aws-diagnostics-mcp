@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class Severity(str, Enum):
@@ -31,6 +31,19 @@ class Finding(BaseModel):
     region: str | None = None
     estimated_monthly_savings_usd: float = 0.0
     recommendation: str = ""
+    # Actionable remediation (auto-filled from finding id / category when empty).
+    why_it_matters: str = ""
+    fix_steps: list[str] = Field(default_factory=list)
+    fix_commands: list[str] = Field(default_factory=list)
+    docs_url: str = ""
+    effort: str = ""
+    get_help: str = ""
+
+    @model_validator(mode="after")
+    def _autofill_remediation(self) -> Finding:
+        from .remediation import apply_remediation_to_finding
+
+        return apply_remediation_to_finding(self)
 
 
 class ToolResult(BaseModel):

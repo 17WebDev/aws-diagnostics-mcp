@@ -444,14 +444,36 @@
       }
       return '<div class="empty">No findings.</div>';
     }
-    var html = '<table><thead><tr><th>Severity</th><th>Finding</th><th>Region</th></tr></thead><tbody>';
+    var html = '<table><thead><tr><th>Severity</th><th>Finding</th><th>Region</th><th>Effort</th></tr></thead><tbody>';
     for (var i = 0; i < rows.length; i++) {
       var f = rows[i] || {};
+      var detailBits = [];
+      if (f.why_it_matters) {
+        detailBits.push('<div class="muted" style="margin-top:4px"><strong>Why:</strong> ' + escText(f.why_it_matters) + "</div>");
+      }
+      var steps = f.fix_steps || [];
+      if (steps.length) {
+        detailBits.push('<div class="muted" style="margin-top:4px"><strong>Fix:</strong> ' + escText(steps[0]) + (steps.length > 1 ? " …" : "") + "</div>");
+      }
+      var cmds = f.fix_commands || [];
+      if (cmds.length) {
+        detailBits.push(
+          '<div class="muted" style="margin-top:4px"><strong>Run yourself (MCP is read-only):</strong> <code style="font-size:11px">' +
+          escText(cmds[0]) + "</code></div>"
+        );
+      }
+      if (f.docs_url) {
+        detailBits.push('<div class="muted" style="margin-top:4px"><a href="' + esc(f.docs_url) + '" data-external="' + esc(f.docs_url) + '">AWS docs</a></div>');
+      }
+      if (f.get_help) {
+        detailBits.push('<div class="muted" style="margin-top:4px">' + escText(f.get_help) + "</div>");
+      }
       html +=
         "<tr>" +
           "<td>" + badge(f.severity) + "</td>" +
-          "<td>" + escText(f.title || "—") + "</td>" +
+          "<td>" + escText(f.title || "—") + detailBits.join("") + "</td>" +
           "<td class='muted'>" + escText(f.region || "—") + "</td>" +
+          "<td class='muted'>" + escText(f.effort || "—") + "</td>" +
         "</tr>";
     }
     return html + "</tbody></table>";
@@ -659,7 +681,7 @@
 
     var pdf = data.pdf || null;
     var cta = data.cta || {};
-    var ctaUrl = cta.url || "https://www.oneseventech.com/call";
+    var ctaUrl = cta.url || "https://www.oneseventech.com/book-a-call";
     var ctaText = cta.text || "Review Your Findings";
     if (/book a fix/i.test(String(ctaText))) ctaText = "Review Your Findings";
 

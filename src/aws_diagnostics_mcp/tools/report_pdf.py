@@ -175,11 +175,25 @@ def _phases(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
         groups: dict[str, dict[str, Any]] = {}
         for f in items:
             action = f.get("recommendation") or f.get("title") or "Review finding"
-            g = groups.setdefault(action, {"action": action, "count": 0, "examples": []})
+            g = groups.setdefault(action, {
+                "action": action,
+                "count": 0,
+                "examples": [],
+                "why_it_matters": f.get("why_it_matters") or "",
+                "fix_steps": list(f.get("fix_steps") or [])[:4],
+                "effort": f.get("effort") or "",
+                "docs_url": f.get("docs_url") or "",
+                "get_help": f.get("get_help") or "",
+            })
             g["count"] += 1
             label = f.get("resource") or f.get("title")
             if label and label not in g["examples"]:
                 g["examples"].append(label)
+            # Prefer the richest remediation already captured for the group.
+            if not g.get("fix_steps") and f.get("fix_steps"):
+                g["fix_steps"] = list(f.get("fix_steps") or [])[:4]
+            if not g.get("why_it_matters") and f.get("why_it_matters"):
+                g["why_it_matters"] = f.get("why_it_matters")
         out.append({"name": name, "timing": timing, "blurb": blurb, "color": color,
                     "count": len(items), "groups": list(groups.values())})
     return out
@@ -342,18 +356,39 @@ def _make_flowables():
         def _layout(self, width):
             rows = []
             text_w = width - 42 - 78
-            for g in self.phase["groups"]:
+            # Keep the phase card page-safe: full steps only on the first few groups.
+            groups = list(self.phase.get("groups") or [])
+            shown = groups[:8]
+            omitted = len(groups) - len(shown)
+            for i, g in enumerate(shown):
                 a_lines = _wrap(format_untrusted_plain(g["action"]), F["sb"], 9, text_w)
                 ex = ", ".join(format_untrusted_plain(x) for x in g["examples"][:4])
                 if len(g["examples"]) > 4:
                     ex += f" +{len(g['examples']) - 4} more"
                 e_lines = _wrap(ex, F["r"], 7.6, text_w) if ex else []
-                rows.append((g, a_lines, e_lines))
+                s_lines: list[str] = []
+                if i < 4:
+                    step_bits = []
+                    if g.get("effort"):
+                        step_bits.append(f"Effort: {format_untrusted_plain(g['effort'])}")
+                    for step in (g.get("fix_steps") or [])[:2]:
+                        step_bits.append(f"• {format_untrusted_plain(step)}")
+                    for bit in step_bits:
+                        s_lines.extend(_wrap(bit, F["r"], 7.2, text_w)[:2])
+                    s_lines = s_lines[:5]
+                rows.append((g, a_lines, e_lines, s_lines))
+            if omitted > 0:
+                note = {"action": f"+{omitted} more remediation groups in findings list", "count": omitted, "examples": []}
+                rows.append((note, _wrap(note["action"], F["sb"], 9, text_w)[:2], [], []))
             h = 52
-            for _, a, e in rows:
-                h += len(a) * 12 + len(e) * 10 + 8
+            for _, a, e, s in rows:
+                h += len(a) * 12 + len(e) * 10 + len(s) * 9 + 8
             if not rows:
                 h += 18
+            # Hard cap so ReportLab never sees a flowable taller than the frame.
+            max_h = 620
+            if h > max_h:
+                h = max_h
             return rows, h + 6
 
         def wrap(self, aw, ah):
@@ -405,7 +440,7 @@ def _make_flowables():
                 empty = getattr(self, "empty_message", None) or "No findings in this phase."
                 c.drawString(20, y - 12, empty)
                 return
-            for idx, (g, a_lines, e_lines) in enumerate(self.rows, start=1):
+            for idx, (g, a_lines, e_lines, s_lines) in enumerate(self.rows, start=1):
                 y -= 11
                 top_base = y
                 c.setFillColor(_hex(ACCENT))
@@ -423,6 +458,11 @@ def _make_flowables():
                 for ln in e_lines:
                     c.drawString(42, y + 1, ln)
                     y -= 10
+                c.setFillColor(_hex(BODY))
+                c.setFont(F["r"], 7.2)
+                for ln in s_lines:
+                    c.drawString(42, y + 1, ln)
+                    y -= 9
                 cnt = f"{g['count']} item{'s' if g['count'] != 1 else ''}"
                 c.setFillColor(_hex(BODY))
                 c.setFont(F["m"], 8)
@@ -476,7 +516,7 @@ def _make_flowables():
             c.setFillColor(_hex(WHITE))
             c.drawString(bx + 16, by + 10.5, label)
             c.linkURL(self.link, (bx, by, bx + bw, by + bh), relative=1, thickness=0)
-            short = "oneseventech.com/call"
+            short = "oneseventech.com/book-a-call"
             c.setFillColor(_hex(ACCENT_SOFT))
             c.setFont(F["m"], 8.2)
             ly = 20
@@ -580,14 +620,33 @@ def _findings_table(findings: list[dict[str, Any]], fl: dict[str, Any], rep: dic
                 if detail
                 else ""
             )
+            # Top severities get fuller remediation; long tails stay condensed.
+            show_full = sev in ("critical", "high") or zebra < 12
+            bits = [format_untrusted_for_html(f.get("recommendation") or "Review this finding.")]
+            if f.get("effort"):
+                bits.append(f"<b>Effort:</b> {format_untrusted_for_html(f.get('effort'))}")
+            if show_full and f.get("why_it_matters"):
+                bits.append(f"<b>Why:</b> {format_untrusted_for_html(f.get('why_it_matters'))}")
+            if show_full:
+                for step in (f.get("fix_steps") or [])[:4]:
+                    bits.append(f"• {format_untrusted_for_html(step)}")
+                cmds = f.get("fix_commands") or []
+                if cmds:
+                    bits.append(
+                        "<i>Run yourself (MCP is read-only):</i> "
+                        + format_untrusted_for_html(cmds[0])
+                    )
+            elif f.get("fix_steps"):
+                bits.append(f"• {format_untrusted_for_html((f.get('fix_steps') or [''])[0])}")
+            if f.get("docs_url"):
+                bits.append(f"Docs: {format_untrusted_for_html(f.get('docs_url'))}")
+            if show_full and f.get("get_help"):
+                bits.append(format_untrusted_for_html(f.get("get_help")))
             rows.append([
                 fl["Pill"](sev),
                 Paragraph(title_html, cell_b),
                 Paragraph(format_untrusted_for_html(f.get("region") or "Global"), small),
-                Paragraph(
-                    format_untrusted_for_html(f.get("recommendation") or "Review this finding."),
-                    fix,
-                ),
+                Paragraph("<br/>".join(bits), fix),
             ])
             if zebra % 2 == 1:
                 style.append(("BACKGROUND", (0, r), (-1, r), _hex(ZEBRA)))
@@ -929,9 +988,16 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     headline = "Need help fixing these gaps?" if findings else "Want a deeper AWS review?"
     story.append(KeepTogether([fl["CTABox"](link, headline)]))
     story.append(Spacer(1, 8))
+    from ..remediation import REMEDIATION_SECTION_FOOTER
+
+    story.append(Paragraph(
+        format_untrusted_for_html(REMEDIATION_SECTION_FOOTER),
+        ParagraphStyle("remfooter", parent=body, fontSize=8.0, leading=10.5, textColor=_hex(BODY))))
+    story.append(Spacer(1, 6))
     story.append(Paragraph(
         "Savings figures are directional estimates based on public on-demand list prices, not a billing quote. "
-        "This assessment used read-only access and did not change any AWS resources.",
+        "This assessment used read-only access and did not change any AWS resources. "
+        "Fix commands in this report are for you to run — this MCP never executes them.",
         ParagraphStyle("disc", parent=body, fontSize=7.2, leading=9.6, textColor=_hex(MUTED))))
 
     class NumberedCanvas(pdfcanvas.Canvas):

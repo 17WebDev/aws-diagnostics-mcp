@@ -35,7 +35,7 @@ def test_dashboard_html_is_self_contained() -> None:
     assert "ui/open-link" in html
     assert "toolOutput" in html
     assert "Book a Fix" not in html
-    assert "https://www.oneseventech.com/call" in html
+    assert "https://www.oneseventech.com/book-a-call" in html
     # No CDN / external font dependencies.
     assert "googleapis" not in html.lower()
     assert "cdn." not in html.lower()
@@ -236,7 +236,7 @@ def test_present_report_caps_findings_and_omits_pdf_bytes() -> None:
                 "base64": "QUJD" * 1000,
             }
         },
-        "cta": {"text": "Review Your Findings", "url": "https://www.oneseventech.com/call"},
+        "cta": {"text": "Review Your Findings", "url": "https://www.oneseventech.com/book-a-call"},
     }
     result = present.present_tool_result("report", data)
     _assert_call_tool_result(result, "report")
@@ -314,7 +314,7 @@ def test_report_generator_includes_widget_fields(tmp_path: Path, monkeypatch: py
     assert out["findings"][0]["severity"] == "critical"
     assert out["cta"]["text"]
     assert "Book a Fix" not in out["cta"]["text"]
-    assert "oneseventech.com/call" in out["cta"]["url"]
+    assert "oneseventech.com/book-a-call" in out["cta"]["url"]
 
     presented = present.present_tool_result("report", out)
     _assert_call_tool_result(presented, "report")

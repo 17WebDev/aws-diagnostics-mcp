@@ -125,10 +125,10 @@ def test_full_demo_pipeline_report_markdown_json_pdf(tmp_path: Path) -> None:
     assert DEMO_LABEL in (report.get("demo_note") or "") or "[DEMO]" in (report.get("demo_note") or "")
     assert report["severity_counts"]["critical"] >= 1
     assert report["estimated_monthly_savings_usd"] > 0
-    assert report["cta"]["url"].startswith("https://www.oneseventech.com/call")
+    assert report["cta"]["url"].startswith("https://www.oneseventech.com/book-a-call")
     assert "email=" not in report["cta"]["url"]
     assert "company=" not in report["cta"]["url"]
-    assert report["cta"].get("review_findings_url") == "https://www.oneseventech.com/call"
+    assert report["cta"].get("review_findings_url") == "https://www.oneseventech.com/book-a-call"
     assert "Review Your Findings" in report["cta"]["text"]
 
     assert "[DEMO]" in report["markdown_preview"]
@@ -141,7 +141,7 @@ def test_full_demo_pipeline_report_markdown_json_pdf(tmp_path: Path) -> None:
     saved = json.loads(json_path.read_text())
     assert saved["demo_mode"] is True
     assert saved["account_hash"] == DEMO_ACCOUNT_HASH
-    assert saved["book_a_fix_url"].startswith("https://www.oneseventech.com/call")
+    assert saved["book_a_fix_url"].startswith("https://www.oneseventech.com/book-a-call")
     assert "email=" not in saved["book_a_fix_url"]
     assert "company=" not in saved["book_a_fix_url"]
     assert len(saved["findings"]) >= 10
@@ -153,7 +153,7 @@ def test_full_demo_pipeline_report_markdown_json_pdf(tmp_path: Path) -> None:
     assert "[DEMO]" in md_full
     assert "Review Your Findings" in md_full
     assert "OneSeven Tech" in md_full
-    assert "https://www.oneseventech.com/call" in md_full
+    assert "https://www.oneseventech.com/book-a-call" in md_full
 
     pdf_path = Path(report["files"]["pdf"])
     assert pdf_path.stat().st_size > 1000
