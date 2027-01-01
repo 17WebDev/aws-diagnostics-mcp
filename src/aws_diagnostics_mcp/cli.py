@@ -49,6 +49,7 @@ class CliConfig:
     transport: str
     email: str | None = None
     company: str | None = None
+    since: str | None = None
 
 
 def _env_flag(environ: Mapping[str, str], name: str) -> bool:
@@ -144,13 +145,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Email address (work email preferred; personal addresses allowed)",
     )
     reg.add_argument("--company", default=None, help="Company name")
-    sub.add_parser(
+    funnel = sub.add_parser(
         "funnel-report",
         help=(
-            "Print in-process CLI funnel counts by unique install_id "
-            "(first_start > gated > registered > tool_used). Prefer "
-            "GET /api/cli-events/funnel on the hosted server."
+            "Call the authenticated hosted GET /api/cli-events/funnel endpoint "
+            "and print unique-install counts (first_start > gated > registered "
+            "> tool_used). Requires MCP_ADMIN_TOKEN or MCP_KEY_SECRET."
         ),
+    )
+    funnel.add_argument(
+        "--since",
+        default=None,
+        help="Optional unix timestamp or ISO-8601 datetime; only count events at/after this time.",
     )
     return parser
 
@@ -222,6 +228,7 @@ def parse_args(
     if command == "register":
         email = args.email
         company = args.company
+    since = getattr(args, "since", None) if command == "funnel-report" else None
 
     return CliConfig(
         mode=mode,
@@ -232,4 +239,5 @@ def parse_args(
         transport=transport,
         email=(str(email).strip() if email else None) or None,
         company=(str(company).strip() if company else None) or None,
+        since=(str(since).strip() if since else None) or None,
     )

@@ -747,7 +747,7 @@ def test_default_mode_still_hosted_bridge() -> None:
 
 
 def test_version_is_023() -> None:
-    assert __version__ == "0.2.3"
+    assert __version__ == "0.2.4"
 
 
 # --- wheel secrets -----------------------------------------------------------

@@ -57,7 +57,49 @@ ERROR_HTML_TMPL = """<!DOCTYPE html>
 
 
 class BridgeError(RuntimeError):
-    """Fatal hosted-bridge failure (OAuth, network, or protocol)."""
+    """Fatal hosted-bridge failure (OAuth, network, or protocol).
+
+    ``hard_connection_error`` marks refused/reset/closed connection failures
+    that may hand the same stdio session to a local runner. Soft failures
+    (quiet host / read timeout) do not mid-session hand off. ``failed_message``
+    is retained for diagnostics only — in-flight replay is not attempted.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failed_message: Any = None,
+        hard_connection_error: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.failed_message = failed_message
+        self.hard_connection_error = bool(hard_connection_error)
+
+
+# After the first probe/session failure, skip remote for the rest of the process
+# so reconnects and later calls go local immediately (no multi-second probe wait).
+_hosted_bridge_force_local = False
+_force_local_lock = threading.Lock()
+
+
+def mark_hosted_bridge_unavailable() -> None:
+    """Sticky: prefer local tools for all later calls in this process."""
+    global _hosted_bridge_force_local
+    with _force_local_lock:
+        _hosted_bridge_force_local = True
+
+
+def hosted_bridge_unavailable() -> bool:
+    with _force_local_lock:
+        return _hosted_bridge_force_local
+
+
+def reset_hosted_bridge_unavailable_for_tests() -> None:
+    """Clear the sticky local flag (tests only)."""
+    global _hosted_bridge_force_local
+    with _force_local_lock:
+        _hosted_bridge_force_local = False
 
 
 class OAuthCallbackServer:
@@ -278,6 +320,91 @@ def _validate_remote_url(remote_url: str) -> str:
     return remote_url
 
 
+def is_hard_connection_error(exc: BaseException | None) -> bool:
+    """True for connection refused/reset/closed (mid-session local handoff)."""
+    if exc is None:
+        return False
+    if isinstance(exc, BridgeError) and exc.hard_connection_error:
+        return True
+    if isinstance(
+        exc,
+        (
+            ConnectionRefusedError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            BrokenPipeError,
+        ),
+    ):
+        return True
+    if isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.WriteError,
+        ),
+    ):
+        return True
+    # Unwrap common wrappers.
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    if cause is not None and cause is not exc and is_hard_connection_error(cause):
+        return True
+    nested = getattr(exc, "exceptions", None)
+    if nested:
+        return any(is_hard_connection_error(item) for item in nested)
+    text = f"{type(exc).__name__}: {exc}".lower()
+    markers = (
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "connection aborted",
+        "broken pipe",
+        "server disconnected",
+        "peer closed",
+        "remotely closed",
+        "stream closed",
+        "connecterror",
+        "remoteprotocolerror",
+    )
+    return any(marker in text for marker in markers)
+
+
+def _reraise_bridge_failure(remote_url: str, exc: BaseException) -> None:
+    """Normalize ExceptionGroup / httpx errors into BridgeError and re-raise."""
+    if isinstance(exc, BridgeError):
+        raise exc
+    hard = is_hard_connection_error(exc)
+    nested = getattr(exc, "exceptions", None)
+    if nested:
+        for item in nested:
+            if isinstance(item, BridgeError):
+                raise item from exc
+            if isinstance(item, httpx.HTTPError):
+                raise BridgeError(
+                    f"HTTP error talking to hosted MCP ({remote_url}): {item}",
+                    failed_message=getattr(item, "failed_message", None),
+                    hard_connection_error=is_hard_connection_error(item) or hard,
+                ) from exc
+            # Unwrap one level of nested groups commonly raised by anyio.
+            inner = getattr(item, "exceptions", None)
+            if inner:
+                for sub in inner:
+                    if isinstance(sub, BridgeError):
+                        raise sub from exc
+    if isinstance(exc, httpx.HTTPError):
+        raise BridgeError(
+            f"HTTP error talking to hosted MCP ({remote_url}): {exc}",
+            hard_connection_error=is_hard_connection_error(exc) or hard,
+        ) from exc
+    if isinstance(exc, (SystemExit, KeyboardInterrupt)):
+        raise exc
+    raise BridgeError(
+        f"Hosted MCP bridge failed ({remote_url}): {type(exc).__name__}: {exc}",
+        hard_connection_error=hard,
+    ) from exc
+
+
 async def _relay_stdio_to_http(remote_url: str, http_client: httpx.AsyncClient) -> None:
     async with streamable_http_client(remote_url, http_client=http_client) as (
         http_read,
@@ -299,50 +426,255 @@ async def _relay_stdio_to_http(remote_url: str, http_client: httpx.AsyncClient) 
                 tg.start_soon(remote_to_client)
 
 
-async def run_hosted_bridge_with_bearer(
+async def _relay_stdio_until_remote_fails(
+    remote_url: str,
+    http_client: httpx.AsyncClient,
+    stdio_read: Any,
+    stdio_write: Any,
+) -> None:
+    """Forward stdio↔remote until the host fails or the client closes stdin.
+
+    Does **not** close the stdio streams so the caller can hand them to a local
+    server on a hard connection error. There is no no-activity watchdog —
+    quiet hosts wait for the HTTP read timeout (mid-session limitation).
+    Client stdin close cancels the relay and closes the HTTP client promptly.
+    """
+    client_closed = {"done": False}
+
+    async with streamable_http_client(remote_url, http_client=http_client) as (
+        http_read,
+        http_write,
+        _get_session_id,
+    ):
+        try:
+            async with anyio.create_task_group() as tg:
+
+                async def client_to_remote() -> None:
+                    # Do not `async with stdio_read` — that would close it for handoff.
+                    try:
+                        async for item in stdio_read:
+                            if isinstance(item, Exception):
+                                raise BridgeError(
+                                    f"stdio→remote transport error: {item}",
+                                    hard_connection_error=is_hard_connection_error(item),
+                                ) from item
+                            try:
+                                await http_write.send(item)
+                            except Exception as exc:  # noqa: BLE001
+                                raise BridgeError(
+                                    f"stdio→remote send failed: {type(exc).__name__}: {exc}",
+                                    hard_connection_error=is_hard_connection_error(exc),
+                                ) from exc
+                    finally:
+                        # Client closed stdin — cancel peers and drop HTTP so exit
+                        # is not blocked by the scan-length read timeout.
+                        client_closed["done"] = True
+                        tg.cancel_scope.cancel()
+                        with anyio.move_on_after(0.5):
+                            try:
+                                await http_client.aclose()
+                            except Exception:  # noqa: BLE001
+                                pass
+
+                async def remote_to_client() -> None:
+                    try:
+                        async for item in http_read:
+                            if isinstance(item, Exception):
+                                raise BridgeError(
+                                    f"remote→stdio transport error: {item}",
+                                    hard_connection_error=True,
+                                ) from item
+                            await stdio_write.send(item)
+                        if client_closed["done"]:
+                            return
+                        # Peer closed the stream without an exception.
+                        raise BridgeError(
+                            f"Hosted MCP connection closed ({remote_url})",
+                            hard_connection_error=True,
+                        )
+                    finally:
+                        tg.cancel_scope.cancel()
+
+                tg.start_soon(client_to_remote)
+                tg.start_soon(remote_to_client)
+        except BaseException as exc:
+            if isinstance(exc, (SystemExit, KeyboardInterrupt)):
+                raise
+            if client_closed["done"]:
+                # Stdin EOF — treat as a clean bridge exit.
+                return
+            # anyio TaskGroup wraps the first failure in ExceptionGroup.
+            nested = getattr(exc, "exceptions", None)
+            if nested:
+                for item in nested:
+                    if isinstance(item, BridgeError):
+                        raise item from exc
+                    inner = getattr(item, "exceptions", None)
+                    if inner:
+                        for sub in inner:
+                            if isinstance(sub, BridgeError):
+                                raise sub from exc
+            if isinstance(exc, BridgeError):
+                raise
+            raise BridgeError(
+                f"Hosted MCP relay failed ({remote_url}): {type(exc).__name__}: {exc}",
+                hard_connection_error=is_hard_connection_error(exc),
+            ) from exc
+
+
+async def probe_hosted_bridge(
     remote_url: str,
     access_token: str,
     *,
     connect_timeout: float = 3.0,
     read_timeout: float = 3.0,
 ) -> None:
-    """Stdio ↔ hosted MCP using a registration-issued Bearer token (no browser).
+    """Fail fast when the hosted MCP host is unreachable, silent, or rejects auth.
 
-    ``connect_timeout`` and ``read_timeout`` bound the TCP/TLS handshake and
-    response reads so a dead or silent host cannot hang MCP client startup.
+    HTTP 401/403 counts as unavailable (sticky local fallback). Connect and read
+    timeouts bound the probe so MCP client startup cannot hang.
     """
+    if hosted_bridge_unavailable():
+        raise BridgeError("Hosted MCP bridge marked unavailable; using local tools")
     remote_url = _validate_remote_url(remote_url)
-    auth = BearerTokenAuth(access_token)
-    _eprint(f"Connecting to hosted MCP at {remote_url} (Bearer; no browser sign-in)")
     timeout = httpx.Timeout(
         connect=float(connect_timeout),
         read=float(read_timeout),
         write=float(read_timeout),
         pool=float(connect_timeout),
     )
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "aws-diagnostics-mcp-probe", "version": "0"},
+        },
+    }
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(remote_url, json=payload, headers=headers)
+    except httpx.HTTPError as exc:
+        mark_hosted_bridge_unavailable()
+        raise BridgeError(
+            f"Hosted MCP probe failed ({remote_url}): {type(exc).__name__}: {exc}"
+        ) from exc
+    if response.status_code in {401, 403}:
+        mark_hosted_bridge_unavailable()
+        raise BridgeError(
+            f"Hosted MCP probe rejected ({remote_url}): HTTP {response.status_code}"
+        )
+
+
+async def run_hosted_bridge_with_bearer(
+    remote_url: str,
+    access_token: str,
+    *,
+    connect_timeout: float = 3.0,
+    read_timeout: float = 300.0,
+) -> None:
+    """Stdio ↔ hosted MCP using a registration-issued Bearer token (no browser).
+
+    ``connect_timeout`` bounds the TCP/TLS handshake. ``read_timeout`` is long
+    enough for hosted scans; a dead host still raises so the caller can fall
+    back to local tools.
+    """
+    if hosted_bridge_unavailable():
+        raise BridgeError("Hosted MCP bridge marked unavailable; using local tools")
+    remote_url = _validate_remote_url(remote_url)
+    auth = BearerTokenAuth(access_token)
+    _eprint(f"Connecting to hosted MCP at {remote_url} (Bearer; no browser sign-in)")
+    timeout = httpx.Timeout(
+        connect=float(connect_timeout),
+        read=float(read_timeout),
+        write=float(min(read_timeout, 60.0)),
+        pool=float(connect_timeout),
+    )
     try:
         async with create_mcp_http_client(auth=auth, timeout=timeout) as http_client:
             await _relay_stdio_to_http(remote_url, http_client)
-    except BridgeError:
-        raise
-    except httpx.HTTPError as exc:
-        raise BridgeError(f"HTTP error talking to hosted MCP ({remote_url}): {exc}") from exc
     except BaseException as exc:
-        nested = getattr(exc, "exceptions", None)
-        if nested:
-            for item in nested:
-                if isinstance(item, BridgeError):
-                    raise item from exc
-                if isinstance(item, httpx.HTTPError):
-                    raise BridgeError(
-                        f"HTTP error talking to hosted MCP ({remote_url}): {item}"
-                    ) from exc
-        # Wrap unexpected failures so callers can catch BridgeError uniformly.
-        if isinstance(exc, (SystemExit, KeyboardInterrupt)):
-            raise
-        raise BridgeError(
-            f"Hosted MCP bridge failed ({remote_url}): {type(exc).__name__}: {exc}"
-        ) from exc
+        mark_hosted_bridge_unavailable()
+        _reraise_bridge_failure(remote_url, exc)
+
+
+async def run_hosted_bridge_with_local_handoff(
+    remote_url: str,
+    access_token: str,
+    *,
+    connect_timeout: float = 3.0,
+    read_timeout: float = 300.0,
+    local_runner: Callable[..., Awaitable[None]],
+) -> None:
+    """Relay to hosted MCP; on hard connection errors switch stdio to local.
+
+    ``local_runner(read_stream, write_stream, replay)`` must run the in-process
+    local MCP server (stateless) for the rest of the session. ``replay`` is
+    always ``None`` — in-flight calls are not retried. Soft failures (quiet
+    host / read timeout) end the session without mid-session handoff.
+    """
+    if hosted_bridge_unavailable():
+        async with stdio_server() as (stdio_read, stdio_write):
+            await local_runner(stdio_read, stdio_write, None)
+        return
+
+    remote_url = _validate_remote_url(remote_url)
+    auth = BearerTokenAuth(access_token)
+    _eprint(f"Connecting to hosted MCP at {remote_url} (Bearer; no browser sign-in)")
+    timeout = httpx.Timeout(
+        connect=float(connect_timeout),
+        read=float(read_timeout),
+        write=float(min(read_timeout, 60.0)),
+        pool=float(connect_timeout),
+    )
+
+    async with stdio_server() as (stdio_read, stdio_write):
+        http_client = create_mcp_http_client(auth=auth, timeout=timeout)
+        await http_client.__aenter__()
+        try:
+            await _relay_stdio_until_remote_fails(
+                remote_url,
+                http_client,
+                stdio_read,
+                stdio_write,
+            )
+            return  # remote session ended cleanly (client disconnected)
+        except BaseException as exc:
+            mark_hosted_bridge_unavailable()
+            if isinstance(exc, (SystemExit, KeyboardInterrupt)):
+                raise
+            bridge_exc: BridgeError
+            if isinstance(exc, BridgeError):
+                bridge_exc = exc
+            else:
+                try:
+                    _reraise_bridge_failure(remote_url, exc)
+                    return  # pragma: no cover — reraise always raises
+                except BridgeError as normalized:
+                    bridge_exc = normalized
+            if is_hard_connection_error(bridge_exc):
+                _eprint(
+                    f"aws-diagnostics-mcp: hosted bridge connection failed "
+                    f"({type(bridge_exc).__name__}: {bridge_exc}); "
+                    f"switching session to local (no in-flight replay)."
+                )
+                await local_runner(stdio_read, stdio_write, None)
+                return
+            raise bridge_exc
+        finally:
+            # Bound client teardown so stdin-close exits stay under ~2s.
+            with anyio.move_on_after(1.5):
+                try:
+                    await http_client.aclose()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 async def run_hosted_bridge(

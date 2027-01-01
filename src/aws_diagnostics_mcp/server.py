@@ -721,7 +721,12 @@ for _fn in (
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request: Request) -> Response:
-    return JSONResponse({"status": "ok"})
+    from .cli_events_store import get_db_health
+
+    funnel = get_db_health()
+    # Keep top-level status=ok so load balancers stay green; surface DB issues
+    # under funnel_storage for operators.
+    return JSONResponse({"status": "ok", "funnel_storage": funnel})
 
 
 @mcp.custom_route("/api/keys", methods=["OPTIONS"])
@@ -894,8 +899,10 @@ async def api_cli_events(request: Request) -> Response:
     Accepts ``event``, ``version``, ``mode``, ``install_id``, and optional
     ``tool``. Rate-limited per IP (~300/min). Fire-and-forget from the CLI —
     always respond quickly. Each accepted event is logged as one structured
-    JSON line and recorded in the in-memory funnel store (and optional JSONL
-    when ``MCP_DATA_DIR`` / ``MCP_CLI_EVENTS_PATH`` is set).
+    JSON line. Persistence is off the request path: when ``DATABASE_URL`` is
+    set the row is queued for a background Postgres writer (capped outage
+    buffer); otherwise a capped in-memory store is used. Always returns 200
+    quickly after validation — a wedged DB must not block ``/health``.
     """
     body, limit_status = await read_request_body_limited(
         request, max_bytes=registration.MAX_CLI_EVENTS_BODY_BYTES
@@ -923,13 +930,14 @@ async def api_cli_events(request: Request) -> Response:
             headers={"Retry-After": "60"},
         )
 
+    # Enqueue only — never await Postgres on this path.
     record = record_cli_event(payload)
     logger.info(
         "%s",
         json.dumps(
             {
                 "type": "cli_event",
-                "event_id": new_event_id(),
+                "event_id": record.get("event_id") or new_event_id(),
                 "route": "/api/cli-events",
                 "outcome": "accepted",
                 "install_id": record["install_id"],
@@ -966,10 +974,23 @@ async def api_cli_events_funnel(request: Request) -> Response:
     """Authenticated funnel counts by unique install_id.
 
     Requires ``Authorization: Bearer <MCP_ADMIN_TOKEN|MCP_KEY_SECRET>``.
+    Optional ``since`` query param: unix timestamp or ISO-8601 datetime.
+    Runs the (possibly blocking) Postgres query in a worker thread so a hung
+    DB cannot stall the ASGI event loop; statement_timeout still bounds the SQL.
     """
     if not _admin_bearer_authorized(request):
         return JSONResponse({"ok": False, "error": "Unauthorized."}, status_code=401)
-    return JSONResponse(funnel_counts_by_install(), status_code=200)
+    from .cli_events_store import parse_since
+
+    raw_since = request.query_params.get("since")
+    try:
+        since = parse_since(raw_since)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    report = await anyio.to_thread.run_sync(
+        lambda: funnel_counts_by_install(since=since)
+    )
+    return JSONResponse(report, status_code=200)
 
 
 @mcp.custom_route("/api/keys", methods=["POST"])
@@ -2021,8 +2042,37 @@ class _GateKeyRequest:
 
 
 def streamable_http_app():
-    """Starlette app for Streamable HTTP, with optional OAuth gate on ``/mcp``."""
-    return PrivacyExceptionMiddleware(McpOAuthGate(mcp.streamable_http_app()))
+    """Starlette app for Streamable HTTP, with optional OAuth gate on ``/mcp``.
+
+    Wraps FastMCP's lifespan so SIGTERM/shutdown flushes the CLI-event writer
+    during ASGI lifespan shutdown (Uvicorn may re-raise the signal before a
+    ``finally`` after ``server.serve()`` runs).
+    """
+    from contextlib import asynccontextmanager
+
+    from .cli_events_store import SHUTDOWN_FLUSH_SECONDS, shutdown_cli_event_writer
+
+    base = mcp.streamable_http_app()
+    original_lifespan = base.router.lifespan_context
+
+    @asynccontextmanager
+    async def _lifespan_with_cli_event_flush(app: Any):
+        async with original_lifespan(app):
+            try:
+                yield
+            finally:
+                def _flush() -> None:
+                    remaining = shutdown_cli_event_writer(timeout=SHUTDOWN_FLUSH_SECONDS)
+                    if remaining:
+                        logger.warning(
+                            "cli_event lifespan shutdown flush left %s queued row(s)",
+                            remaining,
+                        )
+
+                await anyio.to_thread.run_sync(_flush)
+
+    base.router.lifespan_context = _lifespan_with_cli_event_flush
+    return PrivacyExceptionMiddleware(McpOAuthGate(base))
 
 
 _REGISTER_TOOL_SNAPSHOT: Any | None = None
@@ -2108,7 +2158,16 @@ def _run_http_server(*, host: str, port: int) -> None:
             log_level=mcp.settings.log_level.lower(),
         )
         server = uvicorn.Server(config)
-        await server.serve()
+        try:
+            await server.serve()
+        finally:
+            from .cli_events_store import shutdown_cli_event_writer
+
+            remaining = shutdown_cli_event_writer()
+            if remaining:
+                logger.warning(
+                    "cli_event shutdown flush left %s queued row(s)", remaining
+                )
 
     anyio.run(_run)
 
@@ -2131,36 +2190,88 @@ def _run_local_stdio() -> None:
         set_local_runtime(False)
 
 
-def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
-    """Attempt Bearer bridge with short connect/read timeouts; never hang startup.
+async def _local_stdio_handoff(
+    read_stream: Any,
+    write_stream: Any,
+    replay: Any = None,
+) -> None:
+    """Serve local FastMCP on existing stdio streams after a hard bridge failure.
 
-    Returns True when the bridge ran (and exited). Returns False when the
-    attempt failed for any reason so the caller can fall back to local mode.
+    Uses ``stateless=True`` so mid-session handoff works without a fresh
+    initialize handshake. In-flight replay is intentionally not attempted —
+    ``replay`` is accepted for call-signature compatibility and ignored.
     """
-    from .hosted_bridge import run_hosted_bridge_with_bearer
+    del replay  # no in-flight replay (mid-session limitation; see README)
+    send_stream, recv_stream = anyio.create_memory_object_stream[Any](64)
+
+    async def _feed() -> None:
+        try:
+            async for item in read_stream:
+                await send_stream.send(item)
+        finally:
+            await send_stream.aclose()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_feed)
+        await mcp._mcp_server.run(
+            recv_stream,
+            write_stream,
+            mcp._mcp_server.create_initialization_options(),
+            stateless=True,
+        )
+
+
+def _try_hosted_bearer_bridge(remote_url: str, token: str) -> bool:
+    """Attempt Bearer bridge; never hang startup on an unreachable host.
+
+    Connect timeout stays ~3s. A short initialize probe fails silent hosts and
+    rejected tokens (401/403) quickly. After the first failure the process
+    sticks to local for later calls. Mid-session handoff to the same stdio
+    session happens only on hard connection errors (refused/reset/closed) —
+    quiet host death may hang until the scan-length read timeout (documented
+    limitation). Returns True when the (remote or handed-off local) session
+    ran to completion. Returns False when the caller should start a fresh
+    local ``mcp.run()``.
+    """
+    from .hosted_bridge import (
+        hosted_bridge_unavailable,
+        mark_hosted_bridge_unavailable,
+        probe_hosted_bridge,
+        run_hosted_bridge_with_local_handoff,
+    )
     from .registration import (
         BRIDGE_CONNECT_TIMEOUT_SECONDS,
-        BRIDGE_OVERALL_TIMEOUT_SECONDS,
+        BRIDGE_INIT_READ_TIMEOUT_SECONDS,
         BRIDGE_READ_TIMEOUT_SECONDS,
     )
 
+    if hosted_bridge_unavailable():
+        return False
+
     async def _run() -> None:
-        with anyio.fail_after(BRIDGE_OVERALL_TIMEOUT_SECONDS):
-            await run_hosted_bridge_with_bearer(
-                remote_url,
-                token,
-                connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
-                read_timeout=BRIDGE_READ_TIMEOUT_SECONDS,
-            )
+        await probe_hosted_bridge(
+            remote_url,
+            token,
+            connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
+            read_timeout=BRIDGE_INIT_READ_TIMEOUT_SECONDS,
+        )
+        await run_hosted_bridge_with_local_handoff(
+            remote_url,
+            token,
+            connect_timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
+            read_timeout=BRIDGE_READ_TIMEOUT_SECONDS,
+            local_runner=_local_stdio_handoff,
+        )
 
     try:
         anyio.run(_run)
         return True
     except BaseException as exc:
         # Catch-all (incl. BridgeError, httpx, TimeoutError, OSError,
-        # ExceptionGroup): MCP init must always continue in local mode.
+        # ExceptionGroup): MCP init / mid-session death continues in local mode.
         if isinstance(exc, (SystemExit, KeyboardInterrupt)):
             raise
+        mark_hosted_bridge_unavailable()
         print(
             f"aws-diagnostics-mcp: hosted Bearer bridge unavailable "
             f"({type(exc).__name__}: {exc}); continuing with local tools.",
@@ -2221,10 +2332,10 @@ def _run_register(*, email: str | None, company: str | None) -> None:
     raise SystemExit(code)
 
 
-def _run_funnel_report() -> None:
+def _run_funnel_report(*, since: str | None = None, remote_url: str | None = None) -> None:
     from .registration import print_funnel_report
 
-    raise SystemExit(print_funnel_report())
+    raise SystemExit(print_funnel_report(since=since, remote_url=remote_url))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -2240,7 +2351,7 @@ def main(argv: list[str] | None = None) -> None:
         os.environ[COMPANY_ENV] = config.company
 
     if config.mode == RunMode.FUNNEL_REPORT:
-        _run_funnel_report()
+        _run_funnel_report(since=config.since, remote_url=config.remote_url)
         return
 
     if config.mode == RunMode.REGISTER:
