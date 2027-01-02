@@ -2445,9 +2445,10 @@ def main(argv: list[str] | None = None) -> None:
 
     if config.mode == RunMode.HTTP_SERVER:
         # Explicit ``--transport streamable-http`` always takes the HTTP path
-        # (fail-closed without MCP_KEY_SECRET). ENV-only MCP_TRANSPORT without a
-        # signing secret is treated as Glama/Docker ENV inheritance: fall back to
-        # stdio so tools/list works with no credentials.
+        # (fail-closed without MCP_KEY_SECRET). Production Render sets
+        # MCP_TRANSPORT + MCP_KEY_SECRET (and image CMD may also pass
+        # ``--transport``); that path is unchanged. ENV-only MCP_TRANSPORT
+        # without a signing secret (Glama probe) falls back to stdio.
         has_signing_secret = bool((os.environ.get("MCP_KEY_SECRET") or "").strip())
         if not config.transport_explicit and not has_signing_secret:
             print(

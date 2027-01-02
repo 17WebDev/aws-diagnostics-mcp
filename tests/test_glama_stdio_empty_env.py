@@ -1,9 +1,10 @@
 """Glama-style stdio smoke: start with no MCP/AWS env and list tools.
 
 Glama builds a container, starts the server over stdio, and calls tools/list.
-Dockerfile ENV must not force Streamable HTTP (that requires MCP_KEY_SECRET and
-fails the probe with "server did not start"). Empty env + default entrypoint
-must answer initialize + tools/list without AWS credentials.
+Production Render keeps Dockerfile ENV/CMD + MCP_KEY_SECRET (HTTP unchanged).
+Glama has no MCP_KEY_SECRET, so ENV-only MCP_TRANSPORT falls back to stdio.
+Empty env + default entrypoint must answer initialize + tools/list without AWS
+credentials.
 """
 
 from __future__ import annotations

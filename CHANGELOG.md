@@ -4,11 +4,10 @@
 
 ### Fixed
 
-- Glama / empty-env stdio startup: the Docker image no longer bakes
-  `MCP_TRANSPORT=streamable-http` / `MCP_REMOTE_MODE=1` into ENV (those forced
-  HTTP mode and crashed without `MCP_KEY_SECRET`). Default image CMD is stdio.
-  ENV-only HTTP without a signing secret falls back to stdio so `tools/list`
-  works with no AWS credentials.
+- Glama stdio probe: when `MCP_TRANSPORT=streamable-http` comes from ENV only
+  and `MCP_KEY_SECRET` is unset, fall back to stdio (log on stderr) so
+  `tools/list` works with no credentials. Explicit `--transport streamable-http`
+  and production (ENV + `MCP_KEY_SECRET`) are unchanged.
 
 ## 0.2.5
 
