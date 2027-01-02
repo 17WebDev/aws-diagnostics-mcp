@@ -151,12 +151,18 @@ class RegistrationInfo:
     idempotency_key: str
     package_version: str = ""
     name: str = ""
+    client_name: str = ""
+    runtime_mode: str = ""
     submitted_at: float = 0.0
     confirmed_at: float = 0.0
     last_attempt_at: float = 0.0
     attempt_count: int = 0
     last_error: str = ""
     next_retry_at: float = 0.0
+
+
+# Optional outbound fields older hosted `/api/cli-leads` builds may reject.
+_COMPAT_OPTIONAL_LEAD_FIELDS = ("name", "client_name", "runtime_mode")
 
 
 def registration_path() -> Path:
@@ -690,6 +696,8 @@ def get_registration() -> RegistrationInfo | None:
         idempotency_key=key,
         package_version=str(raw.get("package_version") or ""),
         name=str(raw.get("name") or "").strip(),
+        client_name=str(raw.get("client_name") or "").strip(),
+        runtime_mode=str(raw.get("runtime_mode") or "").strip(),
         submitted_at=float(raw.get("submitted_at") or 0),
         confirmed_at=float(raw.get("confirmed_at") or 0),
         last_attempt_at=float(raw.get("last_attempt_at") or 0),
@@ -788,9 +796,13 @@ def _save_info(
     last_error: str = "",
     next_retry_at: float = 0.0,
     name: str = "",
+    client_name: str = "",
+    runtime_mode: str = "",
 ) -> RegistrationInfo:
     global _memory_state
     name_n = (name or "").strip()[:120]
+    client_n = (client_name or "").strip()[:128]
+    mode_n = (runtime_mode or "").strip()[:32]
     raw = {
         "version": 1,
         "status": status,
@@ -807,6 +819,10 @@ def _save_info(
     }
     if name_n:
         raw["name"] = name_n
+    if client_n:
+        raw["client_name"] = client_n
+    if mode_n:
+        raw["runtime_mode"] = mode_n
     with _lock:
         _memory_state = raw
         _persist(raw)
@@ -817,6 +833,8 @@ def _save_info(
         idempotency_key=idempotency_key,
         package_version=package_ver,
         name=name_n,
+        client_name=client_n,
+        runtime_mode=mode_n,
         submitted_at=submitted_at,
         confirmed_at=confirmed_at,
         last_attempt_at=last_attempt_at,
@@ -999,9 +1017,9 @@ def submit_lead(
                     company=company_n,
                     idempotency_key=existing.idempotency_key,
                     version=existing.package_version or ver,
-                    name=name_n,
-                    client_name=client_n,
-                    runtime_mode=mode_n,
+                    name=name_n or existing.name or None,
+                    client_name=client_n or existing.client_name or None,
+                    runtime_mode=mode_n or existing.runtime_mode or None,
                 ),
             }
 
@@ -1027,9 +1045,21 @@ def submit_lead(
         saved_name = name_n or (
             existing.name if existing and existing.idempotency_key == key else ""
         ) or ""
+        saved_client = client_n or (
+            existing.client_name if existing and existing.idempotency_key == key else ""
+        ) or ""
+        saved_mode = mode_n or (
+            existing.runtime_mode if existing and existing.idempotency_key == key else ""
+        ) or ""
         if saved_name and "name" not in payload:
             payload = dict(payload)
             payload["name"] = saved_name[:120]
+        if saved_client and "client_name" not in payload:
+            payload = dict(payload)
+            payload["client_name"] = saved_client[:128]
+        if saved_mode and "runtime_mode" not in payload:
+            payload = dict(payload)
+            payload["runtime_mode"] = saved_mode[:32]
         info = _save_info(
             status=STATUS_PENDING,
             email=email_n,
@@ -1043,6 +1073,8 @@ def submit_lead(
             attempt_count=attempt,
             last_error="",
             name=saved_name,
+            client_name=saved_client,
+            runtime_mode=saved_mode,
         )
 
         if not got_lock:
@@ -1093,19 +1125,30 @@ def _submit_lead_http(
             "User-Agent": USER_AGENT,
         }
         name_n = (payload.get("name") or info.name or "").strip()
+        client_n = (payload.get("client_name") or info.client_name or "").strip()
+        mode_n = (payload.get("runtime_mode") or info.runtime_mode or "").strip()
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(endpoint, json=payload, headers=headers)
             http_status = resp.status_code
-            # Old hosted servers reject optional ``name`` — retry once without it.
-            if (
-                http_status == 400
-                and "name" in payload
-                and "Unexpected fields: name" in (resp.text or "")
-            ):
-                legacy_payload = {k: v for k, v in payload.items() if k != "name"}
-                resp = client.post(endpoint, json=legacy_payload, headers=headers)
-                http_status = resp.status_code
-                payload = legacy_payload
+            # Older hosted servers reject newer optional fields — retry once
+            # without the ones named in ``Unexpected fields: …``.
+            if http_status == 400:
+                err_text = resp.text or ""
+                if "Unexpected fields" in err_text:
+                    drop = {
+                        field
+                        for field in _COMPAT_OPTIONAL_LEAD_FIELDS
+                        if field in payload and field in err_text
+                    }
+                    if drop:
+                        legacy_payload = {
+                            k: v for k, v in payload.items() if k not in drop
+                        }
+                        resp = client.post(
+                            endpoint, json=legacy_payload, headers=headers
+                        )
+                        http_status = resp.status_code
+                        payload = legacy_payload
 
         if 200 <= http_status < 300:
             _save_info(
@@ -1119,6 +1162,8 @@ def _submit_lead_http(
                 last_attempt_at=time.time(),
                 attempt_count=attempt,
                 name=name_n,
+                client_name=client_n,
+                runtime_mode=mode_n,
             )
             # Hosted may return a browserless Bearer token for the MCP bridge.
             try:
@@ -1151,6 +1196,8 @@ def _submit_lead_http(
                 url=endpoint,
                 timeout=timeout,
                 name=name_n or None,
+                client_name=client_n or None,
+                runtime_mode=mode_n or None,
             )
 
         if _http_status_retryable(http_status):
@@ -1168,6 +1215,8 @@ def _submit_lead_http(
                 last_error=err,
                 next_retry_at=next_at,
                 name=name_n,
+                client_name=client_n,
+                runtime_mode=mode_n,
             )
             ensure_retry_worker()
             return {
@@ -1209,6 +1258,8 @@ def _submit_lead_http(
             attempt_count=attempt,
             last_error=err,
             name=(payload.get("name") or info.name or "").strip(),
+            client_name=(payload.get("client_name") or info.client_name or "").strip(),
+            runtime_mode=(payload.get("runtime_mode") or info.runtime_mode or "").strip(),
         )
         ensure_retry_worker()
         return {
@@ -1274,6 +1325,8 @@ def _retry_loop() -> None:
             company=info.company,
             idempotency_key=info.idempotency_key,
             name=info.name or None,
+            client_name=info.client_name or None,
+            runtime_mode=info.runtime_mode or None,
         )
         if result.get("status") == STATUS_REGISTERED:
             return

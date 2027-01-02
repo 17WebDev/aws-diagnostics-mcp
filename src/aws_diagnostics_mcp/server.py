@@ -2334,8 +2334,13 @@ def _run_hosted_bridge(remote_url: str) -> None:
 def _run_register(*, email: str | None, company: str | None) -> None:
     from .registration import run_interactive_register
 
-    set_local_runtime(False)
-    code = run_interactive_register(email=email, company=company)
+    # Standalone terminal register is a local CLI path — label it explicitly so
+    # CRM signup_source_detail uses ``pypi-register:local:…`` (not unknown).
+    set_local_runtime(True)
+    try:
+        code = run_interactive_register(email=email, company=company)
+    finally:
+        set_local_runtime(False)
     raise SystemExit(code)
 
 

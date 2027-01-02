@@ -710,9 +710,22 @@ def test_signup_source_for_lead_mapping() -> None:
         )
         == attr.SIGNUP_SOURCE_MCP_REGISTRY
     )
+    # Smithery is not a CRM Signup Source — omit, or fall back to client.
     assert (
         attr.signup_source_for_lead(referrer="https://smithery.ai/server/aws-diagnostics")
-        == attr.SIGNUP_SOURCE_SMITHERY
+        is None
+    )
+    assert (
+        attr.signup_source_for_lead(
+            lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH,
+            referrer="https://smithery.ai/server/aws-diagnostics",
+            client_name="Claude Desktop",
+        )
+        == attr.SIGNUP_SOURCE_CLAUDE
+    )
+    assert attr.detect_client_signup_source("Smithery Agent") is None
+    assert attr.attribution_mentions_smithery(
+        referrer="https://smithery.ai/server/aws-diagnostics"
     )
 
 
@@ -742,6 +755,24 @@ def test_crm_attribution_omits_unknown_signup_source() -> None:
     assert "signup_source" not in fields
     assert fields["signup_source_detail"] == "report-opt-in"
     assert fields["product"] == attr.CRM_PRODUCT
+
+
+def test_smithery_kept_in_detail_not_signup_source() -> None:
+    lead = attr.LeadAttribution(
+        referrer="https://smithery.ai/server/aws-diagnostics",
+        client_name="Claude Desktop",
+    )
+    fields = attr.crm_attribution_fields(
+        email="ops@acme.io",
+        lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH,
+        is_personal_fn=lambda _e: False,
+        client_name="Claude Desktop",
+        signup_source_detail="hosted-oauth:Claude Desktop",
+        attribution=lead,
+    )
+    assert fields["signup_source"] == attr.SIGNUP_SOURCE_CLAUDE
+    assert "smithery" in fields["signup_source_detail"].lower()
+    assert attr.SIGNUP_SOURCE_SMITHERY not in fields.get("signup_source", "")
 
 
 def test_oauth_overlong_attribution_fields_are_capped_in_form() -> None:

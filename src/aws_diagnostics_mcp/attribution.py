@@ -542,6 +542,7 @@ SIGNUP_SOURCE_ANTIGRAVITY = "Antigravity"
 SIGNUP_SOURCE_GLAMA = "Glama"
 SIGNUP_SOURCE_MCP_SO = "MCP.so"
 SIGNUP_SOURCE_MCP_REGISTRY = "MCP Registry"
+# Not a valid ost-crm Signup Source option — never send; keep in detail only.
 SIGNUP_SOURCE_SMITHERY = "Smithery"
 # Kept for tests/docs; do not send this to CRM — omit so ost-crm can infer.
 SIGNUP_SOURCE_UNKNOWN = "Unknown"
@@ -618,8 +619,8 @@ def detect_directory_signup_source(
         or "mcp registry" in hay
     ):
         return SIGNUP_SOURCE_MCP_REGISTRY
-    if "smithery.ai" in hay or re.search(r"\bsmithery\b", hay):
-        return SIGNUP_SOURCE_SMITHERY
+    # Smithery is not a CRM Signup Source option — detect via
+    # ``attribution_mentions_smithery`` for signup_source_detail only.
     return None
 
 
@@ -638,11 +639,39 @@ def detect_client_signup_source(client_name: str | None) -> str | None:
         return SIGNUP_SOURCE_GLAMA
     if "mcp.so" in client or client in {"mcpso", "mcp-so"}:
         return SIGNUP_SOURCE_MCP_SO
-    if "smithery" in client:
-        return SIGNUP_SOURCE_SMITHERY
+    # Smithery client names are not a CRM Signup Source option.
     if "registry" in client and ("mcp" in client or "modelcontextprotocol" in client):
         return SIGNUP_SOURCE_MCP_REGISTRY
     return None
+
+
+def attribution_mentions_smithery(
+    *,
+    client_name: str | None = None,
+    referrer: str | None = None,
+    landing_page: str | None = None,
+    page: str | None = None,
+    utm_source: str | None = None,
+    utm_medium: str | None = None,
+    utm_campaign: str | None = None,
+    attribution: LeadAttribution | None = None,
+) -> bool:
+    """True when Smithery appears in referrer/UTM/client hints (detail only)."""
+    client = sanitize_text(client_name or "", max_len=MAX_CLIENT_NAME_LEN).lower()
+    if attribution is not None and not client:
+        client = sanitize_text(attribution.client_name, max_len=MAX_CLIENT_NAME_LEN).lower()
+    if "smithery" in client:
+        return True
+    hay = _attribution_haystack(
+        referrer=referrer,
+        landing_page=landing_page,
+        page=page,
+        utm_source=utm_source,
+        utm_medium=utm_medium,
+        utm_campaign=utm_campaign,
+        attribution=attribution,
+    )
+    return "smithery.ai" in hay or bool(re.search(r"\bsmithery\b", hay))
 
 
 def signup_source_for_lead(
@@ -660,8 +689,10 @@ def signup_source_for_lead(
     """Map lead hints onto ost-crm Signup Source labels.
 
     Directory referrers/UTMs win over lead_source defaults so a website-key
-    signup referred by Glama/MCP.so/etc. keeps the directory label. Returns
-    ``None`` when unknown so callers can omit the field and let ost-crm infer.
+    signup referred by Glama/MCP.so/etc. keeps the directory label. Smithery is
+    never returned (CRM rejects it); fall through to client detection or omit.
+    Returns ``None`` when unknown so callers can omit the field and let ost-crm
+    infer.
     """
     directory = detect_directory_signup_source(
         referrer=referrer,
@@ -672,16 +703,42 @@ def signup_source_for_lead(
         utm_campaign=utm_campaign,
         attribution=attribution,
     )
-    if directory:
+    if directory and directory != SIGNUP_SOURCE_SMITHERY:
         return directory
 
     ls = sanitize_text(lead_source or "", max_len=64).lower()
+    # When the only directory signal is Smithery, prefer client labels over
+    # lead_source defaults so Claude/ChatGPT are not overridden by an invalid
+    # Smithery Signup Source.
+    if attribution_mentions_smithery(
+        client_name=client_name,
+        referrer=referrer,
+        landing_page=landing_page,
+        page=page,
+        utm_source=utm_source,
+        utm_medium=utm_medium,
+        utm_campaign=utm_campaign,
+        attribution=attribution,
+    ):
+        client = detect_client_signup_source(client_name)
+        if client and client != SIGNUP_SOURCE_SMITHERY:
+            return client
+        # No usable client label — omit rather than send Smithery/Unknown.
+        if ls in {LEAD_SOURCE_PYPI_LOCAL_CLI, LEAD_SOURCE_PYPI_HOSTED_BRIDGE}:
+            return SIGNUP_SOURCE_PYPI
+        if ls == LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY:
+            return SIGNUP_SOURCE_LANDING_AWS
+        return None
+
     if ls in {LEAD_SOURCE_PYPI_LOCAL_CLI, LEAD_SOURCE_PYPI_HOSTED_BRIDGE}:
         return SIGNUP_SOURCE_PYPI
     if ls == LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY:
         return SIGNUP_SOURCE_LANDING_AWS
 
-    return detect_client_signup_source(client_name)
+    client = detect_client_signup_source(client_name)
+    if client == SIGNUP_SOURCE_SMITHERY:
+        return None
+    return client
 
 
 def signup_source_detail_for_path(
@@ -744,9 +801,17 @@ def crm_attribution_fields(
         )
     else:
         signup = sanitize_text(signup_source, max_len=64) or None
-    if omit_signup_source_when_unknown and signup == SIGNUP_SOURCE_UNKNOWN:
+    # Never send Unknown or Smithery — CRM rejects Smithery as a single-select.
+    if omit_signup_source_when_unknown and signup in {
+        SIGNUP_SOURCE_UNKNOWN,
+        SIGNUP_SOURCE_SMITHERY,
+    }:
         signup = None
     detail = sanitize_text(signup_source_detail or "", max_len=MAX_SIGNUP_SOURCE_DETAIL_LEN)
+    if attribution_mentions_smithery(client_name=cname or None, attribution=attribution):
+        if "smithery" not in detail.lower():
+            detail = f"{detail};smithery" if detail else "smithery"
+        detail = sanitize_text(detail, max_len=MAX_SIGNUP_SOURCE_DETAIL_LEN)
     fields: dict[str, Any] = {
         "lead_source": lead_source,
         "email_type": email_type,
