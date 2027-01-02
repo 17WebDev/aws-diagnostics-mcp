@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- Glama / empty-env stdio startup: the Docker image no longer bakes
+  `MCP_TRANSPORT=streamable-http` / `MCP_REMOTE_MODE=1` into ENV (those forced
+  HTTP mode and crashed without `MCP_KEY_SECRET`). Default image CMD is stdio.
+  ENV-only HTTP without a signing secret falls back to stdio so `tools/list`
+  works with no AWS credentials.
+
 ## 0.2.5
 
 CRM-owned marketing enrollment, clearer sign-in copy, and mode-aware instructions.

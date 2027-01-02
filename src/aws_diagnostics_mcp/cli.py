@@ -47,6 +47,8 @@ class CliConfig:
     port: int
     local: bool
     transport: str
+    # True when ``--transport`` was on argv (not inferred from MCP_TRANSPORT).
+    transport_explicit: bool = False
     email: str | None = None
     company: str | None = None
     since: str | None = None
@@ -206,6 +208,7 @@ def parse_args(
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     command = getattr(args, "command", None)
+    transport_explicit = args.transport is not None
     transport = args.transport
     if transport is None:
         transport = str(env.get(TRANSPORT_ENV, "stdio")).strip() or "stdio"
@@ -237,6 +240,7 @@ def parse_args(
         port=port,
         local=local,
         transport=transport,
+        transport_explicit=transport_explicit,
         email=(str(email).strip() if email else None) or None,
         company=(str(company).strip() if company else None) or None,
         since=(str(since).strip() if since else None) or None,

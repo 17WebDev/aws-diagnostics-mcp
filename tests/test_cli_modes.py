@@ -62,11 +62,13 @@ def test_streamable_http_transport_flag_selects_http_server():
     cfg = parse_args(["--transport", "streamable-http"], environ={})
     assert cfg.mode == RunMode.HTTP_SERVER
     assert cfg.transport == "streamable-http"
+    assert cfg.transport_explicit is True
 
 
 def test_mcp_transport_env_selects_http_server():
     cfg = parse_args([], environ={TRANSPORT_ENV: "streamable-http"})
     assert cfg.mode == RunMode.HTTP_SERVER
+    assert cfg.transport_explicit is False
 
 
 def test_http_server_mode_wins_over_local_flag():
@@ -158,9 +160,13 @@ def test_main_dispatches_http_server_for_render():
     local.assert_not_called()
 
 
-def test_main_http_server_from_env(monkeypatch: pytest.MonkeyPatch):
+def test_main_http_server_from_env_with_signing_secret(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Hosted Docker/App Runner: ENV transport + MCP_KEY_SECRET → HTTP."""
     monkeypatch.setenv(TRANSPORT_ENV, "streamable-http")
     monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.setenv("MCP_KEY_SECRET", "unit-test-signing-secret")
     monkeypatch.setenv("PORT", "10000")
     with patch.object(server_mod, "_run_hosted_bridge") as bridge:
         with patch.object(server_mod, "_run_local_stdio") as local:
@@ -168,6 +174,22 @@ def test_main_http_server_from_env(monkeypatch: pytest.MonkeyPatch):
                 server_mod.main([])
     http.assert_called_once_with(host="0.0.0.0", port=10000)
     bridge.assert_not_called()
+    local.assert_not_called()
+
+
+def test_main_env_http_without_secret_falls_back_to_stdio(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Glama inherits Dockerfile ENV but has no MCP_KEY_SECRET — use stdio."""
+    monkeypatch.setenv(TRANSPORT_ENV, "streamable-http")
+    monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.delenv("MCP_KEY_SECRET", raising=False)
+    with patch.object(server_mod, "_run_hosted_bridge") as bridge:
+        with patch.object(server_mod, "_run_local_stdio") as local:
+            with patch.object(server_mod, "_run_http_server") as http:
+                server_mod.main([])
+    bridge.assert_called_once_with(DEFAULT_REMOTE_URL)
+    http.assert_not_called()
     local.assert_not_called()
 
 
