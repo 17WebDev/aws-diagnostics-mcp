@@ -745,8 +745,8 @@ def test_default_mode_still_hosted_bridge() -> None:
     assert cfg.mode == RunMode.HOSTED_BRIDGE
 
 
-def test_version_is_023() -> None:
-    assert __version__ == "0.2.4"
+def test_version_is_025() -> None:
+    assert __version__ == "0.2.5"
 
 
 # --- wheel secrets -----------------------------------------------------------
