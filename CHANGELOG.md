@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.2.5
+
+CRM-owned marketing enrollment, clearer sign-in copy, and mode-aware instructions.
+
+### Changed
+
+- The CRM is now the single writer to Instantly. The server no longer enrolls
+  leads directly and sends signup attribution and AWS Marketplace marketing
+  opt-in to the CRM instead (#39).
+- Hosted OAuth sign-in copy now matches Codebase Diagnostics: the field label
+  is "Email" and the subtitle says "Free. Takes 10 seconds." (#41).
+- MCP server instructions depend on the mode. Hosted sessions go straight to
+  the tools, unregistered local sessions are asked to register first, and
+  registered local sessions are no longer prompted (#42).
+
+### Fixed
+
+- The compatibility retry for older `/api/cli-leads` servers matches whole
+  field names, so `name` is kept when `client_name` is rejected (#40).
+
 ## 0.2.4
 
 Durable funnel storage and hosted-bridge scan timeouts.
