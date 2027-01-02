@@ -101,26 +101,19 @@ def _privacy_env(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setenv("AWS_DIAGNOSTICS_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("AWS_DIAGNOSTICS_CLI_LEADS_URL", "https://127.0.0.1:9/cli-leads")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
-    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
-    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
 
-    # Never hit live CRM / Instantly / AWS.
+    # Never hit live CRM / AWS.
     async def fake_http_post_json_async(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
-        assert str(url).startswith("https://127.0.0.1") or "instantly" in str(url).lower() or str(
+        assert str(url).startswith("https://127.0.0.1") or str(
             url
         ).startswith(DUMMY_CRM_URL)
-        if "instantly" in str(url).lower():
-            return 200, b'{"id":"inst-1"}'
-        return 200, b'{"ok":true,"lead_id":"L-PRIVACY"}'
+        return 200, b'{"ok":true}'
 
     def fake_http_post_json(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
-        assert str(url).startswith("https://127.0.0.1") or "instantly" in str(url).lower() or str(
+        assert str(url).startswith("https://127.0.0.1") or str(
             url
         ).startswith(DUMMY_CRM_URL)
-        if "instantly" in str(url).lower():
-            return 200, b'{"id":"inst-1"}'
-        return 200, b'{"ok":true,"lead_id":"L-PRIVACY"}'
-
+        return 200, b'{"ok":true}'
     monkeypatch.setattr(keys, "http_post_json_async", fake_http_post_json_async)
     monkeypatch.setattr(keys, "http_post_json", fake_http_post_json)
     monkeypatch.setattr(oauth, "http_post_json_async", fake_http_post_json_async)

@@ -422,7 +422,7 @@ def lead_payload(company: str, email: str, name: str | None = None) -> dict[str,
 
 
 def send_lead(company: str, email: str, webhook_url: str | None = None) -> dict[str, Any]:
-    """Forward an opted-in report lead to the CRM. Never enrolls Instantly."""
+    """Forward an opted-in report lead to the CRM (Instantly is owned by ost-crm)."""
     from ..security import is_disposable_email, should_forward_lead_webhook
 
     url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL

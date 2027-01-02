@@ -197,8 +197,8 @@ def is_work_email(email: str) -> bool:
 def validate_signup(email: str | None, company: str | None) -> str | None:
     """Return an error message, or None if valid.
 
-    Personal emails are accepted (forwarded to CRM, never Instantly). Disposable
-    addresses are rejected.
+    Personal emails are accepted (forwarded to CRM). Disposable addresses are
+    rejected. Instantly enrollment is owned by ost-crm, not this server.
     """
     email = (email or "").strip()
     company = (company or "").strip()
@@ -260,7 +260,7 @@ def issue_key(
     lead_forwarded = False
     forward_error: str | None = None
     if forward and not qa and should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
-        # CRM accepts personal + work; Instantly is not used on this path.
+        # CRM accepts personal + work; Instantly enrollment is owned by ost-crm.
         fwd = forward_lead(email=email, company=company, page=page)
         lead_forwarded = bool(fwd.get("sent"))
         if not lead_forwarded:

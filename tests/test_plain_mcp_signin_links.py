@@ -37,8 +37,6 @@ def _env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_ACCEPT_QUERY_KEYS", raising=False)
-    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
-    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     keys.reset_for_tests()
     oauth.reset_oauth_state_for_tests()
     aws_marketplace.reset_for_tests()
@@ -195,11 +193,7 @@ def test_marketplace_success_page_uses_plain_mcp_url(monkeypatch: pytest.MonkeyP
     async def fake_lead(**kwargs):
         return {"sent": True, "status": 200}
 
-    async def fake_instantly(**kwargs):
-        return {"sent": False, "skipped": True, "reason": "outreach_opt_in_false"}
-
     monkeypatch.setattr(aws_marketplace, "forward_marketplace_lead_async", fake_lead)
-    monkeypatch.setattr(aws_marketplace, "forward_marketplace_instantly_async", fake_instantly)
 
     resolve = asyncio.run(
         aws_marketplace_fulfillment(
@@ -315,11 +309,7 @@ def test_authorize_post_still_delivers_lead(monkeypatch: pytest.MonkeyPatch) -> 
         )
         return {"sent": True, "status": 200}
 
-    async def fake_instantly(*a, **k):
-        return {"sent": False, "skipped": True, "reason": "credentials_unset"}
-
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", fake_lead)
-    monkeypatch.setattr(oauth, "forward_instantly_lead_async", fake_instantly)
 
     reg = _register_client()
     challenge = oauth.pkce_challenge_s256(secrets.token_urlsafe(64))

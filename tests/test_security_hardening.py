@@ -42,8 +42,6 @@ def _hardening_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
     monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/dummy-crm")
-    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
-    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     oauth.reset_oauth_state_for_tests()
     keys.reset_for_tests()
     state.reset_sessions_for_tests()
@@ -258,7 +256,6 @@ def test_authorize_csrf_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
         return {"sent": False, "skipped": True, "reason": "test"}
 
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", skip)
-    monkeypatch.setattr(oauth, "forward_instantly_lead_async", skip)
     reg = _register_client()
     _, challenge = _pkce_pair()
     form = (
@@ -289,7 +286,6 @@ def test_authorize_honeypot_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
         return {"sent": False, "skipped": True, "reason": "test"}
 
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", skip)
-    monkeypatch.setattr(oauth, "forward_instantly_lead_async", skip)
     reg = _register_client()
     _, challenge = _pkce_pair()
     _, headers, csrf_field = _csrf()
@@ -322,7 +318,6 @@ def test_authorize_disposable_email_rejected(monkeypatch: pytest.MonkeyPatch) ->
         raise AssertionError("webhooks must not run for disposable email")
 
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", boom)
-    monkeypatch.setattr(oauth, "forward_instantly_lead_async", boom)
     reg = _register_client()
     _, challenge = _pkce_pair()
     _, headers, csrf_field = _csrf()
@@ -349,10 +344,8 @@ def test_authorize_disposable_email_rejected(monkeypatch: pytest.MonkeyPatch) ->
     assert b"Disposable" in resp.body
 
 
-def test_authorize_personal_email_forwards_crm_skips_instantly(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    results: list[dict] = []
+def test_authorize_personal_email_forwards_crm(monkeypatch: pytest.MonkeyPatch) -> None:
+    results: list = []
 
     def fake_crm_http(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
         return 200, b'{"ok":true}'
@@ -361,19 +354,11 @@ def test_authorize_personal_email_forwards_crm_skips_instantly(
         email: str, company: str, webhook_url: str | None = None, *, attribution=None
     ):  # noqa: ARG001
         out = oauth.forward_oauth_lead(email, company, attribution=attribution)
-        results.append(("crm", out))
-        return out
-
-    async def instantly(email: str, company: str):
-        out = oauth.forward_instantly_lead(email, company)
-        results.append(("instantly", out))
+        results.append(out)
         return out
 
     monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", fake_crm_http)
-    monkeypatch.setenv("INSTANTLY_API_KEY", "k")
-    monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "c")
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", crm)
-    monkeypatch.setattr(oauth, "forward_instantly_lead_async", instantly)
 
     reg = _register_client()
     _, challenge = _pkce_pair()
@@ -398,12 +383,10 @@ def test_authorize_personal_email_forwards_crm_skips_instantly(
         )
     )
     assert resp.status_code == 302, resp.body
-    assert len(results) == 2
-    crm_result = next(r for kind, r in results if kind == "crm")
-    instantly_result = next(r for kind, r in results if kind == "instantly")
-    assert crm_result.get("sent") is True
-    assert instantly_result.get("skipped") is True
-    assert instantly_result.get("reason") == "unverified_or_non_work_email"
+    assert len(results) == 1
+    assert results[0].get("sent") is True
+    assert results[0].get("payload", {}).get("product") == "aws-diagnostics"
+    assert results[0].get("payload", {}).get("signup_source")
 
 
 def test_authorize_rate_limit_429(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -415,7 +398,6 @@ def test_authorize_rate_limit_429(monkeypatch: pytest.MonkeyPatch) -> None:
         return {"sent": False, "skipped": True, "reason": "test"}
 
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", skip)
-    monkeypatch.setattr(oauth, "forward_instantly_lead_async", skip)
 
     reg = _register_client()
     _, challenge = _pkce_pair()
@@ -503,11 +485,11 @@ def test_forward_oauth_lead_uses_short_timeout(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", fake_post)
     result = oauth.forward_oauth_lead("ops@oneseventech.com", "OneSeven")
     assert result["sent"] is True
-    assert captured["timeout"] == oauth.INSTANTLY_REQUEST_TIMEOUT_SECONDS
+    assert captured["timeout"] == oauth.WEBHOOK_TIMEOUT_SECONDS
     assert captured["timeout"] <= 5.0
 
 
-def test_authorize_uses_async_forwards_not_threadpool(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_authorize_uses_async_crm_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[str] = []
 
     async def crm(
@@ -516,12 +498,7 @@ def test_authorize_uses_async_forwards_not_threadpool(monkeypatch: pytest.Monkey
         seen.append("crm-async")
         return {"sent": True, "status": 200}
 
-    async def instantly(email: str, company: str):  # noqa: ARG001
-        seen.append("instantly-async")
-        return {"sent": False, "skipped": True, "reason": "credentials_unset"}
-
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", crm)
-    monkeypatch.setattr(oauth, "forward_instantly_lead_async", instantly)
     reg = _register_client()
     _, challenge = _pkce_pair()
     _, headers, csrf_field = _csrf()
@@ -545,7 +522,7 @@ def test_authorize_uses_async_forwards_not_threadpool(monkeypatch: pytest.Monkey
         )
     )
     assert resp.status_code == 302
-    assert seen == ["crm-async", "instantly-async"]
+    assert seen == ["crm-async"]
 
 
 # --- Fix 4: body limits, LRU stores, pagination cap -------------------------

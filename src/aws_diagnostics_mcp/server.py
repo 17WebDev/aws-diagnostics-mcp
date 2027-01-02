@@ -1295,19 +1295,11 @@ async def aws_marketplace_fulfillment(request: Request) -> Response:
                 status_code=int(result.get("status") or 400),
             )
 
-        lead, instantly = await asyncio.gather(
-            aws_marketplace.forward_marketplace_lead_async(
-                email=email.strip(),
-                company=company.strip(),
-                customer=customer,
-                outreach_opt_in=outreach_opt_in,
-            ),
-            aws_marketplace.forward_marketplace_instantly_async(
-                email=email.strip(),
-                company=company.strip(),
-                customer=customer,
-                outreach_opt_in=outreach_opt_in,
-            ),
+        lead = await aws_marketplace.forward_marketplace_lead_async(
+            email=email.strip(),
+            company=company.strip(),
+            customer=customer,
+            outreach_opt_in=outreach_opt_in,
         )
         lead_forwarded = bool(lead.get("sent"))
         key = result.get("key")
@@ -1315,10 +1307,6 @@ async def aws_marketplace_fulfillment(request: Request) -> Response:
             keys.mark_lead_forwarded(key, lead_forwarded)
         if not lead.get("sent"):
             logger.info("marketplace_lead_not_sent reason=%s", lead.get("reason"))
-        if instantly.get("skipped"):
-            logger.info("marketplace_instantly_skipped reason=%s", instantly.get("reason"))
-        elif not instantly.get("sent"):
-            logger.info("marketplace_instantly_not_sent reason=%s", instantly.get("reason"))
 
         aws_marketplace.log_marketplace_event(
             {
@@ -1328,8 +1316,8 @@ async def aws_marketplace_fulfillment(request: Request) -> Response:
                 "outcome": "complete",
                 "email_domain_type": email_domain_type_for_log(email),
                 "outreach_opt_in": outreach_opt_in,
+                "marketing_opt_in": outreach_opt_in,
                 "lead_forwarded": lead_forwarded,
-                "instantly_sent": bool(instantly.get("sent")),
             }
         )
 
@@ -1634,17 +1622,10 @@ async def oauth_authorize(request: Request) -> Response:
         )
         return page(errors, status_code=status)
 
-    # Non-blocking CRM (personal+work) + Instantly (work only) forwards.
-    lead, instantly = await asyncio.gather(
-        oauth.forward_oauth_lead_async(email, company, attribution=attribution),
-        oauth.forward_instantly_lead_async(email, company),
-    )
+    # Non-blocking CRM lead forward (ost-crm owns Instantly enrollment).
+    lead = await oauth.forward_oauth_lead_async(email, company, attribution=attribution)
     if not lead.get("sent"):
         logger.info("oauth_lead_not_sent reason=%s", lead.get("reason"))
-    if instantly.get("skipped"):
-        logger.info("oauth_instantly_skipped reason=%s", instantly.get("reason"))
-    elif not instantly.get("sent"):
-        logger.info("oauth_instantly_not_sent reason=%s", instantly.get("reason"))
 
     auth = oauth.create_authorization_code(
         client_id=client_id,

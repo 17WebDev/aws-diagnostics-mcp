@@ -12,8 +12,6 @@ from aws_diagnostics_mcp import registration
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
-    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
-    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     # Tiny cap so hard-cap tests stay fast.
     monkeypatch.setattr(registration, "_CLI_IDEMPOTENCY_MAX", 5)
     monkeypatch.setattr(registration, "_CLI_IDEMPOTENCY_TTL_SECONDS", 24 * 60 * 60)

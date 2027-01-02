@@ -3,9 +3,10 @@
 Captures Referer, UTM params, landing page, OAuth client metadata, and
 User-Agent; sanitizes/length-caps values; formats CRM ``page`` / ``notes``.
 
-Also provides CRM signup attribution fields (``lead_source``, ``email_type``,
-``is_internal_test``, idempotency key) used across OAuth, email-for-key,
-CLI leads, and report opt-in.
+Also provides CRM signup attribution fields (``product``, ``source`` companions
+``lead_source`` / ``signup_source``, ``email_type``, ``is_internal_test``,
+idempotency key) used across OAuth, email-for-key, CLI leads, Marketplace,
+and report opt-in. Instantly enrollment is owned by ost-crm, not this server.
 """
 
 from __future__ import annotations
@@ -532,6 +533,35 @@ def detect_oauth_lead_source(
 CRM_PRODUCT = "aws-diagnostics"
 CRM_LEAD_CATEGORY = "lead_magnet"
 
+# ost-crm ALL Leads "Signup Source" single-select labels (closed set).
+SIGNUP_SOURCE_PYPI = "PyPI"
+SIGNUP_SOURCE_LANDING_AWS = "Landing page (AWS)"
+SIGNUP_SOURCE_CHATGPT = "ChatGPT/OpenAI"
+SIGNUP_SOURCE_CLAUDE = "Claude Directory"
+SIGNUP_SOURCE_ANTIGRAVITY = "Antigravity"
+SIGNUP_SOURCE_UNKNOWN = "Unknown"
+
+
+def signup_source_for_lead(
+    *,
+    lead_source: str | None = None,
+    client_name: str | None = None,
+) -> str:
+    """Map MCP lead_source / client hints onto ost-crm Signup Source labels."""
+    ls = sanitize_text(lead_source or "", max_len=64).lower()
+    if ls in {LEAD_SOURCE_PYPI_LOCAL_CLI, LEAD_SOURCE_PYPI_HOSTED_BRIDGE}:
+        return SIGNUP_SOURCE_PYPI
+    if ls == LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY:
+        return SIGNUP_SOURCE_LANDING_AWS
+    client = sanitize_text(client_name or "", max_len=MAX_CLIENT_NAME_LEN).lower()
+    if "chatgpt" in client or "openai" in client:
+        return SIGNUP_SOURCE_CHATGPT
+    if "claude" in client:
+        return SIGNUP_SOURCE_CLAUDE
+    if "antigravity" in client:
+        return SIGNUP_SOURCE_ANTIGRAVITY
+    return SIGNUP_SOURCE_UNKNOWN
+
 
 def crm_attribution_fields(
     *,
@@ -540,12 +570,23 @@ def crm_attribution_fields(
     is_personal_fn: Any,
     package_version: str | None = None,
     client_name: str | None = None,
+    signup_source: str | None = None,
 ) -> dict[str, Any]:
-    """Extra CRM JSON fields (additive; does not replace existing keys)."""
+    """Extra CRM JSON fields (additive; does not replace existing keys).
+
+    Always includes ``product``, ``lead_source``, and ``signup_source`` so
+    ost-crm can route MCP signups and enroll Instantly server-side.
+    """
     email_n = normalize_email_for_crm(email)
     email_type = email_type_for_address(email_n, is_personal_fn=is_personal_fn)
+    cname = sanitize_text(client_name, max_len=MAX_CLIENT_NAME_LEN) if client_name else ""
+    signup = sanitize_text(signup_source or "", max_len=64) or signup_source_for_lead(
+        lead_source=lead_source,
+        client_name=cname or None,
+    )
     fields: dict[str, Any] = {
         "lead_source": lead_source,
+        "signup_source": signup,
         "email_type": email_type,
         "idempotency_key": crm_idempotency_key(email_n, lead_source),
         "is_internal_test": is_internal_test_email(email_n),
@@ -555,7 +596,6 @@ def crm_attribution_fields(
     ver = sanitize_text(package_version, max_len=32) if package_version else ""
     if ver:
         fields["package_version"] = ver
-    cname = sanitize_text(client_name, max_len=MAX_CLIENT_NAME_LEN) if client_name else ""
     if cname:
         fields["client_name"] = cname
     return fields

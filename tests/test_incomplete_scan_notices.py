@@ -24,8 +24,6 @@ from aws_diagnostics_mcp.untrusted import UNTRUSTED_MARKER, sanitize_error_text
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
-    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
-    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     state.reset_sessions_for_tests()
     yield
     state.reset_sessions_for_tests()

@@ -332,12 +332,12 @@ def should_forward_lead_webhook(
     """Gate CRM lead webhooks: syntactically valid, non-disposable emails.
 
     Personal addresses are forwarded to the CRM (owner policy: every signup
-    reaches the CRM). Disposable / malformed addresses are never forwarded.
+    reaches the CRM; Instantly enrollment is owned by ost-crm). Disposable /
+    malformed addresses are never forwarded.
 
-    When ``require_work_email=True`` (Instantly / marketing only), also require
-    ``is_work_email_fn(email)``. Instantly callers must use
-    :func:`should_enroll_instantly` — personal emails must never enter
-    marketing sequences.
+    When ``require_work_email=True``, also require ``is_work_email_fn(email)``.
+    Kept for callers that still need a work-only gate; Instantly enrollment is
+    no longer performed by this server.
     """
     email = (email or "").strip().lower()
     if not _looks_like_email(email):
@@ -352,13 +352,6 @@ def should_forward_lead_webhook(
         except Exception:
             return False
     return True
-
-
-def should_enroll_instantly(email: str, *, is_work_email_fn: Any) -> bool:
-    """Gate Instantly / marketing enrollment: work emails only (never personal)."""
-    return should_forward_lead_webhook(
-        email, is_work_email_fn=is_work_email_fn, require_work_email=True
-    )
 
 
 # --- Async / sync HTTP POST (webhooks) --------------------------------------
