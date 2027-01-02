@@ -539,28 +539,177 @@ SIGNUP_SOURCE_LANDING_AWS = "Landing page (AWS)"
 SIGNUP_SOURCE_CHATGPT = "ChatGPT/OpenAI"
 SIGNUP_SOURCE_CLAUDE = "Claude Directory"
 SIGNUP_SOURCE_ANTIGRAVITY = "Antigravity"
+SIGNUP_SOURCE_GLAMA = "Glama"
+SIGNUP_SOURCE_MCP_SO = "MCP.so"
+SIGNUP_SOURCE_MCP_REGISTRY = "MCP Registry"
+SIGNUP_SOURCE_SMITHERY = "Smithery"
+# Kept for tests/docs; do not send this to CRM — omit so ost-crm can infer.
 SIGNUP_SOURCE_UNKNOWN = "Unknown"
 
+MAX_SIGNUP_SOURCE_DETAIL_LEN = 512
 
-def signup_source_for_lead(
+
+def _attribution_haystack(
     *,
-    lead_source: str | None = None,
-    client_name: str | None = None,
+    referrer: str | None = None,
+    landing_page: str | None = None,
+    page: str | None = None,
+    utm_source: str | None = None,
+    utm_medium: str | None = None,
+    utm_campaign: str | None = None,
+    attribution: LeadAttribution | None = None,
 ) -> str:
-    """Map MCP lead_source / client hints onto ost-crm Signup Source labels."""
-    ls = sanitize_text(lead_source or "", max_len=64).lower()
-    if ls in {LEAD_SOURCE_PYPI_LOCAL_CLI, LEAD_SOURCE_PYPI_HOSTED_BRIDGE}:
-        return SIGNUP_SOURCE_PYPI
-    if ls == LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY:
-        return SIGNUP_SOURCE_LANDING_AWS
+    """Lowercased URL/UTM haystack used for directory Signup Source detection."""
+    parts: list[str] = []
+    if attribution is not None:
+        parts.extend(
+            [
+                attribution.referrer,
+                attribution.landing_page,
+                attribution.page,
+                attribution.utm_source,
+                attribution.utm_medium,
+                attribution.utm_campaign,
+            ]
+        )
+    parts.extend(
+        [
+            referrer or "",
+            landing_page or "",
+            page or "",
+            utm_source or "",
+            utm_medium or "",
+            utm_campaign or "",
+        ]
+    )
+    return " ".join(sanitize_text(p, max_len=MAX_URL_LEN).lower() for p in parts if p)
+
+
+def detect_directory_signup_source(
+    *,
+    referrer: str | None = None,
+    landing_page: str | None = None,
+    page: str | None = None,
+    utm_source: str | None = None,
+    utm_medium: str | None = None,
+    utm_campaign: str | None = None,
+    attribution: LeadAttribution | None = None,
+) -> str | None:
+    """Detect MCP directory Signup Source labels from referrer / UTM hints."""
+    hay = _attribution_haystack(
+        referrer=referrer,
+        landing_page=landing_page,
+        page=page,
+        utm_source=utm_source,
+        utm_medium=utm_medium,
+        utm_campaign=utm_campaign,
+        attribution=attribution,
+    )
+    if not hay.strip():
+        return None
+    if "glama.ai" in hay or re.search(r"\bglama\b", hay):
+        return SIGNUP_SOURCE_GLAMA
+    if "mcp.so" in hay:
+        return SIGNUP_SOURCE_MCP_SO
+    if (
+        "registry.modelcontextprotocol.io" in hay
+        or "modelcontextprotocol.io" in hay
+        or "mcp-registry" in hay
+        or "mcp registry" in hay
+    ):
+        return SIGNUP_SOURCE_MCP_REGISTRY
+    if "smithery.ai" in hay or re.search(r"\bsmithery\b", hay):
+        return SIGNUP_SOURCE_SMITHERY
+    return None
+
+
+def detect_client_signup_source(client_name: str | None) -> str | None:
+    """Map OAuth / MCP client_name onto Signup Source labels."""
     client = sanitize_text(client_name or "", max_len=MAX_CLIENT_NAME_LEN).lower()
+    if not client:
+        return None
     if "chatgpt" in client or "openai" in client:
         return SIGNUP_SOURCE_CHATGPT
     if "claude" in client:
         return SIGNUP_SOURCE_CLAUDE
     if "antigravity" in client:
         return SIGNUP_SOURCE_ANTIGRAVITY
-    return SIGNUP_SOURCE_UNKNOWN
+    if "glama" in client:
+        return SIGNUP_SOURCE_GLAMA
+    if "mcp.so" in client or client in {"mcpso", "mcp-so"}:
+        return SIGNUP_SOURCE_MCP_SO
+    if "smithery" in client:
+        return SIGNUP_SOURCE_SMITHERY
+    if "registry" in client and ("mcp" in client or "modelcontextprotocol" in client):
+        return SIGNUP_SOURCE_MCP_REGISTRY
+    return None
+
+
+def signup_source_for_lead(
+    *,
+    lead_source: str | None = None,
+    client_name: str | None = None,
+    referrer: str | None = None,
+    landing_page: str | None = None,
+    page: str | None = None,
+    utm_source: str | None = None,
+    utm_medium: str | None = None,
+    utm_campaign: str | None = None,
+    attribution: LeadAttribution | None = None,
+) -> str | None:
+    """Map lead hints onto ost-crm Signup Source labels.
+
+    Directory referrers/UTMs win over lead_source defaults so a website-key
+    signup referred by Glama/MCP.so/etc. keeps the directory label. Returns
+    ``None`` when unknown so callers can omit the field and let ost-crm infer.
+    """
+    directory = detect_directory_signup_source(
+        referrer=referrer,
+        landing_page=landing_page,
+        page=page,
+        utm_source=utm_source,
+        utm_medium=utm_medium,
+        utm_campaign=utm_campaign,
+        attribution=attribution,
+    )
+    if directory:
+        return directory
+
+    ls = sanitize_text(lead_source or "", max_len=64).lower()
+    if ls in {LEAD_SOURCE_PYPI_LOCAL_CLI, LEAD_SOURCE_PYPI_HOSTED_BRIDGE}:
+        return SIGNUP_SOURCE_PYPI
+    if ls == LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY:
+        return SIGNUP_SOURCE_LANDING_AWS
+
+    return detect_client_signup_source(client_name)
+
+
+def signup_source_detail_for_path(
+    path: str,
+    *,
+    client_name: str | None = None,
+    runtime_mode: str | None = None,
+) -> str:
+    """Stable per-path CRM ``signup_source_detail`` value."""
+    path_n = sanitize_text(path, max_len=64).lower()
+    client = sanitize_text(client_name or "", max_len=MAX_CLIENT_NAME_LEN) or "unknown"
+    if path_n in {"hosted-oauth", "oauth"}:
+        return sanitize_text(f"hosted-oauth:{client}", max_len=MAX_SIGNUP_SOURCE_DETAIL_LEN)
+    if path_n in {"pypi-register", "pypi-cli", "cli"}:
+        mode = sanitize_text(runtime_mode or "", max_len=32).lower() or "unknown"
+        if mode not in {"local", "default"}:
+            mode = "unknown"
+        return sanitize_text(
+            f"pypi-register:{mode}:{client}",
+            max_len=MAX_SIGNUP_SOURCE_DETAIL_LEN,
+        )
+    if path_n in {"website-key", "website-email-for-key"}:
+        return "website-key"
+    if path_n in {"report-opt-in", "report"}:
+        return "report-opt-in"
+    if path_n in {"aws-marketplace", "marketplace"}:
+        return "aws-marketplace"
+    return sanitize_text(path_n or "unknown", max_len=MAX_SIGNUP_SOURCE_DETAIL_LEN)
 
 
 def crm_attribution_fields(
@@ -571,28 +720,47 @@ def crm_attribution_fields(
     package_version: str | None = None,
     client_name: str | None = None,
     signup_source: str | None = None,
+    signup_source_detail: str | None = None,
+    attribution: LeadAttribution | None = None,
+    omit_signup_source_when_unknown: bool = True,
 ) -> dict[str, Any]:
     """Extra CRM JSON fields (additive; does not replace existing keys).
 
-    Always includes ``product``, ``lead_source``, and ``signup_source`` so
-    ost-crm can route MCP signups and enroll Instantly server-side.
+    Always includes ``product`` and ``lead_source``. Includes ``signup_source``
+    only when it resolves to a known label (never sends ``Unknown``), so ost-crm
+    can still infer Glama / MCP.so / MCP Registry from referrer when we cannot.
+    Always includes ``signup_source_detail`` when provided.
     """
     email_n = normalize_email_for_crm(email)
     email_type = email_type_for_address(email_n, is_personal_fn=is_personal_fn)
     cname = sanitize_text(client_name, max_len=MAX_CLIENT_NAME_LEN) if client_name else ""
-    signup = sanitize_text(signup_source or "", max_len=64) or signup_source_for_lead(
-        lead_source=lead_source,
-        client_name=cname or None,
-    )
+    if attribution is not None and not cname:
+        cname = sanitize_text(attribution.client_name, max_len=MAX_CLIENT_NAME_LEN)
+    if signup_source is None:
+        signup = signup_source_for_lead(
+            lead_source=lead_source,
+            client_name=cname or None,
+            attribution=attribution,
+        )
+    else:
+        signup = sanitize_text(signup_source, max_len=64) or None
+    if omit_signup_source_when_unknown and signup == SIGNUP_SOURCE_UNKNOWN:
+        signup = None
+    detail = sanitize_text(signup_source_detail or "", max_len=MAX_SIGNUP_SOURCE_DETAIL_LEN)
     fields: dict[str, Any] = {
         "lead_source": lead_source,
-        "signup_source": signup,
         "email_type": email_type,
         "idempotency_key": crm_idempotency_key(email_n, lead_source),
         "is_internal_test": is_internal_test_email(email_n),
         "product": CRM_PRODUCT,
         "lead_category": CRM_LEAD_CATEGORY,
     }
+    if signup:
+        fields["signup_source"] = signup
+    if detail:
+        fields["signup_source_detail"] = detail
+    if attribution is not None and attribution.referrer:
+        fields.setdefault("referrer", attribution.referrer)
     ver = sanitize_text(package_version, max_len=32) if package_version else ""
     if ver:
         fields["package_version"] = ver

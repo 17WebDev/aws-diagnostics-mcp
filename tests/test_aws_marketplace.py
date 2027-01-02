@@ -372,12 +372,31 @@ def test_onboarding_issues_mcp_url_and_forwards_lead(
     )
     assert payload["source"] == "aws_marketplace"
     assert payload["product"] == "aws-diagnostics"
-    assert payload["signup_source"] == "Unknown"
+    assert "signup_source" not in payload
+    assert payload["signup_source_detail"] == "aws-marketplace"
+    assert payload["is_internal_test"] is False
     assert payload["CustomerIdentifier"] == "cust-abc"
     assert payload["CustomerAWSAccountId"] == "123456789012"
     assert payload["ProductCode"] == "prod-xyz"
     assert payload["outreach_opt_in"] is False
     assert payload["marketing_opt_in"] is False
+
+
+def test_marketplace_lead_marks_internal_test_email() -> None:
+    customer = aws_marketplace.MarketplaceCustomer(
+        customer_identifier="cust-1",
+        customer_aws_account_id="111122223333",
+        product_code="prod-1",
+    )
+    payload = aws_marketplace.marketplace_lead_payload(
+        email="ops@oneseventech.com",
+        company="OneSeven",
+        customer=customer,
+        outreach_opt_in=False,
+    )
+    assert payload["is_internal_test"] is True
+    assert payload["signup_source_detail"] == "aws-marketplace"
+    assert "signup_source" not in payload
 
 
 def test_outreach_opt_in_true_sets_marketing_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -425,7 +444,9 @@ def test_outreach_opt_in_true_sets_marketing_opt_in(monkeypatch: pytest.MonkeyPa
     assert payload["marketing_opt_in"] is True
     assert payload["outreach_opt_in"] is True
     assert payload["product"] == "aws-diagnostics"
-    assert payload["signup_source"] == "Unknown"
+    assert "signup_source" not in payload
+    assert payload["signup_source_detail"] == "aws-marketplace"
+    assert "is_internal_test" in payload
     assert payload["source"] == "aws_marketplace"
 
 
@@ -640,7 +661,9 @@ def test_forward_marketplace_lead_payload_uses_async_webhook(
     assert result["sent"] is True
     assert captured["payload"]["source"] == "aws_marketplace"
     assert captured["payload"]["product"] == "aws-diagnostics"
-    assert captured["payload"]["signup_source"] == "Unknown"
+    assert "signup_source" not in captured["payload"]
+    assert captured["payload"]["signup_source_detail"] == "aws-marketplace"
+    assert "is_internal_test" in captured["payload"]
     assert captured["payload"]["CustomerIdentifier"] == "cust-1"
     assert captured["payload"]["CustomerAWSAccountId"] == "111122223333"
     assert captured["payload"]["ProductCode"] == "prod-1"

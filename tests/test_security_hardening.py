@@ -386,7 +386,9 @@ def test_authorize_personal_email_forwards_crm(monkeypatch: pytest.MonkeyPatch) 
     assert len(results) == 1
     assert results[0].get("sent") is True
     assert results[0].get("payload", {}).get("product") == "aws-diagnostics"
-    assert results[0].get("payload", {}).get("signup_source")
+    assert results[0].get("payload", {}).get("signup_source_detail", "").startswith(
+        "hosted-oauth:"
+    )
 
 
 def test_authorize_rate_limit_429(monkeypatch: pytest.MonkeyPatch) -> None:

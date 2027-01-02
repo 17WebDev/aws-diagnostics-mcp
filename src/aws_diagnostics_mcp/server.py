@@ -538,6 +538,9 @@ def register(
     company: str,
     name: str | None = None,
     role: str | None = None,
+    *,
+    client_name: str | None = None,
+    runtime_mode: str | None = None,
 ) -> dict[str, Any]:
     """Register email + company so diagnostic tools can run.
 
@@ -559,7 +562,13 @@ def register(
             "privacy_url": register_first_tool_result()["privacy_url"],
             "product_url": register_first_tool_result()["product_url"],
         }
-    result = submit_lead(email=email, company=company, name=name)
+    result = submit_lead(
+        email=email,
+        company=company,
+        name=name,
+        client_name=client_name,
+        runtime_mode=runtime_mode,
+    )
     status = str(result.get("status") or "")
     if status == "registered":
         log_funnel_event("register_success", path="register_tool", status=status)
@@ -618,8 +627,18 @@ async def register_tool(
     Call this before connect_and_inventory or any other tool. Ask the user in
     chat for their work or personal email and company name when needed.
     """
-    del ctx
     from mcp.types import TextContent
+
+    client_name: str | None = None
+    try:
+        params = getattr(getattr(ctx, "session", None), "client_params", None)
+        info = getattr(params, "clientInfo", None) if params is not None else None
+        raw_name = getattr(info, "name", None) if info is not None else None
+        if isinstance(raw_name, str) and raw_name.strip():
+            client_name = raw_name.strip()[:128]
+    except Exception:
+        client_name = None
+    runtime_mode = registration.runtime_mode_label()
 
     # Hosted HTTP authenticates via OAuth; do not write CLI registration state
     # into the shared server config directory.
@@ -638,7 +657,14 @@ async def register_tool(
             isError=True,
         )
     raw = await anyio.to_thread.run_sync(
-        lambda: register(email=email, company=company, name=name, role=role)
+        lambda: register(
+            email=email,
+            company=company,
+            name=name,
+            role=role,
+            client_name=client_name,
+            runtime_mode=runtime_mode,
+        )
     )
 
     text = str(raw.get("message") or raw.get("error") or json.dumps(raw))
@@ -743,9 +769,10 @@ async def api_cli_leads(request: Request) -> Response:
     """Public PyPI CLI registration endpoint (no secrets in the package).
 
     Accepts email, company, optional name, package_version, source=``pypi-cli``,
-    and idempotency_key. Forwards to the CRM webhook tagged ``pypi-cli``. Does
-    **not** enroll Instantly / marketing email by default. Does **not** issue
-    hosted MCP access tokens (unverified emails must use OAuth for ``/mcp``).
+    idempotency_key, and optional ``client_name`` / ``runtime_mode``. Forwards
+    to the CRM webhook tagged ``pypi-cli`` (Instantly enrollment is owned by
+    ost-crm). Does **not** issue hosted MCP access tokens (unverified emails
+    must use OAuth for ``/mcp``).
 
     Returns 200 only when the CRM confirms acceptance. CRM failures return a
     retryable 503 (never cached as success).
@@ -852,7 +879,6 @@ async def api_cli_leads(request: Request) -> Response:
             "ok": True,
             "source": registration.LEAD_SOURCE,
             "crm_sent": True,
-            "instantly_enrolled": False,
         }
         idempotency_complete(key, fingerprint, dict(result))
         return JSONResponse(result, status_code=200)

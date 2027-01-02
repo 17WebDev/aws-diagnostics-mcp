@@ -42,6 +42,7 @@ from .attribution import (
     detect_oauth_lead_source,
     merge_crm_attribution,
     merge_notes,
+    signup_source_detail_for_path,
 )
 from .privacy_log import (
     allowlisted_attr_host,
@@ -850,6 +851,11 @@ def oauth_lead_payload(
             is_personal_fn=lambda value: email_domain_type(value) == EMAIL_DOMAIN_PERSONAL,
             package_version=__version__,
             client_name=client_name or None,
+            attribution=attribution,
+            signup_source_detail=signup_source_detail_for_path(
+                "hosted-oauth",
+                client_name=client_name or None,
+            ),
         ),
     )
 

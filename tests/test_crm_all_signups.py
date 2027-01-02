@@ -217,6 +217,7 @@ def test_oauth_personal_email_forwards_crm_with_signup_source(
     assert body["lead_category"] == attr.CRM_LEAD_CATEGORY
     assert body["source"] == "AWS Diagnostics MCP"
     assert body["signup_source"] == attr.SIGNUP_SOURCE_CLAUDE
+    assert body["signup_source_detail"] == "hosted-oauth:Claude Desktop"
     assert body.get("client_name") == "Claude Desktop"
 
 
@@ -255,6 +256,7 @@ def test_oauth_hosted_bridge_client_sets_lead_source(monkeypatch: pytest.MonkeyP
     assert resp.status_code == 302
     assert captured["body"]["lead_source"] == attr.LEAD_SOURCE_PYPI_HOSTED_BRIDGE
     assert captured["body"]["signup_source"] == attr.SIGNUP_SOURCE_PYPI
+    assert captured["body"]["signup_source_detail"].startswith("hosted-oauth:")
     assert captured["body"]["product"] == attr.CRM_PRODUCT
     assert captured["body"]["email_type"] == "work"
     assert captured["body"]["is_internal_test"] is False
@@ -344,6 +346,7 @@ def test_keys_personal_email_forwards_crm(keys_client: TestClient, monkeypatch: 
     assert body["product"] == attr.CRM_PRODUCT
     assert body["lead_category"] == attr.CRM_LEAD_CATEGORY
     assert body["signup_source"] == attr.SIGNUP_SOURCE_LANDING_AWS
+    assert body["signup_source_detail"] == "website-key"
     assert body["is_internal_test"] is False
 
 
@@ -406,6 +409,8 @@ def test_cli_lead_crm_payload_personal_and_work() -> None:
             "package_version": "0.2.0",
             "source": "pypi-cli",
             "idempotency_key": "cli-personal-1",
+            "client_name": "claude-ai",
+            "runtime_mode": "local",
         }
     )
     assert personal["source"] == "pypi-cli"
@@ -416,6 +421,7 @@ def test_cli_lead_crm_payload_personal_and_work() -> None:
     assert personal["product"] == attr.CRM_PRODUCT
     assert personal["lead_category"] == attr.CRM_LEAD_CATEGORY
     assert personal["signup_source"] == attr.SIGNUP_SOURCE_PYPI
+    assert personal["signup_source_detail"] == "pypi-register:local:claude-ai"
     assert personal["is_internal_test"] is False
 
     internal = registration.crm_payload_for_cli_lead(
@@ -430,6 +436,7 @@ def test_cli_lead_crm_payload_personal_and_work() -> None:
     assert internal["email_type"] == "work"
     assert internal["is_internal_test"] is True
     assert internal["lead_source"] == attr.LEAD_SOURCE_PYPI_LOCAL_CLI
+    assert internal["signup_source_detail"].startswith("pypi-register:")
 
 
 def test_cli_leads_endpoint_forwards_personal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -459,7 +466,6 @@ def test_cli_leads_endpoint_forwards_personal(monkeypatch: pytest.MonkeyPatch) -
             },
         )
     assert resp.status_code == 200
-    assert resp.json()["instantly_enrolled"] is False
     assert posts[0]["lead_source"] == attr.LEAD_SOURCE_PYPI_LOCAL_CLI
     assert posts[0]["email_type"] == "personal"
 
@@ -504,7 +510,8 @@ def test_report_opt_in_personal_and_work(monkeypatch: pytest.MonkeyPatch) -> Non
     assert captured[0]["source"] == "AWS Diagnostics MCP"
     assert captured[0]["product"] == attr.CRM_PRODUCT
     assert captured[0]["lead_category"] == attr.CRM_LEAD_CATEGORY
-    assert captured[0]["signup_source"] == attr.SIGNUP_SOURCE_UNKNOWN
+    assert "signup_source" not in captured[0]
+    assert captured[0]["signup_source_detail"] == "report-opt-in"
 
     work = report_mod.send_lead("Acme", "ops@acme.io")
     assert work["sent"] is True

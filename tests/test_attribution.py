@@ -366,10 +366,37 @@ def test_email_key_lead_payload_exact_shape_with_attribution() -> None:
     assert payload["email_type"] == "work"
     assert payload["product"] == attr.CRM_PRODUCT
     assert payload["signup_source"] == attr.SIGNUP_SOURCE_LANDING_AWS
+    assert payload["signup_source_detail"] == "website-key"
     assert "idempotency_key" in payload
     assert "is_internal_test" in payload
-    for required in ("email", "company", "source", "page", "notes", "product", "signup_source"):
+    for required in (
+        "email",
+        "company",
+        "source",
+        "page",
+        "notes",
+        "product",
+        "signup_source",
+        "signup_source_detail",
+    ):
         assert required in payload
+
+
+def test_email_key_directory_referrer_keeps_directory_signup_source() -> None:
+    lead = attr.LeadAttribution(
+        referrer="https://glama.ai/mcp/servers/aws-diagnostics",
+        landing_page="https://www.oneseventech.com/mcp/aws-diagnostics",
+        page="/mcp/aws-diagnostics",
+    )
+    payload = keys.email_key_lead_payload(
+        email="eng@acme.io",
+        company="Acme",
+        page="/mcp/aws-diagnostics",
+        attribution=lead,
+    )
+    assert payload["signup_source"] == attr.SIGNUP_SOURCE_GLAMA
+    assert payload["signup_source_detail"] == "website-key"
+    assert payload["referrer"] == "https://glama.ai/mcp/servers/aws-diagnostics"
 
 
 def test_email_key_forward_lead_posts_exact_payload(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -625,6 +652,7 @@ def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
         "product",
         "lead_category",
         "signup_source",
+        "signup_source_detail",
     ):
         assert required in payload
     assert payload["lead_source"] == attr.LEAD_SOURCE_HOSTED_OAUTH
@@ -634,6 +662,7 @@ def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
     assert payload["product"] == attr.CRM_PRODUCT
     assert payload["lead_category"] == attr.CRM_LEAD_CATEGORY
     assert payload["signup_source"] == attr.SIGNUP_SOURCE_CLAUDE
+    assert payload["signup_source_detail"] == "hosted-oauth:Claude Code"
 
 
 def test_signup_source_for_lead_mapping() -> None:
@@ -657,10 +686,62 @@ def test_signup_source_for_lead_mapping() -> None:
         )
         == attr.SIGNUP_SOURCE_CHATGPT
     )
+    assert attr.signup_source_for_lead(lead_source=attr.LEAD_SOURCE_REPORT_OPT_IN) is None
+    # Directory referrer wins over website-key landing default.
     assert (
-        attr.signup_source_for_lead(lead_source=attr.LEAD_SOURCE_REPORT_OPT_IN)
-        == attr.SIGNUP_SOURCE_UNKNOWN
+        attr.signup_source_for_lead(
+            lead_source=attr.LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY,
+            referrer="https://glama.ai/mcp/servers/aws-diagnostics",
+        )
+        == attr.SIGNUP_SOURCE_GLAMA
     )
+    assert (
+        attr.signup_source_for_lead(
+            lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH,
+            referrer="https://mcp.so/server/aws-diagnostics",
+            client_name="Claude Desktop",
+        )
+        == attr.SIGNUP_SOURCE_MCP_SO
+    )
+    assert (
+        attr.signup_source_for_lead(
+            utm_source="mcp-registry",
+            referrer="https://registry.modelcontextprotocol.io/servers/aws",
+        )
+        == attr.SIGNUP_SOURCE_MCP_REGISTRY
+    )
+    assert (
+        attr.signup_source_for_lead(referrer="https://smithery.ai/server/aws-diagnostics")
+        == attr.SIGNUP_SOURCE_SMITHERY
+    )
+
+
+def test_signup_source_detail_paths() -> None:
+    assert (
+        attr.signup_source_detail_for_path("hosted-oauth", client_name="Claude Desktop")
+        == "hosted-oauth:Claude Desktop"
+    )
+    assert (
+        attr.signup_source_detail_for_path(
+            "pypi-register", client_name="claude-ai", runtime_mode="local"
+        )
+        == "pypi-register:local:claude-ai"
+    )
+    assert attr.signup_source_detail_for_path("website-key") == "website-key"
+    assert attr.signup_source_detail_for_path("report-opt-in") == "report-opt-in"
+    assert attr.signup_source_detail_for_path("aws-marketplace") == "aws-marketplace"
+
+
+def test_crm_attribution_omits_unknown_signup_source() -> None:
+    fields = attr.crm_attribution_fields(
+        email="ops@acme.io",
+        lead_source=attr.LEAD_SOURCE_REPORT_OPT_IN,
+        is_personal_fn=lambda _e: False,
+        signup_source_detail="report-opt-in",
+    )
+    assert "signup_source" not in fields
+    assert fields["signup_source_detail"] == "report-opt-in"
+    assert fields["product"] == attr.CRM_PRODUCT
 
 
 def test_oauth_overlong_attribution_fields_are_capped_in_form() -> None:

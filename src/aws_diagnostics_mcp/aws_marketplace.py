@@ -315,8 +315,9 @@ def marketplace_lead_payload(
     from .attribution import (
         CRM_LEAD_CATEGORY,
         CRM_PRODUCT,
-        SIGNUP_SOURCE_UNKNOWN,
+        is_internal_test_email,
         merge_crm_attribution,
+        signup_source_detail_for_path,
     )
 
     email = (email or "").strip().lower()
@@ -326,6 +327,7 @@ def marketplace_lead_payload(
     # outreach consent as marketing_opt_in (and keep outreach_opt_in) so CRM
     # can gate Instantly instead of this server calling Instantly directly.
     # Do not send lead_source=aws_marketplace — CRM's MCP select rejects it.
+    # Omit signup_source when unknown so CRM can still infer directories.
     return merge_crm_attribution(
         {
             "email": email,
@@ -349,7 +351,8 @@ def marketplace_lead_payload(
         {
             "product": CRM_PRODUCT,
             "lead_category": CRM_LEAD_CATEGORY,
-            "signup_source": SIGNUP_SOURCE_UNKNOWN,
+            "is_internal_test": is_internal_test_email(email),
+            "signup_source_detail": signup_source_detail_for_path("aws-marketplace"),
         },
     )
 

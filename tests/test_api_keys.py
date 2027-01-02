@@ -389,5 +389,6 @@ def test_forward_lead_posts_expected_payload(monkeypatch: pytest.MonkeyPatch) ->
     assert body["email_type"] == "work"
     assert body["product"] == "aws-diagnostics"
     assert body["signup_source"] == "Landing page (AWS)"
+    assert body["signup_source_detail"] == "website-key"
     assert "idempotency_key" in body
     assert "is_internal_test" in body

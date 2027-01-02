@@ -34,6 +34,7 @@ from .attribution import (
     crm_attribution_fields,
     merge_crm_attribution,
     merge_notes,
+    signup_source_detail_for_path,
 )
 from .privacy_log import allowlisted_attr_route, privacy_event
 from .security import (
@@ -340,6 +341,8 @@ def email_key_lead_payload(
             is_personal_fn=is_personal_email,
             package_version=__version__,
             client_name=client_name or None,
+            attribution=attribution,
+            signup_source_detail=signup_source_detail_for_path("website-key"),
         ),
     )
 
