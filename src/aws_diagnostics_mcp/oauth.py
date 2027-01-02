@@ -1247,9 +1247,8 @@ def render_authorize_page(
 </head>
 <body>
   <main class="card">
-    <div class="brand">OneSeven Tech</div>
     <h1>Connect AWS Diagnostics MCP</h1>
-    <p class="sub">Sign in with your email and company name to connect this MCP server. We use this only to follow up on your diagnostics interest.</p>
+    <p class="sub">Sign in with your email and company name to connect this MCP server. Free. Takes 10 seconds.</p>
     {err_html}
     <form method="post" action="/oauth/authorize" autocomplete="on">
       {hidden("client_id", client_id)}
@@ -1263,7 +1262,7 @@ def render_authorize_page(
       {hidden(CSRF_FORM_FIELD, csrf_token or None)}
       {attribution_html}
       {honeypot_html}
-      <label for="email">Work Email</label>
+      <label for="email">Email</label>
       <input id="email" name="email" type="email" required placeholder="you@company.com" value="{html_escape(email)}" />
       <label for="company">Company Name</label>
       <input id="company" name="company" type="text" required placeholder="Acme Corp" value="{html_escape(company)}" />

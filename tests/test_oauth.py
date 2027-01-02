@@ -146,9 +146,13 @@ def test_authorize_get_renders_branded_form() -> None:
     html = resp.body.decode()
     assert "Connect AWS Diagnostics MCP" in html
     assert "Connect AWS Diagnostics MCP — Free" not in html
-    assert "Work Email" in html
+    assert "Email" in html
+    assert "Work Email" not in html
     assert "Company Name" in html
     assert "OneSeven Tech" in html
+    assert '<div class="brand">' not in html
+    assert "Free. Takes 10 seconds." in html
+    assert "We use this only to follow up on your diagnostics interest." not in html
     assert "Connect MCP" in html
     assert challenge in html
 
