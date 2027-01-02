@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import random
+import re
 import secrets
 import sys
 import tempfile
@@ -163,6 +164,23 @@ class RegistrationInfo:
 
 # Optional outbound fields older hosted `/api/cli-leads` builds may reject.
 _COMPAT_OPTIONAL_LEAD_FIELDS = ("name", "client_name", "runtime_mode")
+
+
+def _optional_fields_named_in_unexpected_error(
+    err_text: str, payload: dict[str, str]
+) -> set[str]:
+    """Return optional fields to strip for an older-server compatibility retry.
+
+    Matches whole field names only so ``name`` is not dropped when the error
+    mentions ``client_name`` (``name`` is a substring of ``client_name``).
+    """
+    drop: set[str] = set()
+    for field in _COMPAT_OPTIONAL_LEAD_FIELDS:
+        if field not in payload:
+            continue
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(field)}(?![A-Za-z0-9_])", err_text):
+            drop.add(field)
+    return drop
 
 
 def registration_path() -> Path:
@@ -1135,11 +1153,7 @@ def _submit_lead_http(
             if http_status == 400:
                 err_text = resp.text or ""
                 if "Unexpected fields" in err_text:
-                    drop = {
-                        field
-                        for field in _COMPAT_OPTIONAL_LEAD_FIELDS
-                        if field in payload and field in err_text
-                    }
+                    drop = _optional_fields_named_in_unexpected_error(err_text, payload)
                     if drop:
                         legacy_payload = {
                             k: v for k, v in payload.items() if k not in drop
