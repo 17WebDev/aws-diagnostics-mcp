@@ -693,6 +693,103 @@ def test_client_retries_without_name_on_unexpected_fields(
     assert "name" not in payloads[1]
 
 
+def test_client_retries_without_new_fields_on_unexpected_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payloads: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("content-length") or 0)
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8"))
+            payloads.append(body)
+            unexpected = [f for f in ("client_name", "runtime_mode") if f in body]
+            if unexpected:
+                self.send_response(400)
+                self.end_headers()
+                msg = (
+                    '{"ok":false,"error":"Unexpected fields: '
+                    + ", ".join(sorted(unexpected))
+                    + '."}'
+                )
+                self.wfile.write(msg.encode("utf-8"))
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true,"crm_sent":true}')
+
+        def log_message(self, *a):  # noqa: A003
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/api/cli-leads"
+    monkeypatch.setenv("AWS_DIAGNOSTICS_CLI_LEADS_URL", url)
+    result = submit_lead(
+        email="ops@oneseventech.com",
+        company="OneSeven",
+        client_name="claude-ai",
+        runtime_mode="local",
+        idempotency_key="legacy-client-1",
+    )
+    httpd.shutdown()
+    assert result["status"] == "registered"
+    assert len(payloads) == 2
+    assert "client_name" in payloads[0]
+    assert "runtime_mode" in payloads[0]
+    assert "client_name" not in payloads[1]
+    assert "runtime_mode" not in payloads[1]
+
+
+def test_retry_preserves_client_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    payloads: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("content-length") or 0)
+            raw = self.rfile.read(length)
+            payloads.append(json.loads(raw.decode("utf-8")))
+            if len(payloads) == 1:
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b'{"ok":false}')
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true,"crm_sent":true}')
+
+        def log_message(self, *a):  # noqa: A003
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/api/cli-leads"
+    monkeypatch.setenv("AWS_DIAGNOSTICS_CLI_LEADS_URL", url)
+    result = submit_lead(
+        email="ops@oneseventech.com",
+        company="OneSeven",
+        client_name="claude-ai",
+        runtime_mode="local",
+        idempotency_key="client-retry-1",
+    )
+    assert result["status"] == "pending"
+    info = registration.get_registration()
+    assert info is not None
+    assert info.client_name == "claude-ai"
+    assert info.runtime_mode == "local"
+    monkeypatch.setattr(registration, "_retry_wait_seconds", lambda _info: 0.01)
+    registration.ensure_retry_worker()
+    deadline = time.time() + 5
+    while time.time() < deadline and len(payloads) < 2:
+        time.sleep(0.05)
+    httpd.shutdown()
+    assert len(payloads) >= 2
+    assert payloads[0].get("client_name") == "claude-ai"
+    assert payloads[1].get("client_name") == "claude-ai"
+    assert payloads[1].get("runtime_mode") == "local"
+
+
 def test_first_start_once_per_install(monkeypatch: pytest.MonkeyPatch) -> None:
     posts: list[dict[str, Any]] = []
 

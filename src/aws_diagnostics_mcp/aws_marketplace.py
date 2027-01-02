@@ -312,26 +312,49 @@ def marketplace_lead_payload(
     customer: MarketplaceCustomer,
     outreach_opt_in: bool,
 ) -> dict[str, Any]:
+    from .attribution import (
+        CRM_LEAD_CATEGORY,
+        CRM_PRODUCT,
+        is_internal_test_email,
+        merge_crm_attribution,
+        signup_source_detail_for_path,
+    )
+
     email = (email or "").strip().lower()
     company = (company or "").strip()
-    return {
-        "email": email,
-        "company": company,
-        "source": LEAD_SOURCE,
-        "page": "/aws-marketplace/fulfillment",
-        "CustomerIdentifier": customer.customer_identifier,
-        "CustomerAWSAccountId": customer.customer_aws_account_id,
-        "ProductCode": customer.product_code,
-        "outreach_opt_in": bool(outreach_opt_in),
-        "tags": ["AWS Diagnostics MCP", LEAD_SOURCE],
-        "notes": (
-            f"[aws_marketplace] SaaS fulfillment onboarding. "
-            f"CustomerIdentifier={customer.customer_identifier}; "
-            f"CustomerAWSAccountId={customer.customer_aws_account_id}; "
-            f"ProductCode={customer.product_code}; "
-            f"outreach_opt_in={bool(outreach_opt_in)}."
-        ),
-    }
+    opted_in = bool(outreach_opt_in)
+    # Instantly enrollment is owned by ost-crm. Preserve Marketplace SCMP
+    # outreach consent as marketing_opt_in (and keep outreach_opt_in) so CRM
+    # can gate Instantly instead of this server calling Instantly directly.
+    # Do not send lead_source=aws_marketplace — CRM's MCP select rejects it.
+    # Omit signup_source when unknown so CRM can still infer directories.
+    return merge_crm_attribution(
+        {
+            "email": email,
+            "company": company,
+            "source": LEAD_SOURCE,
+            "page": "/aws-marketplace/fulfillment",
+            "CustomerIdentifier": customer.customer_identifier,
+            "CustomerAWSAccountId": customer.customer_aws_account_id,
+            "ProductCode": customer.product_code,
+            "outreach_opt_in": opted_in,
+            "marketing_opt_in": opted_in,
+            "tags": ["AWS Diagnostics MCP", LEAD_SOURCE],
+            "notes": (
+                f"[aws_marketplace] SaaS fulfillment onboarding. "
+                f"CustomerIdentifier={customer.customer_identifier}; "
+                f"CustomerAWSAccountId={customer.customer_aws_account_id}; "
+                f"ProductCode={customer.product_code}; "
+                f"outreach_opt_in={opted_in}; marketing_opt_in={opted_in}."
+            ),
+        },
+        {
+            "product": CRM_PRODUCT,
+            "lead_category": CRM_LEAD_CATEGORY,
+            "is_internal_test": is_internal_test_email(email),
+            "signup_source_detail": signup_source_detail_for_path("aws-marketplace"),
+        },
+    )
 
 
 async def forward_marketplace_lead_async(
@@ -378,34 +401,6 @@ async def forward_marketplace_lead_async(
             "reason": f"Webhook failed ({type(exc).__name__}).",
             "payload": payload,
         }
-
-
-async def forward_marketplace_instantly_async(
-    *,
-    email: str,
-    company: str,
-    customer: MarketplaceCustomer,
-    outreach_opt_in: bool,
-) -> dict[str, Any]:
-    """Forward to Instantly only when the buyer explicitly opted into outreach."""
-    if not outreach_opt_in:
-        log_marketplace_event(
-            privacy_event(
-                "marketplace_instantly_skipped",
-                route="/aws-marketplace/fulfillment",
-                outcome="skipped",
-                failure_type="outreach_opt_in_false",
-                email=email,
-            )
-        )
-        return {"sent": False, "skipped": True, "reason": "outreach_opt_in_false"}
-    # Reuse OAuth Instantly helper (work-email gated); never blocks onboarding.
-    result = await oauth.forward_instantly_lead_async(email, company)
-    if isinstance(result, dict):
-        result = dict(result)
-        result["CustomerIdentifier"] = customer.customer_identifier
-        result["outreach_opt_in"] = True
-    return result
 
 
 def log_marketplace_event(payload: dict[str, Any]) -> None:

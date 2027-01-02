@@ -34,6 +34,7 @@ from .attribution import (
     crm_attribution_fields,
     merge_crm_attribution,
     merge_notes,
+    signup_source_detail_for_path,
 )
 from .privacy_log import allowlisted_attr_route, privacy_event
 from .security import (
@@ -197,8 +198,8 @@ def is_work_email(email: str) -> bool:
 def validate_signup(email: str | None, company: str | None) -> str | None:
     """Return an error message, or None if valid.
 
-    Personal emails are accepted (forwarded to CRM, never Instantly). Disposable
-    addresses are rejected.
+    Personal emails are accepted (forwarded to CRM). Disposable addresses are
+    rejected. Instantly enrollment is owned by ost-crm, not this server.
     """
     email = (email or "").strip()
     company = (company or "").strip()
@@ -260,7 +261,7 @@ def issue_key(
     lead_forwarded = False
     forward_error: str | None = None
     if forward and not qa and should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
-        # CRM accepts personal + work; Instantly is not used on this path.
+        # CRM accepts personal + work; Instantly enrollment is owned by ost-crm.
         fwd = forward_lead(email=email, company=company, page=page)
         lead_forwarded = bool(fwd.get("sent"))
         if not lead_forwarded:
@@ -340,6 +341,8 @@ def email_key_lead_payload(
             is_personal_fn=is_personal_email,
             package_version=__version__,
             client_name=client_name or None,
+            attribution=attribution,
+            signup_source_detail=signup_source_detail_for_path("website-key"),
         ),
     )
 

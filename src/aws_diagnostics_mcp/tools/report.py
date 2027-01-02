@@ -382,6 +382,7 @@ def lead_payload(company: str, email: str, name: str | None = None) -> dict[str,
         LEAD_SOURCE_REPORT_OPT_IN,
         crm_attribution_fields,
         merge_crm_attribution,
+        signup_source_detail_for_path,
     )
     from ..oauth import EMAIL_DOMAIN_PERSONAL, email_domain_type
 
@@ -417,12 +418,13 @@ def lead_payload(company: str, email: str, name: str | None = None) -> dict[str,
             lead_source=LEAD_SOURCE_REPORT_OPT_IN,
             is_personal_fn=lambda value: email_domain_type(value) == EMAIL_DOMAIN_PERSONAL,
             package_version=__version__,
+            signup_source_detail=signup_source_detail_for_path("report-opt-in"),
         ),
     )
 
 
 def send_lead(company: str, email: str, webhook_url: str | None = None) -> dict[str, Any]:
-    """Forward an opted-in report lead to the CRM. Never enrolls Instantly."""
+    """Forward an opted-in report lead to the CRM (Instantly enrollment owned by ost-crm)."""
     from ..security import is_disposable_email, should_forward_lead_webhook
 
     url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL

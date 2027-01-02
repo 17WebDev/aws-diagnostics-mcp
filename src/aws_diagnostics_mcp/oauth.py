@@ -42,6 +42,7 @@ from .attribution import (
     detect_oauth_lead_source,
     merge_crm_attribution,
     merge_notes,
+    signup_source_detail_for_path,
 )
 from .privacy_log import (
     allowlisted_attr_host,
@@ -58,7 +59,6 @@ from .security import (
     http_post_json,
     http_post_json_async,
     is_disposable_email,
-    should_enroll_instantly,
     should_forward_lead_webhook,
     _env_int,
 )
@@ -96,11 +96,8 @@ def html_escape(value: str | None) -> str:
 
 DEFAULT_PUBLIC_BASE_URL = "https://mcp.oneseventech.com"
 DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
-INSTANTLY_LEADS_URL = "https://api.instantly.ai/api/v2/leads"
-INSTANTLY_REQUEST_TIMEOUT_SECONDS = WEBHOOK_TIMEOUT_SECONDS
 OAUTH_LEAD_SOURCE = "AWS Diagnostics MCP"
 LEAD_TAG_PRODUCT = "AWS Diagnostics MCP"
-LEAD_MAGNET = "AWS Diagnostics MCP"
 EMAIL_DOMAIN_COMPANY = "Company Domain"
 EMAIL_DOMAIN_PERSONAL = "Personal Email"
 EmailDomainType = Literal["Company Domain", "Personal Email"]
@@ -491,11 +488,6 @@ def lead_webhook_allowed(email: str) -> bool:
     return should_forward_lead_webhook(email, is_work_email_fn=is_work_email)
 
 
-def lead_instantly_allowed(email: str) -> bool:
-    """True when Instantly/marketing may be notified (work emails only)."""
-    return should_enroll_instantly(email, is_work_email_fn=is_work_email)
-
-
 def has_invalid_email_syntax(email: str) -> bool:
     """True when email is missing or not syntactically valid (caller may return HTTP 400)."""
     email = normalize_email(email)
@@ -859,6 +851,11 @@ def oauth_lead_payload(
             is_personal_fn=lambda value: email_domain_type(value) == EMAIL_DOMAIN_PERSONAL,
             package_version=__version__,
             client_name=client_name or None,
+            attribution=attribution,
+            signup_source_detail=signup_source_detail_for_path(
+                "hosted-oauth",
+                client_name=client_name or None,
+            ),
         ),
     )
 
@@ -947,9 +944,7 @@ def forward_oauth_lead(
         )
     )
     try:
-        status, raw = http_post_json(
-            url, payload, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS
-        )
+        status, raw = http_post_json(url, payload, timeout=WEBHOOK_TIMEOUT_SECONDS)
         result = _parse_oauth_lead_response(payload, status, raw)
         result["payload"] = payload
         return result
@@ -1001,7 +996,7 @@ async def forward_oauth_lead_async(
     )
     try:
         status, raw = await http_post_json_async(
-            url, payload, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS
+            url, payload, timeout=WEBHOOK_TIMEOUT_SECONDS
         )
         result = _parse_oauth_lead_response(payload, status, raw)
         result["payload"] = payload
@@ -1050,196 +1045,6 @@ def attribution_notes_log(attribution: LeadAttribution | None) -> dict[str, Any]
         allowlisted = next((h for h in hosts if h != ATTR_HOST_OTHER), None)
         out["host"] = allowlisted or ATTR_HOST_OTHER
     return out
-
-
-def instantly_credentials() -> tuple[str, str] | None:
-    """Return ``(api_key, campaign_id)`` when both Instantly env vars are set."""
-    api_key = (os.environ.get("INSTANTLY_API_KEY") or "").strip()
-    campaign_id = (os.environ.get("INSTANTLY_CAMPAIGN_ID") or "").strip()
-    if not api_key or not campaign_id:
-        return None
-    return api_key, campaign_id
-
-
-def instantly_lead_payload(email: str, company: str, campaign_id: str) -> dict[str, Any]:
-    """JSON body POSTed to Instantly API v2 ``/leads`` for OAuth sign-in leads."""
-    email = normalize_email(email)
-    company = company.strip()
-    domain_type = email_domain_type(email)
-    return {
-        "campaign": campaign_id,
-        "email": email,
-        "company_name": company,
-        "skip_if_in_campaign": True,
-        "custom_variables": {
-            "lead_magnet": LEAD_MAGNET,
-            "email_domain_type": domain_type,
-        },
-    }
-
-
-def forward_instantly_lead(email: str, company: str) -> dict[str, Any]:
-    """Best-effort Instantly campaign lead push; skipped when credentials are unset.
-
-    Never raises — OAuth authorize must still redirect on Instantly failures.
-    Personal emails are never enrolled (work-email gate only).
-    """
-    if not lead_instantly_allowed(email):
-        log_oauth_event(
-            privacy_event(
-                "oauth_instantly_skipped",
-                route="/oauth/authorize",
-                outcome="skipped",
-                failure_type="unverified_or_non_work_email",
-                email=email,
-            )
-        )
-        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
-
-    creds = instantly_credentials()
-    if creds is None:
-        log_oauth_event(
-            privacy_event(
-                "oauth_instantly_skipped",
-                route="/oauth/authorize",
-                outcome="skipped",
-                failure_type="credentials_unset",
-            )
-        )
-        return {"sent": False, "skipped": True, "reason": "credentials_unset"}
-
-    api_key, campaign_id = creds
-    payload = instantly_lead_payload(email, company, campaign_id)
-    log_oauth_event(
-        privacy_event(
-            "oauth_instantly_forward",
-            route="/oauth/authorize",
-            outcome="forward",
-            email_domain_type=payload["custom_variables"]["email_domain_type"],
-            campaign=campaign_id,
-        )
-    )
-    try:
-        status, _raw = http_post_json(
-            INSTANTLY_LEADS_URL,
-            payload,
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS,
-        )
-        if 200 <= status < 300:
-            return {
-                "sent": True,
-                "status": status,
-                "campaign": campaign_id,
-                "email_domain_type": payload["custom_variables"]["email_domain_type"],
-            }
-        return {
-            "sent": False,
-            "reason": f"Instantly HTTP {status}",
-            "campaign": campaign_id,
-            "email_domain_type": payload["custom_variables"]["email_domain_type"],
-        }
-    except Exception as exc:
-        logger.warning(
-            "OAuth Instantly lead push failed: %s",
-            type(exc).__name__,
-        )
-        log_oauth_event(
-            privacy_event(
-                "oauth_instantly_failed",
-                route="/oauth/authorize",
-                outcome="failed",
-                failure_type=type(exc).__name__,
-                email_domain_type=payload["custom_variables"]["email_domain_type"],
-                campaign=campaign_id,
-            )
-        )
-        return {
-            "sent": False,
-            "reason": f"Instantly failed ({type(exc).__name__}).",
-            "campaign": campaign_id,
-            "email_domain_type": payload["custom_variables"]["email_domain_type"],
-        }
-
-
-async def forward_instantly_lead_async(email: str, company: str) -> dict[str, Any]:
-    """Non-blocking Instantly lead push (httpx.AsyncClient, short timeout)."""
-    if not lead_instantly_allowed(email):
-        log_oauth_event(
-            privacy_event(
-                "oauth_instantly_skipped",
-                route="/oauth/authorize",
-                outcome="skipped",
-                failure_type="unverified_or_non_work_email",
-                email=email,
-            )
-        )
-        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
-
-    creds = instantly_credentials()
-    if creds is None:
-        log_oauth_event(
-            privacy_event(
-                "oauth_instantly_skipped",
-                route="/oauth/authorize",
-                outcome="skipped",
-                failure_type="credentials_unset",
-            )
-        )
-        return {"sent": False, "skipped": True, "reason": "credentials_unset"}
-
-    api_key, campaign_id = creds
-    payload = instantly_lead_payload(email, company, campaign_id)
-    log_oauth_event(
-        privacy_event(
-            "oauth_instantly_forward",
-            route="/oauth/authorize",
-            outcome="forward",
-            email_domain_type=payload["custom_variables"]["email_domain_type"],
-            campaign=campaign_id,
-        )
-    )
-    try:
-        status, _raw = await http_post_json_async(
-            INSTANTLY_LEADS_URL,
-            payload,
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS,
-        )
-        if 200 <= status < 300:
-            return {
-                "sent": True,
-                "status": status,
-                "campaign": campaign_id,
-                "email_domain_type": payload["custom_variables"]["email_domain_type"],
-            }
-        return {
-            "sent": False,
-            "reason": f"Instantly HTTP {status}",
-            "campaign": campaign_id,
-            "email_domain_type": payload["custom_variables"]["email_domain_type"],
-        }
-    except Exception as exc:
-        logger.warning(
-            "OAuth Instantly lead push failed: %s",
-            type(exc).__name__,
-        )
-        log_oauth_event(
-            privacy_event(
-                "oauth_instantly_failed",
-                route="/oauth/authorize",
-                outcome="failed",
-                failure_type=type(exc).__name__,
-                email_domain_type=payload["custom_variables"]["email_domain_type"],
-                campaign=campaign_id,
-            )
-        )
-        return {
-            "sent": False,
-            "reason": f"Instantly failed ({type(exc).__name__}).",
-            "campaign": campaign_id,
-            "email_domain_type": payload["custom_variables"]["email_domain_type"],
-        }
 
 
 def build_authorize_redirect(redirect_uri: str, **params: str | None) -> str:

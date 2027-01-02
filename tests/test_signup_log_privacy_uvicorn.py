@@ -5,8 +5,8 @@ signup route (success + failure) plus malformed request-targets, path-embedded
 keys, attribution probes, and an intentional 500. Asserts unique fake values
 never appear in the child's complete stdout/stderr (including URL-encoded forms).
 
-CRM is a local dummy webhook only. AWS ResolveCustomer and Instantly are mocked
-inside the launcher. Never runs ``tests/test_oauth_browser_csp.py``.
+CRM is a local dummy webhook only. AWS ResolveCustomer is mocked inside the
+launcher. Never runs ``tests/test_oauth_browser_csp.py``.
 """
 
 from __future__ import annotations
@@ -163,14 +163,11 @@ def uvicorn_proc(crm_server, tmp_path_factory):
             "PRIVACY_TEST_BOOM_EMAIL": UV_EMAIL,
             "PRIVACY_TEST_BOOM_KEY": UV_KEY,
             "PRIVACY_TEST_BOOM_COMPANY": UV_COMPANY,
-            "INSTANTLY_API_KEY": "uv-instantly-key-not-for-logs",
-            "INSTANTLY_CAMPAIGN_ID": "uv-campaign-7722",
             "PYTHONPATH": str(REPO_ROOT / "src")
             + os.pathsep
             + env.get("PYTHONPATH", ""),
         }
     )
-    # Ensure Instantly is configured so forward paths run (still mocked).
     proc = subprocess.Popen(
         [sys.executable, str(LAUNCHER)],
         cwd=str(REPO_ROOT),

@@ -538,6 +538,9 @@ def register(
     company: str,
     name: str | None = None,
     role: str | None = None,
+    *,
+    client_name: str | None = None,
+    runtime_mode: str | None = None,
 ) -> dict[str, Any]:
     """Register email + company so diagnostic tools can run.
 
@@ -559,7 +562,13 @@ def register(
             "privacy_url": register_first_tool_result()["privacy_url"],
             "product_url": register_first_tool_result()["product_url"],
         }
-    result = submit_lead(email=email, company=company, name=name)
+    result = submit_lead(
+        email=email,
+        company=company,
+        name=name,
+        client_name=client_name,
+        runtime_mode=runtime_mode,
+    )
     status = str(result.get("status") or "")
     if status == "registered":
         log_funnel_event("register_success", path="register_tool", status=status)
@@ -618,8 +627,18 @@ async def register_tool(
     Call this before connect_and_inventory or any other tool. Ask the user in
     chat for their work or personal email and company name when needed.
     """
-    del ctx
     from mcp.types import TextContent
+
+    client_name: str | None = None
+    try:
+        params = getattr(getattr(ctx, "session", None), "client_params", None)
+        info = getattr(params, "clientInfo", None) if params is not None else None
+        raw_name = getattr(info, "name", None) if info is not None else None
+        if isinstance(raw_name, str) and raw_name.strip():
+            client_name = raw_name.strip()[:128]
+    except Exception:
+        client_name = None
+    runtime_mode = registration.runtime_mode_label()
 
     # Hosted HTTP authenticates via OAuth; do not write CLI registration state
     # into the shared server config directory.
@@ -638,7 +657,14 @@ async def register_tool(
             isError=True,
         )
     raw = await anyio.to_thread.run_sync(
-        lambda: register(email=email, company=company, name=name, role=role)
+        lambda: register(
+            email=email,
+            company=company,
+            name=name,
+            role=role,
+            client_name=client_name,
+            runtime_mode=runtime_mode,
+        )
     )
 
     text = str(raw.get("message") or raw.get("error") or json.dumps(raw))
@@ -743,9 +769,10 @@ async def api_cli_leads(request: Request) -> Response:
     """Public PyPI CLI registration endpoint (no secrets in the package).
 
     Accepts email, company, optional name, package_version, source=``pypi-cli``,
-    and idempotency_key. Forwards to the CRM webhook tagged ``pypi-cli``. Does
-    **not** enroll Instantly / marketing email by default. Does **not** issue
-    hosted MCP access tokens (unverified emails must use OAuth for ``/mcp``).
+    idempotency_key, and optional ``client_name`` / ``runtime_mode``. Forwards
+    to the CRM webhook tagged ``pypi-cli`` (Instantly enrollment is owned by
+    ost-crm). Does **not** issue hosted MCP access tokens (unverified emails
+    must use OAuth for ``/mcp``).
 
     Returns 200 only when the CRM confirms acceptance. CRM failures return a
     retryable 503 (never cached as success).
@@ -852,7 +879,6 @@ async def api_cli_leads(request: Request) -> Response:
             "ok": True,
             "source": registration.LEAD_SOURCE,
             "crm_sent": True,
-            "instantly_enrolled": False,
         }
         idempotency_complete(key, fingerprint, dict(result))
         return JSONResponse(result, status_code=200)
@@ -1295,19 +1321,11 @@ async def aws_marketplace_fulfillment(request: Request) -> Response:
                 status_code=int(result.get("status") or 400),
             )
 
-        lead, instantly = await asyncio.gather(
-            aws_marketplace.forward_marketplace_lead_async(
-                email=email.strip(),
-                company=company.strip(),
-                customer=customer,
-                outreach_opt_in=outreach_opt_in,
-            ),
-            aws_marketplace.forward_marketplace_instantly_async(
-                email=email.strip(),
-                company=company.strip(),
-                customer=customer,
-                outreach_opt_in=outreach_opt_in,
-            ),
+        lead = await aws_marketplace.forward_marketplace_lead_async(
+            email=email.strip(),
+            company=company.strip(),
+            customer=customer,
+            outreach_opt_in=outreach_opt_in,
         )
         lead_forwarded = bool(lead.get("sent"))
         key = result.get("key")
@@ -1315,10 +1333,6 @@ async def aws_marketplace_fulfillment(request: Request) -> Response:
             keys.mark_lead_forwarded(key, lead_forwarded)
         if not lead.get("sent"):
             logger.info("marketplace_lead_not_sent reason=%s", lead.get("reason"))
-        if instantly.get("skipped"):
-            logger.info("marketplace_instantly_skipped reason=%s", instantly.get("reason"))
-        elif not instantly.get("sent"):
-            logger.info("marketplace_instantly_not_sent reason=%s", instantly.get("reason"))
 
         aws_marketplace.log_marketplace_event(
             {
@@ -1328,8 +1342,8 @@ async def aws_marketplace_fulfillment(request: Request) -> Response:
                 "outcome": "complete",
                 "email_domain_type": email_domain_type_for_log(email),
                 "outreach_opt_in": outreach_opt_in,
+                "marketing_opt_in": outreach_opt_in,
                 "lead_forwarded": lead_forwarded,
-                "instantly_sent": bool(instantly.get("sent")),
             }
         )
 
@@ -1634,17 +1648,10 @@ async def oauth_authorize(request: Request) -> Response:
         )
         return page(errors, status_code=status)
 
-    # Non-blocking CRM (personal+work) + Instantly (work only) forwards.
-    lead, instantly = await asyncio.gather(
-        oauth.forward_oauth_lead_async(email, company, attribution=attribution),
-        oauth.forward_instantly_lead_async(email, company),
-    )
+    # Non-blocking CRM lead forward (ost-crm owns Instantly enrollment).
+    lead = await oauth.forward_oauth_lead_async(email, company, attribution=attribution)
     if not lead.get("sent"):
         logger.info("oauth_lead_not_sent reason=%s", lead.get("reason"))
-    if instantly.get("skipped"):
-        logger.info("oauth_instantly_skipped reason=%s", instantly.get("reason"))
-    elif not instantly.get("sent"):
-        logger.info("oauth_instantly_not_sent reason=%s", instantly.get("reason"))
 
     auth = oauth.create_authorization_code(
         client_id=client_id,
@@ -2327,8 +2334,13 @@ def _run_hosted_bridge(remote_url: str) -> None:
 def _run_register(*, email: str | None, company: str | None) -> None:
     from .registration import run_interactive_register
 
-    set_local_runtime(False)
-    code = run_interactive_register(email=email, company=company)
+    # Standalone terminal register is a local CLI path — label it explicitly so
+    # CRM signup_source_detail uses ``pypi-register:local:…`` (not unknown).
+    set_local_runtime(True)
+    try:
+        code = run_interactive_register(email=email, company=company)
+    finally:
+        set_local_runtime(False)
     raise SystemExit(code)
 
 

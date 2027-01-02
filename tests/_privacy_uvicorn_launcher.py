@@ -1,4 +1,4 @@
-"""Subprocess entry: hosted MCP HTTP server with CRM/AWS/Instantly mocked.
+"""Subprocess entry: hosted MCP HTTP server with CRM/AWS mocked.
 
 Used only by ``test_signup_log_privacy_uvicorn.py``. Never talks to live CRM.
 """
@@ -55,7 +55,7 @@ def main() -> None:
     from aws_diagnostics_mcp.server import mcp, streamable_http_app, transport_security_settings
     from aws_diagnostics_mcp.security import WEBHOOK_TIMEOUT_SECONDS
 
-    # --- Mocks: never hit live AWS / Instantly; CRM goes to parent mock URL ---
+    # --- Mocks: never hit live AWS; CRM goes to parent mock URL ---
     def fake_resolve(token: str) -> aws_marketplace.MarketplaceCustomer:
         if (token or "").strip() in {"", "expired", "bad"}:
             raise aws_marketplace.MarketplaceTokenError(
@@ -74,9 +74,6 @@ def main() -> None:
     async def fake_http_post_json_async(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
         import httpx
 
-        # Allow Instantly short-circuit without network.
-        if "instantly.ai" in str(url):
-            return 200, b'{"id":"inst-mock"}'
         # Parent CRM may be HTTPS with a self-signed cert.
         async with httpx.AsyncClient(
             timeout=timeout or WEBHOOK_TIMEOUT_SECONDS, verify=False
@@ -87,8 +84,6 @@ def main() -> None:
     def fake_http_post_json(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
         import httpx
 
-        if "instantly.ai" in str(url):
-            return 200, b'{"id":"inst-mock"}'
         with httpx.Client(
             timeout=timeout or WEBHOOK_TIMEOUT_SECONDS, verify=False
         ) as client:

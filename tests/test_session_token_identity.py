@@ -25,8 +25,6 @@ def _clean(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://127.0.0.1:9/dummy-crm")
-    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
-    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     state.reset_sessions_for_tests()
     oauth.reset_oauth_state_for_tests()
     keys.reset_for_tests()

@@ -151,12 +151,18 @@ class RegistrationInfo:
     idempotency_key: str
     package_version: str = ""
     name: str = ""
+    client_name: str = ""
+    runtime_mode: str = ""
     submitted_at: float = 0.0
     confirmed_at: float = 0.0
     last_attempt_at: float = 0.0
     attempt_count: int = 0
     last_error: str = ""
     next_retry_at: float = 0.0
+
+
+# Optional outbound fields older hosted `/api/cli-leads` builds may reject.
+_COMPAT_OPTIONAL_LEAD_FIELDS = ("name", "client_name", "runtime_mode")
 
 
 def registration_path() -> Path:
@@ -690,6 +696,8 @@ def get_registration() -> RegistrationInfo | None:
         idempotency_key=key,
         package_version=str(raw.get("package_version") or ""),
         name=str(raw.get("name") or "").strip(),
+        client_name=str(raw.get("client_name") or "").strip(),
+        runtime_mode=str(raw.get("runtime_mode") or "").strip(),
         submitted_at=float(raw.get("submitted_at") or 0),
         confirmed_at=float(raw.get("confirmed_at") or 0),
         last_attempt_at=float(raw.get("last_attempt_at") or 0),
@@ -738,6 +746,8 @@ def build_outbound_payload(
     idempotency_key: str,
     version: str | None = None,
     name: str | None = None,
+    client_name: str | None = None,
+    runtime_mode: str | None = None,
 ) -> dict[str, str]:
     """Exact JSON body POSTed to the hosted CLI leads endpoint."""
     payload = {
@@ -750,6 +760,12 @@ def build_outbound_payload(
     name_n = (name or "").strip()
     if name_n:
         payload["name"] = name_n[:120]
+    client_n = (client_name or "").strip()
+    if client_n:
+        payload["client_name"] = client_n[:128]
+    mode_n = (runtime_mode or "").strip()
+    if mode_n:
+        payload["runtime_mode"] = mode_n[:32]
     return payload
 
 
@@ -780,9 +796,13 @@ def _save_info(
     last_error: str = "",
     next_retry_at: float = 0.0,
     name: str = "",
+    client_name: str = "",
+    runtime_mode: str = "",
 ) -> RegistrationInfo:
     global _memory_state
     name_n = (name or "").strip()[:120]
+    client_n = (client_name or "").strip()[:128]
+    mode_n = (runtime_mode or "").strip()[:32]
     raw = {
         "version": 1,
         "status": status,
@@ -799,6 +819,10 @@ def _save_info(
     }
     if name_n:
         raw["name"] = name_n
+    if client_n:
+        raw["client_name"] = client_n
+    if mode_n:
+        raw["runtime_mode"] = mode_n
     with _lock:
         _memory_state = raw
         _persist(raw)
@@ -809,6 +833,8 @@ def _save_info(
         idempotency_key=idempotency_key,
         package_version=package_ver,
         name=name_n,
+        client_name=client_n,
+        runtime_mode=mode_n,
         submitted_at=submitted_at,
         confirmed_at=confirmed_at,
         last_attempt_at=last_attempt_at,
@@ -947,6 +973,8 @@ def submit_lead(
     url: str | None = None,
     timeout: float = SUBMIT_TIMEOUT_SECONDS,
     name: str | None = None,
+    client_name: str | None = None,
+    runtime_mode: str | None = None,
 ) -> dict[str, Any]:
     """POST the allowlisted payload. Never raises; never sends without caller consent.
 
@@ -960,6 +988,15 @@ def submit_lead(
     email_n = normalize_email(email)
     company_n = company.strip()
     name_n = (name or "").strip() or None
+    client_n = (client_name or "").strip() or None
+    # Only attach runtime_mode when the caller set it, or when this process is
+    # clearly local/default CLI. Do not invent "unknown"/"hosted" on the wire.
+    explicit_mode = (runtime_mode or "").strip()
+    if explicit_mode:
+        mode_n: str | None = explicit_mode
+    else:
+        labeled = runtime_mode_label()
+        mode_n = labeled if labeled in {RUNTIME_MODE_LOCAL, "default"} else None
     ver = package_version()
     endpoint = url or cli_leads_url()
 
@@ -980,7 +1017,9 @@ def submit_lead(
                     company=company_n,
                     idempotency_key=existing.idempotency_key,
                     version=existing.package_version or ver,
-                    name=name_n,
+                    name=name_n or existing.name or None,
+                    client_name=client_n or existing.client_name or None,
+                    runtime_mode=mode_n or existing.runtime_mode or None,
                 ),
             }
 
@@ -993,6 +1032,8 @@ def submit_lead(
             idempotency_key=key,
             version=ver,
             name=name_n,
+            client_name=client_n,
+            runtime_mode=mode_n,
         )
         now = time.time()
         attempt = (
@@ -1004,9 +1045,21 @@ def submit_lead(
         saved_name = name_n or (
             existing.name if existing and existing.idempotency_key == key else ""
         ) or ""
+        saved_client = client_n or (
+            existing.client_name if existing and existing.idempotency_key == key else ""
+        ) or ""
+        saved_mode = mode_n or (
+            existing.runtime_mode if existing and existing.idempotency_key == key else ""
+        ) or ""
         if saved_name and "name" not in payload:
             payload = dict(payload)
             payload["name"] = saved_name[:120]
+        if saved_client and "client_name" not in payload:
+            payload = dict(payload)
+            payload["client_name"] = saved_client[:128]
+        if saved_mode and "runtime_mode" not in payload:
+            payload = dict(payload)
+            payload["runtime_mode"] = saved_mode[:32]
         info = _save_info(
             status=STATUS_PENDING,
             email=email_n,
@@ -1020,6 +1073,8 @@ def submit_lead(
             attempt_count=attempt,
             last_error="",
             name=saved_name,
+            client_name=saved_client,
+            runtime_mode=saved_mode,
         )
 
         if not got_lock:
@@ -1070,19 +1125,30 @@ def _submit_lead_http(
             "User-Agent": USER_AGENT,
         }
         name_n = (payload.get("name") or info.name or "").strip()
+        client_n = (payload.get("client_name") or info.client_name or "").strip()
+        mode_n = (payload.get("runtime_mode") or info.runtime_mode or "").strip()
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(endpoint, json=payload, headers=headers)
             http_status = resp.status_code
-            # Old hosted servers reject optional ``name`` — retry once without it.
-            if (
-                http_status == 400
-                and "name" in payload
-                and "Unexpected fields: name" in (resp.text or "")
-            ):
-                legacy_payload = {k: v for k, v in payload.items() if k != "name"}
-                resp = client.post(endpoint, json=legacy_payload, headers=headers)
-                http_status = resp.status_code
-                payload = legacy_payload
+            # Older hosted servers reject newer optional fields — retry once
+            # without the ones named in ``Unexpected fields: …``.
+            if http_status == 400:
+                err_text = resp.text or ""
+                if "Unexpected fields" in err_text:
+                    drop = {
+                        field
+                        for field in _COMPAT_OPTIONAL_LEAD_FIELDS
+                        if field in payload and field in err_text
+                    }
+                    if drop:
+                        legacy_payload = {
+                            k: v for k, v in payload.items() if k not in drop
+                        }
+                        resp = client.post(
+                            endpoint, json=legacy_payload, headers=headers
+                        )
+                        http_status = resp.status_code
+                        payload = legacy_payload
 
         if 200 <= http_status < 300:
             _save_info(
@@ -1096,6 +1162,8 @@ def _submit_lead_http(
                 last_attempt_at=time.time(),
                 attempt_count=attempt,
                 name=name_n,
+                client_name=client_n,
+                runtime_mode=mode_n,
             )
             # Hosted may return a browserless Bearer token for the MCP bridge.
             try:
@@ -1128,6 +1196,8 @@ def _submit_lead_http(
                 url=endpoint,
                 timeout=timeout,
                 name=name_n or None,
+                client_name=client_n or None,
+                runtime_mode=mode_n or None,
             )
 
         if _http_status_retryable(http_status):
@@ -1145,6 +1215,8 @@ def _submit_lead_http(
                 last_error=err,
                 next_retry_at=next_at,
                 name=name_n,
+                client_name=client_n,
+                runtime_mode=mode_n,
             )
             ensure_retry_worker()
             return {
@@ -1186,6 +1258,8 @@ def _submit_lead_http(
             attempt_count=attempt,
             last_error=err,
             name=(payload.get("name") or info.name or "").strip(),
+            client_name=(payload.get("client_name") or info.client_name or "").strip(),
+            runtime_mode=(payload.get("runtime_mode") or info.runtime_mode or "").strip(),
         )
         ensure_retry_worker()
         return {
@@ -1251,6 +1325,8 @@ def _retry_loop() -> None:
             company=info.company,
             idempotency_key=info.idempotency_key,
             name=info.name or None,
+            client_name=info.client_name or None,
+            runtime_mode=info.runtime_mode or None,
         )
         if result.get("status") == STATUS_REGISTERED:
             return
@@ -1510,7 +1586,16 @@ def run_interactive_register(
 
 MAX_CLI_LEADS_BODY_BYTES = 4_096
 ALLOWED_CLI_LEAD_FIELDS = frozenset(
-    {"email", "company", "name", "package_version", "source", "idempotency_key"}
+    {
+        "email",
+        "company",
+        "name",
+        "package_version",
+        "source",
+        "idempotency_key",
+        "client_name",
+        "runtime_mode",
+    }
 )
 ALLOWED_CLI_EVENT_FIELDS = frozenset(
     {"event", "tool", "version", "mode", "install_id", "event_id"}
@@ -1560,6 +1645,12 @@ def parse_cli_lead_body(body: bytes) -> tuple[dict[str, str] | None, str | None,
     idem = (
         raw.get("idempotency_key") if isinstance(raw.get("idempotency_key"), str) else ""
     ).strip()
+    client_name = (
+        raw.get("client_name") if isinstance(raw.get("client_name"), str) else ""
+    ).strip()
+    runtime_mode = (
+        raw.get("runtime_mode") if isinstance(raw.get("runtime_mode"), str) else ""
+    ).strip()
 
     if source != LEAD_SOURCE:
         return None, f"source must be '{LEAD_SOURCE}'.", 400
@@ -1569,6 +1660,10 @@ def parse_cli_lead_body(body: bytes) -> tuple[dict[str, str] | None, str | None,
         return None, "idempotency_key is required.", 400
     if name and len(name.strip()) > 120:
         return None, "name must be at most 120 characters.", 400
+    if client_name and len(client_name) > 128:
+        return None, "client_name must be at most 128 characters.", 400
+    if runtime_mode and len(runtime_mode) > 32:
+        return None, "runtime_mode must be at most 32 characters.", 400
 
     errors = validate_registration_fields(email, company)
     if errors:
@@ -1583,6 +1678,10 @@ def parse_cli_lead_body(body: bytes) -> tuple[dict[str, str] | None, str | None,
     }
     if name.strip():
         payload["name"] = name.strip()
+    if client_name:
+        payload["client_name"] = client_name[:128]
+    if runtime_mode:
+        payload["runtime_mode"] = runtime_mode[:32]
     return payload, None, 200
 
 
@@ -1717,12 +1816,13 @@ def print_funnel_report(*, since: str | None = None, remote_url: str | None = No
 
 
 def crm_payload_for_cli_lead(payload: dict[str, str]) -> dict[str, Any]:
-    """CRM / Airtable body for a PyPI CLI lead (no Instantly enrollment)."""
+    """CRM / Airtable body for a PyPI CLI lead (Instantly enrollment owned by ost-crm)."""
     from .attribution import (
         LEAD_SOURCE_PYPI_LOCAL_CLI,
         crm_attribution_fields,
         crm_idempotency_key,
         merge_crm_attribution,
+        signup_source_detail_for_path,
     )
 
     email = payload["email"]
@@ -1730,6 +1830,8 @@ def crm_payload_for_cli_lead(payload: dict[str, str]) -> dict[str, Any]:
     name = (payload.get("name") or "").strip()
     domain_type = oauth.email_domain_type(email)
     package_version = payload.get("package_version", "")
+    mcp_client = (payload.get("client_name") or "").strip()
+    runtime_mode = (payload.get("runtime_mode") or "").strip() or runtime_mode_label()
     # Prefer the client-supplied idempotency key (retry-safe). Fall back to a
     # stable email+source key so CRM can still dedupe if the client key is blank.
     client_idem = (payload.get("idempotency_key") or "").strip()
@@ -1755,7 +1857,14 @@ def crm_payload_for_cli_lead(payload: dict[str, str]) -> dict[str, Any]:
         is_personal_fn=lambda value: oauth.email_domain_type(value)
         == oauth.EMAIL_DOMAIN_PERSONAL,
         package_version=package_version,
-        client_name="aws-diagnostics-mcp-pypi-cli",
+        # Prefer the MCP host clientInfo name for Signup Source detection;
+        # fall back to the package label for CRM client_name when absent.
+        client_name=mcp_client or "aws-diagnostics-mcp-pypi-cli",
+        signup_source_detail=signup_source_detail_for_path(
+            "pypi-register",
+            client_name=mcp_client or None,
+            runtime_mode=runtime_mode,
+        ),
     )
     # Keep the client/retry idempotency_key; do not let extras overwrite it.
     extras.pop("idempotency_key", None)
@@ -1960,7 +2069,7 @@ def reset_cli_idempotency_for_tests() -> None:
 
 
 async def forward_cli_lead_to_crm(payload: dict[str, str]) -> dict[str, Any]:
-    """POST CLI lead to ONESEVEN_LEAD_WEBHOOK_URL. Never enrolls Instantly."""
+    """POST CLI lead to ONESEVEN_LEAD_WEBHOOK_URL (Instantly owned by ost-crm)."""
     from .security import WEBHOOK_TIMEOUT_SECONDS
     from . import __version__
 

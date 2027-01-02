@@ -28,8 +28,6 @@ def _marketplace_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-marketplace-signing-secret-for-pytest")
     monkeypatch.setenv("AWS_MARKETPLACE_REGION", "us-east-1")
     monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/dummy-crm")
-    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
-    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     keys.reset_for_tests()
     oauth.reset_oauth_state_for_tests()
     aws_marketplace.reset_for_tests()
@@ -325,14 +323,13 @@ def test_onboarding_issues_mcp_url_and_forwards_lead(
 
     async def fake_lead(**kwargs):
         captured["lead"] = kwargs
-        return {"sent": True, "status": 200, "payload": aws_marketplace.marketplace_lead_payload(**kwargs)}
-
-    async def fake_instantly(**kwargs):
-        captured["instantly"] = kwargs
-        return {"sent": False, "skipped": True, "reason": "outreach_opt_in_false"}
+        return {
+            "sent": True,
+            "status": 200,
+            "payload": aws_marketplace.marketplace_lead_payload(**kwargs),
+        }
 
     monkeypatch.setattr(aws_marketplace, "forward_marketplace_lead_async", fake_lead)
-    monkeypatch.setattr(aws_marketplace, "forward_marketplace_instantly_async", fake_instantly)
 
     body = urlencode(
         {
@@ -366,7 +363,6 @@ def test_onboarding_issues_mcp_url_and_forwards_lead(
     assert captured["lead"]["customer"].customer_identifier == "cust-abc"
     assert captured["lead"]["customer"].customer_aws_account_id == "123456789012"
     assert captured["lead"]["customer"].product_code == "prod-xyz"
-    assert captured["instantly"]["outreach_opt_in"] is False
 
     payload = aws_marketplace.marketplace_lead_payload(
         email="buyer@acme.example",
@@ -375,30 +371,49 @@ def test_onboarding_issues_mcp_url_and_forwards_lead(
         outreach_opt_in=False,
     )
     assert payload["source"] == "aws_marketplace"
+    assert payload["product"] == "aws-diagnostics"
+    assert "signup_source" not in payload
+    assert payload["signup_source_detail"] == "aws-marketplace"
+    assert payload["is_internal_test"] is False
     assert payload["CustomerIdentifier"] == "cust-abc"
     assert payload["CustomerAWSAccountId"] == "123456789012"
     assert payload["ProductCode"] == "prod-xyz"
     assert payload["outreach_opt_in"] is False
+    assert payload["marketing_opt_in"] is False
 
 
-def test_outreach_opt_in_true_allows_instantly(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_marketplace_lead_marks_internal_test_email() -> None:
+    customer = aws_marketplace.MarketplaceCustomer(
+        customer_identifier="cust-1",
+        customer_aws_account_id="111122223333",
+        product_code="prod-1",
+    )
+    payload = aws_marketplace.marketplace_lead_payload(
+        email="ops@oneseventech.com",
+        company="OneSeven",
+        customer=customer,
+        outreach_opt_in=False,
+    )
+    assert payload["is_internal_test"] is True
+    assert payload["signup_source_detail"] == "aws-marketplace"
+    assert "signup_source" not in payload
+
+
+def test_outreach_opt_in_true_sets_marketing_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     context = _complete_resolve(monkeypatch)
     csrf_token, csrf_headers, _ = _csrf()
     captured: dict[str, Any] = {}
 
     async def fake_lead(**kwargs):
-        return {"sent": True, "status": 200}
-
-    async def fake_oauth_instantly(email: str, company: str):
-        captured["instantly_called"] = {"email": email, "company": company}
-        return {"sent": True, "status": 200}
+        captured["lead"] = kwargs
+        return {
+            "sent": True,
+            "status": 200,
+            "payload": aws_marketplace.marketplace_lead_payload(**kwargs),
+        }
 
     monkeypatch.setattr(aws_marketplace, "forward_marketplace_lead_async", fake_lead)
-    monkeypatch.setattr(oauth, "forward_instantly_lead_async", fake_oauth_instantly)
-    monkeypatch.setenv("INSTANTLY_API_KEY", "test-key")
-    monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "camp-1")
 
-    # Use real instantly wrapper so opt-in gating is tested.
     body = urlencode(
         {
             aws_marketplace.MARKETPLACE_CONTEXT_FIELD: context,
@@ -419,23 +434,38 @@ def test_outreach_opt_in_true_allows_instantly(monkeypatch: pytest.MonkeyPatch) 
         )
     )
     assert resp.status_code == 200
-    assert captured["instantly_called"]["email"] == "buyer@acme.example"
+    assert captured["lead"]["outreach_opt_in"] is True
+    payload = aws_marketplace.marketplace_lead_payload(
+        email="buyer@acme.example",
+        company="Acme Example",
+        customer=captured["lead"]["customer"],
+        outreach_opt_in=True,
+    )
+    assert payload["marketing_opt_in"] is True
+    assert payload["outreach_opt_in"] is True
+    assert payload["product"] == "aws-diagnostics"
+    assert "signup_source" not in payload
+    assert payload["signup_source_detail"] == "aws-marketplace"
+    assert "is_internal_test" in payload
+    assert payload["source"] == "aws_marketplace"
 
 
-def test_outreach_opt_in_false_skips_instantly(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_outreach_opt_in_false_sets_marketing_opt_in_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     context = _complete_resolve(monkeypatch)
     csrf_token, csrf_headers, _ = _csrf()
-    called = {"instantly": False}
+    captured: dict[str, Any] = {}
 
     async def fake_lead(**kwargs):
-        return {"sent": True, "status": 200}
-
-    async def fake_oauth_instantly(email: str, company: str):
-        called["instantly"] = True
-        return {"sent": True, "status": 200}
+        captured["lead"] = kwargs
+        return {
+            "sent": True,
+            "status": 200,
+            "payload": aws_marketplace.marketplace_lead_payload(**kwargs),
+        }
 
     monkeypatch.setattr(aws_marketplace, "forward_marketplace_lead_async", fake_lead)
-    monkeypatch.setattr(oauth, "forward_instantly_lead_async", fake_oauth_instantly)
 
     body = urlencode(
         {
@@ -456,7 +486,14 @@ def test_outreach_opt_in_false_skips_instantly(monkeypatch: pytest.MonkeyPatch) 
         )
     )
     assert resp.status_code == 200
-    assert called["instantly"] is False
+    assert captured["lead"]["outreach_opt_in"] is False
+    payload = aws_marketplace.marketplace_lead_payload(
+        email="buyer@acme.example",
+        company="Acme Example",
+        customer=captured["lead"]["customer"],
+        outreach_opt_in=False,
+    )
+    assert payload["marketing_opt_in"] is False
 
 
 # --- Security ---------------------------------------------------------------
@@ -623,7 +660,12 @@ def test_forward_marketplace_lead_payload_uses_async_webhook(
     )
     assert result["sent"] is True
     assert captured["payload"]["source"] == "aws_marketplace"
+    assert captured["payload"]["product"] == "aws-diagnostics"
+    assert "signup_source" not in captured["payload"]
+    assert captured["payload"]["signup_source_detail"] == "aws-marketplace"
+    assert "is_internal_test" in captured["payload"]
     assert captured["payload"]["CustomerIdentifier"] == "cust-1"
     assert captured["payload"]["CustomerAWSAccountId"] == "111122223333"
     assert captured["payload"]["ProductCode"] == "prod-1"
     assert captured["payload"]["outreach_opt_in"] is True
+    assert captured["payload"]["marketing_opt_in"] is True

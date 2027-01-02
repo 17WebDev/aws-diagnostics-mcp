@@ -668,7 +668,6 @@ def test_cli_leads_endpoint_validation_and_allowlist(cli_leads_client: TestClien
     assert r.status_code == 200
     body = r.json()
     assert body["ok"] is True
-    assert body["instantly_enrolled"] is False
     assert body["source"] == "pypi-cli"
 
     r2 = client.post(
@@ -1897,7 +1896,6 @@ def test_personal_gmail_cli_env_flags_elicit_and_crm_tag(
             },
         )
         assert r.status_code == 200
-        assert r.json()["instantly_enrolled"] is False
         assert r.json()["crm_sent"] is True
     assert len(crm_posts) == 1
     assert crm_posts[0]["email"] == gmail

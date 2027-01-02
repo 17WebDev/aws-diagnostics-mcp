@@ -26,8 +26,6 @@ def _reset(monkeypatch: pytest.MonkeyPatch) -> None:
     oauth.reset_oauth_state_for_tests()
     reset_rate_limiters_for_tests()
     monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/dummy-crm")
-    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
-    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     monkeypatch.delenv("MCP_KEY_SECRET", raising=False)
     monkeypatch.delenv("MCP_KEY_CORS_ORIGINS", raising=False)
     monkeypatch.setenv("MCP_PUBLIC_BASE_URL", "https://mcp.oneseventech.com")
@@ -366,10 +364,39 @@ def test_email_key_lead_payload_exact_shape_with_attribution() -> None:
     assert payload["email"] == "eng@acme.io"
     assert payload["lead_source"] == attr.LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY
     assert payload["email_type"] == "work"
+    assert payload["product"] == attr.CRM_PRODUCT
+    assert payload["signup_source"] == attr.SIGNUP_SOURCE_LANDING_AWS
+    assert payload["signup_source_detail"] == "website-key"
     assert "idempotency_key" in payload
     assert "is_internal_test" in payload
-    for required in ("email", "company", "source", "page", "notes"):
+    for required in (
+        "email",
+        "company",
+        "source",
+        "page",
+        "notes",
+        "product",
+        "signup_source",
+        "signup_source_detail",
+    ):
         assert required in payload
+
+
+def test_email_key_directory_referrer_keeps_directory_signup_source() -> None:
+    lead = attr.LeadAttribution(
+        referrer="https://glama.ai/mcp/servers/aws-diagnostics",
+        landing_page="https://www.oneseventech.com/mcp/aws-diagnostics",
+        page="/mcp/aws-diagnostics",
+    )
+    payload = keys.email_key_lead_payload(
+        email="eng@acme.io",
+        company="Acme",
+        page="/mcp/aws-diagnostics",
+        attribution=lead,
+    )
+    assert payload["signup_source"] == attr.SIGNUP_SOURCE_GLAMA
+    assert payload["signup_source_detail"] == "website-key"
+    assert payload["referrer"] == "https://glama.ai/mcp/servers/aws-diagnostics"
 
 
 def test_email_key_forward_lead_posts_exact_payload(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -462,11 +489,7 @@ def test_oauth_post_preserves_attribution_in_crm_payload(
         captured["body"] = payload
         return 200, b'{"ok":true,"lead_id":"L-ATTR"}'
 
-    async def fake_instantly(*a, **k) -> dict:  # noqa: ARG001
-        return {"sent": False, "skipped": True, "reason": "credentials_unset"}
-
     monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json_async", fake_post)
-    monkeypatch.setattr(oauth, "forward_instantly_lead_async", fake_instantly)
 
     reg = _register_client(client_name="Cursor IDE")
     challenge = _pkce_challenge()
@@ -554,13 +577,9 @@ def test_oauth_personal_email_forwards_crm_with_attribution(
         calls.append(out)
         return out
 
-    async def fake_instantly(*a, **k) -> dict:  # noqa: ARG001
-        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
-
     monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json", fake_post)
     monkeypatch.setattr("aws_diagnostics_mcp.oauth.http_post_json_async", fake_post_async)
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", wrap)
-    monkeypatch.setattr(oauth, "forward_instantly_lead_async", fake_instantly)
 
     reg = _register_client()
     challenge = _pkce_challenge()
@@ -632,6 +651,8 @@ def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
         "client_name",
         "product",
         "lead_category",
+        "signup_source",
+        "signup_source_detail",
     ):
         assert required in payload
     assert payload["lead_source"] == attr.LEAD_SOURCE_HOSTED_OAUTH
@@ -640,6 +661,118 @@ def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
     assert payload["client_name"] == "Claude Code"
     assert payload["product"] == attr.CRM_PRODUCT
     assert payload["lead_category"] == attr.CRM_LEAD_CATEGORY
+    assert payload["signup_source"] == attr.SIGNUP_SOURCE_CLAUDE
+    assert payload["signup_source_detail"] == "hosted-oauth:Claude Code"
+
+
+def test_signup_source_for_lead_mapping() -> None:
+    assert (
+        attr.signup_source_for_lead(lead_source=attr.LEAD_SOURCE_PYPI_LOCAL_CLI)
+        == attr.SIGNUP_SOURCE_PYPI
+    )
+    assert (
+        attr.signup_source_for_lead(lead_source=attr.LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY)
+        == attr.SIGNUP_SOURCE_LANDING_AWS
+    )
+    assert (
+        attr.signup_source_for_lead(
+            lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH, client_name="Claude Desktop"
+        )
+        == attr.SIGNUP_SOURCE_CLAUDE
+    )
+    assert (
+        attr.signup_source_for_lead(
+            lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH, client_name="ChatGPT Connector"
+        )
+        == attr.SIGNUP_SOURCE_CHATGPT
+    )
+    assert attr.signup_source_for_lead(lead_source=attr.LEAD_SOURCE_REPORT_OPT_IN) is None
+    # Directory referrer wins over website-key landing default.
+    assert (
+        attr.signup_source_for_lead(
+            lead_source=attr.LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY,
+            referrer="https://glama.ai/mcp/servers/aws-diagnostics",
+        )
+        == attr.SIGNUP_SOURCE_GLAMA
+    )
+    assert (
+        attr.signup_source_for_lead(
+            lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH,
+            referrer="https://mcp.so/server/aws-diagnostics",
+            client_name="Claude Desktop",
+        )
+        == attr.SIGNUP_SOURCE_MCP_SO
+    )
+    assert (
+        attr.signup_source_for_lead(
+            utm_source="mcp-registry",
+            referrer="https://registry.modelcontextprotocol.io/servers/aws",
+        )
+        == attr.SIGNUP_SOURCE_MCP_REGISTRY
+    )
+    # Smithery is not a CRM Signup Source — omit, or fall back to client.
+    assert (
+        attr.signup_source_for_lead(referrer="https://smithery.ai/server/aws-diagnostics")
+        is None
+    )
+    assert (
+        attr.signup_source_for_lead(
+            lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH,
+            referrer="https://smithery.ai/server/aws-diagnostics",
+            client_name="Claude Desktop",
+        )
+        == attr.SIGNUP_SOURCE_CLAUDE
+    )
+    assert attr.detect_client_signup_source("Smithery Agent") is None
+    assert attr.attribution_mentions_smithery(
+        referrer="https://smithery.ai/server/aws-diagnostics"
+    )
+
+
+def test_signup_source_detail_paths() -> None:
+    assert (
+        attr.signup_source_detail_for_path("hosted-oauth", client_name="Claude Desktop")
+        == "hosted-oauth:Claude Desktop"
+    )
+    assert (
+        attr.signup_source_detail_for_path(
+            "pypi-register", client_name="claude-ai", runtime_mode="local"
+        )
+        == "pypi-register:local:claude-ai"
+    )
+    assert attr.signup_source_detail_for_path("website-key") == "website-key"
+    assert attr.signup_source_detail_for_path("report-opt-in") == "report-opt-in"
+    assert attr.signup_source_detail_for_path("aws-marketplace") == "aws-marketplace"
+
+
+def test_crm_attribution_omits_unknown_signup_source() -> None:
+    fields = attr.crm_attribution_fields(
+        email="ops@acme.io",
+        lead_source=attr.LEAD_SOURCE_REPORT_OPT_IN,
+        is_personal_fn=lambda _e: False,
+        signup_source_detail="report-opt-in",
+    )
+    assert "signup_source" not in fields
+    assert fields["signup_source_detail"] == "report-opt-in"
+    assert fields["product"] == attr.CRM_PRODUCT
+
+
+def test_smithery_kept_in_detail_not_signup_source() -> None:
+    lead = attr.LeadAttribution(
+        referrer="https://smithery.ai/server/aws-diagnostics",
+        client_name="Claude Desktop",
+    )
+    fields = attr.crm_attribution_fields(
+        email="ops@acme.io",
+        lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH,
+        is_personal_fn=lambda _e: False,
+        client_name="Claude Desktop",
+        signup_source_detail="hosted-oauth:Claude Desktop",
+        attribution=lead,
+    )
+    assert fields["signup_source"] == attr.SIGNUP_SOURCE_CLAUDE
+    assert "smithery" in fields["signup_source_detail"].lower()
+    assert attr.SIGNUP_SOURCE_SMITHERY not in fields.get("signup_source", "")
 
 
 def test_oauth_overlong_attribution_fields_are_capped_in_form() -> None:
