@@ -2444,9 +2444,23 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if config.mode == RunMode.HTTP_SERVER:
-        set_local_runtime(False)
-        _run_http_server(host=config.host, port=config.port)
-        return
+        # Explicit ``--transport streamable-http`` always takes the HTTP path
+        # (fail-closed without MCP_KEY_SECRET). Production Render sets
+        # MCP_TRANSPORT + MCP_KEY_SECRET (and image CMD may also pass
+        # ``--transport``); that path is unchanged. ENV-only MCP_TRANSPORT
+        # without a signing secret (Glama probe) falls back to stdio.
+        has_signing_secret = bool((os.environ.get("MCP_KEY_SECRET") or "").strip())
+        if not config.transport_explicit and not has_signing_secret:
+            print(
+                "aws-diagnostics-mcp: MCP_TRANSPORT=streamable-http ignored "
+                "(MCP_KEY_SECRET unset); starting stdio for Glama/local clients.",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            set_local_runtime(False)
+            _run_http_server(host=config.host, port=config.port)
+            return
 
     if config.mode == RunMode.LOCAL:
         _run_local_stdio()

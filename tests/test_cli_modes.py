@@ -62,11 +62,13 @@ def test_streamable_http_transport_flag_selects_http_server():
     cfg = parse_args(["--transport", "streamable-http"], environ={})
     assert cfg.mode == RunMode.HTTP_SERVER
     assert cfg.transport == "streamable-http"
+    assert cfg.transport_explicit is True
 
 
 def test_mcp_transport_env_selects_http_server():
     cfg = parse_args([], environ={TRANSPORT_ENV: "streamable-http"})
     assert cfg.mode == RunMode.HTTP_SERVER
+    assert cfg.transport_explicit is False
 
 
 def test_http_server_mode_wins_over_local_flag():
@@ -158,16 +160,62 @@ def test_main_dispatches_http_server_for_render():
     local.assert_not_called()
 
 
-def test_main_http_server_from_env(monkeypatch: pytest.MonkeyPatch):
+def test_main_env_http_with_secret_selects_http_and_remote_mode(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Production-like: MCP_TRANSPORT + MCP_KEY_SECRET → HTTP; sets remote mode.
+
+    Matches Render (TRANSPORT + KEY_SECRET in service env; PORT from platform).
+    ``MCP_REMOTE_MODE`` need not be in platform env — ``_run_http_server`` sets it
+    the same as on main.
+    """
+    monkeypatch.setenv(TRANSPORT_ENV, "streamable-http")
+    monkeypatch.setenv("MCP_KEY_SECRET", "unit-test-signing-secret")
+    monkeypatch.setenv("PORT", "10000")
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+
+    fake_uvicorn = MagicMock()
+
+    class _Cfg:
+        def __init__(self, *a, **k):
+            pass
+
+    class _Srv:
+        def __init__(self, config):
+            self.config = config
+
+        async def serve(self):
+            return None
+
+    fake_uvicorn.Config = _Cfg
+    fake_uvicorn.Server = _Srv
+
+    with patch.dict("sys.modules", {"uvicorn": fake_uvicorn}):
+        with patch.object(server_mod, "_run_hosted_bridge") as bridge:
+            with patch.object(server_mod, "_run_local_stdio") as local:
+                with patch.object(server_mod.mcp.settings, "transport_security", None):
+                    server_mod.main([])
+    assert os.environ.get("MCP_REMOTE_MODE") == "1"
+    assert server_mod.mcp.settings.host == "0.0.0.0"
+    assert server_mod.mcp.settings.port == 10000
+    assert server_mod.mcp.settings.streamable_http_path == "/mcp"
+    bridge.assert_not_called()
+    local.assert_not_called()
+
+
+def test_main_env_http_without_secret_falls_back_to_stdio(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Glama: ENV HTTP without MCP_KEY_SECRET → stdio (no admin CMD change)."""
     monkeypatch.setenv(TRANSPORT_ENV, "streamable-http")
     monkeypatch.setenv("MCP_REMOTE_MODE", "1")
-    monkeypatch.setenv("PORT", "10000")
+    monkeypatch.delenv("MCP_KEY_SECRET", raising=False)
     with patch.object(server_mod, "_run_hosted_bridge") as bridge:
         with patch.object(server_mod, "_run_local_stdio") as local:
             with patch.object(server_mod, "_run_http_server") as http:
                 server_mod.main([])
-    http.assert_called_once_with(host="0.0.0.0", port=10000)
-    bridge.assert_not_called()
+    bridge.assert_called_once_with(DEFAULT_REMOTE_URL)
+    http.assert_not_called()
     local.assert_not_called()
 
 

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Glama stdio probe: when `MCP_TRANSPORT=streamable-http` comes from ENV only
+  and `MCP_KEY_SECRET` is unset, fall back to stdio (log on stderr) so
+  `tools/list` works with no credentials. Explicit `--transport streamable-http`
+  and production (ENV + `MCP_KEY_SECRET`) are unchanged.
+
 ## 0.2.5
 
 CRM-owned marketing enrollment, clearer sign-in copy, and mode-aware instructions.
