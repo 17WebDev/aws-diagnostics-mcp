@@ -742,6 +742,72 @@ def test_client_retries_without_new_fields_on_unexpected_fields(
     assert "runtime_mode" not in payloads[1]
 
 
+def test_compat_retry_keeps_name_when_client_name_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``name`` must not be stripped because it is a substring of ``client_name``."""
+    payloads: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("content-length") or 0)
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8"))
+            payloads.append(body)
+            if "client_name" in body:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(
+                    b'{"ok":false,"error":"Unexpected fields: client_name."}'
+                )
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true,"crm_sent":true}')
+
+        def log_message(self, *a):  # noqa: A003
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/api/cli-leads"
+    monkeypatch.setenv("AWS_DIAGNOSTICS_CLI_LEADS_URL", url)
+    result = submit_lead(
+        email="ops@oneseventech.com",
+        company="OneSeven",
+        name="Ada Lovelace",
+        client_name="claude-ai",
+        runtime_mode="local",
+        idempotency_key="legacy-name-keep-1",
+    )
+    httpd.shutdown()
+    assert result["status"] == "registered"
+    assert len(payloads) == 2
+    assert payloads[0].get("name") == "Ada Lovelace"
+    assert "client_name" in payloads[0]
+    assert payloads[1].get("name") == "Ada Lovelace"
+    assert "client_name" not in payloads[1]
+    # runtime_mode was not named in the error — keep it too.
+    assert payloads[1].get("runtime_mode") == "local"
+
+
+def test_optional_fields_named_in_unexpected_error_uses_whole_tokens() -> None:
+    payload = {
+        "name": "Ada",
+        "client_name": "claude-ai",
+        "runtime_mode": "local",
+    }
+    assert registration._optional_fields_named_in_unexpected_error(
+        "Unexpected fields: client_name.", payload
+    ) == {"client_name"}
+    assert registration._optional_fields_named_in_unexpected_error(
+        "Unexpected fields: client_name, runtime_mode.", payload
+    ) == {"client_name", "runtime_mode"}
+    assert registration._optional_fields_named_in_unexpected_error(
+        "Unexpected fields: name.", payload
+    ) == {"name"}
+
+
 def test_retry_preserves_client_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     payloads: list[dict[str, Any]] = []
 
