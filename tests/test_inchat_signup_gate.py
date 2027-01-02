@@ -64,10 +64,12 @@ def _iso(tmp_path, monkeypatch: pytest.MonkeyPatch):
     state.drop_session(state.DEFAULT_SESSION_KEY)
     state.set_current_session(state.DEFAULT_SESSION_KEY)
     state.set_demo_mode(False)
+    server_mod.refresh_mcp_instructions(hosted=False, registered=False)
     yield
     clear_state_for_tests()
     set_local_runtime(False)
     set_bridge_runtime(False)
+    server_mod.refresh_mcp_instructions(hosted=False, registered=False)
 
 
 def _call(name: str, arguments: dict[str, Any] | None = None) -> CallToolResult:
@@ -815,6 +817,47 @@ def test_remove_register_tool_for_hosted(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(mcp, "remove_tool", lambda name: removed.append(name))
     server_mod._remove_register_tool_for_hosted()
     assert removed == ["register"]
+    # Hosted startup must also drop register-first initialize instructions.
+    hosted = mcp.instructions or ""
+    assert "`register`" not in hosted
+    assert "must register" not in hosted.lower()
+    assert "demo_mode=true" in hosted
+
+
+def test_mcp_instructions_hosted_never_asks_to_call_register() -> None:
+    hosted = server_mod.mcp_server_instructions(hosted=True, registered=False)
+    lower = hosted.lower()
+    assert "`register`" not in hosted
+    assert "call the register" not in lower
+    assert "must register" not in lower
+    assert "register via" not in lower
+    assert "signed in" in lower or "oauth" in lower
+    assert "demo_mode=true" in hosted
+    assert "untrusted" in lower
+    # Live FastMCP copy after hosted prep.
+    server_mod.refresh_mcp_instructions(hosted=True)
+    assert mcp.instructions == hosted
+
+
+def test_mcp_instructions_local_unregistered_require_register() -> None:
+    local = server_mod.mcp_server_instructions(hosted=False, registered=False)
+    lower = local.lower()
+    assert "`register`" in local
+    assert "must register" in lower
+    assert "demo" in lower
+    assert "untrusted" in lower
+    server_mod.refresh_mcp_instructions(hosted=False, registered=False)
+    assert mcp.instructions == local
+
+
+def test_mcp_instructions_local_registered_skip_register_nag() -> None:
+    local = server_mod.mcp_server_instructions(hosted=False, registered=True)
+    lower = local.lower()
+    assert "`register`" not in local
+    assert "must register" not in lower
+    assert "already registered" in lower
+    assert "demo_mode=true" in local
+    assert "untrusted" in lower
 
 
 def test_bearer_token_auth_sets_header() -> None:
